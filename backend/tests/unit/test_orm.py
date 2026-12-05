@@ -48,15 +48,16 @@ def _make_isolated_base() -> tuple[type[DeclarativeBase], type[DeclarativeBase]]
     return IsolatedBase, IsolatedEntityBase
 
 
-def test_production_base_reexports_and_has_no_domain_tables_yet() -> None:
+def test_production_base_reexports_and_registers_phase2_core_tables() -> None:
     assert DatabaseBase is Base
     assert DATABASE_NAMING_CONVENTION == NAMING_CONVENTION
     assert issubclass(EntityBase, Base)
     assert EntityBase.__abstract__ is True
     assert uuid.UUID in Base.type_annotation_map
     assert datetime in Base.type_annotation_map
-    # Phase 1.2 restriction: no auth/user/conversation/message/memory tables yet.
-    assert len(Base.metadata.tables) == 0
+    discovered = discover_models()
+    assert discovered == ("nexa_ai.communication.models", "nexa_ai.security.models")
+    assert set(Base.metadata.tables.keys()) == {"users", "conversations", "messages"}
 
 
 def test_metadata_naming_conventions_for_single_and_composite_constraints() -> None:
@@ -190,11 +191,11 @@ def test_discover_models_skips_missing_and_imports_present_modules(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # In Phase 1.2, no domain module defines a models.py yet.
+    # Phase 2.0a registers ORM models in communication and security.
     candidates = iter_candidate_model_modules()
     assert len(candidates) == 19
     discovered_default = discover_models()
-    assert discovered_default == ()
+    assert discovered_default == ("nexa_ai.communication.models", "nexa_ai.security.models")
 
     # Create a temporary synthetic module to prove dynamic discovery imports it cleanly
     # and repeated discovery is idempotent without duplicate registrations.
@@ -236,7 +237,7 @@ def test_discover_models_skips_missing_and_imports_present_modules(
         )
         assert second_found == ("synthetic_domain_pkg.models",)
         assert sys.modules["synthetic_domain_pkg.models"] is first_module_obj
-        assert len(Base.metadata.tables) == 0
+        assert set(Base.metadata.tables.keys()) == {"users", "conversations", "messages"}
 
         # Genuine import errors inside an existing models.py must propagate.
         with pytest.raises(ModuleNotFoundError, match="definitely_nonexistent_dependency_xyz"):

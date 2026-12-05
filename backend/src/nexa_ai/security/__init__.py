@@ -7,6 +7,7 @@ Deferred to future phases: authentication, JWT, RBAC, and autonomy enforcement g
 
 from nexa_ai.security.config import validate_runtime_security
 from nexa_ai.security.middleware import RequestSizeLimitMiddleware, SecurityHeadersMiddleware
+from nexa_ai.security.models import USER_STATUS_VALUES, User, UserStatus
 from nexa_ai.security.redaction import (
     REDACTED,
     SecretRedactionFilter,
@@ -29,6 +30,9 @@ __all__ = [
     "RequestSizeLimitMiddleware",
     "SecretRedactionFilter",
     "SecurityHeadersMiddleware",
+    "USER_STATUS_VALUES",
+    "User",
+    "UserStatus",
     "evaluate_secret_strength",
     "is_sensitive_key",
     "redact_string",

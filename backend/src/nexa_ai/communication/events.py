@@ -1,86 +1,25 @@
-"""Typed in-process asynchronous event contracts and dispatcher.
+"""Typed in-process asynchronous event dispatcher.
 
 Avoids global mutable state: each application instance owns its own
 ``EventDispatcher`` wired via FastAPI state and dependency injection.
+Shared event contract types are defined in ``nexa_ai.core.events`` and
+re-exported here for backward compatibility.
 """
 
 import asyncio
 import logging
-import uuid
-from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
-from datetime import UTC, datetime
-from typing import Any, ClassVar
+from typing import Any
 
-from nexa_ai.core.logging import request_id_var
+from nexa_ai.core.events import (
+    BaseEvent,
+    DispatchResult,
+    EventHandler,
+    EventPublisher,
+    HandlerFailure,
+    Subscription,
+)
 
 logger = logging.getLogger("nexa_ai.communication.events")
-
-
-def _utc_now() -> datetime:
-    return datetime.now(tz=UTC)
-
-
-def _current_correlation_id() -> str | None:
-    return request_id_var.get()
-
-
-@dataclass(frozen=True, slots=True, kw_only=True)
-class BaseEvent:
-    """Base contract for all typed internal Nexa-AI events."""
-
-    event_type: ClassVar[str] = "base_event"
-
-    event_id: uuid.UUID = field(default_factory=uuid.uuid4)
-    occurred_at: datetime = field(default_factory=_utc_now)
-    correlation_id: str | None = field(default_factory=_current_correlation_id)
-    source: str = "nexa_ai"
-
-    @property
-    def name(self) -> str:
-        """Return the symbolic event type name."""
-        return self.event_type
-
-
-type EventHandler[EventT: BaseEvent] = Callable[[EventT], Awaitable[None]]
-
-
-@dataclass(frozen=True, slots=True)
-class HandlerFailure:
-    """Observable record of a handler exception raised during event dispatch."""
-
-    handler_name: str
-    error_type: str
-    error: Exception
-
-
-@dataclass(frozen=True, slots=True)
-class DispatchResult:
-    """Deterministic summary of an event dispatch cycle."""
-
-    event_id: uuid.UUID
-    event_type: str
-    handlers_invoked: int
-    succeeded: int
-    failures: tuple[HandlerFailure, ...]
-
-    @property
-    def has_failures(self) -> bool:
-        """Return True when one or more handlers failed."""
-        return len(self.failures) > 0
-
-
-@dataclass(frozen=True, slots=True)
-class Subscription:
-    """Handle returned by ``EventDispatcher.subscribe`` to unregister cleanly."""
-
-    event_type: type[BaseEvent]
-    handler: EventHandler[Any]
-    _unsubscribe_fn: Callable[[], bool]
-
-    def unsubscribe(self) -> bool:
-        """Remove this handler subscription; returns True if it was active."""
-        return self._unsubscribe_fn()
 
 
 def _handler_display_name(handler: EventHandler[Any]) -> str:
@@ -228,3 +167,14 @@ class EventDispatcher:
             succeeded=invoked - len(failures),
             failures=tuple(failures),
         )
+
+
+__all__ = [
+    "BaseEvent",
+    "DispatchResult",
+    "EventDispatcher",
+    "EventHandler",
+    "EventPublisher",
+    "HandlerFailure",
+    "Subscription",
+]

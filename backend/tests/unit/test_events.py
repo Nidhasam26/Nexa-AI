@@ -273,3 +273,20 @@ async def test_external_cancellation_of_concurrent_publish_settles_handlers() ->
 
     assert cleaned_up is True
     assert dispatcher.handler_count(_PingEvent) == 1
+
+
+def test_core_event_contracts_backward_compatibility_and_publisher_protocol() -> None:
+    from nexa_ai import communication, core
+    from nexa_ai.communication import events as comm_events
+    from nexa_ai.core import events as core_events
+
+    assert comm_events.BaseEvent is core_events.BaseEvent
+    assert comm_events.DispatchResult is core_events.DispatchResult
+    assert comm_events.HandlerFailure is core_events.HandlerFailure
+    assert comm_events.Subscription is core_events.Subscription
+    assert comm_events.EventPublisher is core_events.EventPublisher
+    assert communication.BaseEvent is core.BaseEvent
+    assert communication.EventPublisher is core.EventPublisher
+
+    dispatcher = EventDispatcher()
+    assert isinstance(dispatcher, core_events.EventPublisher)

@@ -1,5 +1,6 @@
 """Live PostgreSQL integration tests for Alembic autogenerate, upgrade, and downgrade."""
 
+import shutil
 import uuid
 from pathlib import Path
 from typing import Any
@@ -47,18 +48,24 @@ def test_production_alembic_commands_and_empty_autogenerate_guard(
     _load_live_postgres_settings()
 
     prod_cfg = build_alembic_config()
-    assert get_migration_heads(prod_cfg) == ()
+    assert get_migration_heads(prod_cfg) == ("a40f7a7a76dc",)
     command.heads(prod_cfg)
     command.current(prod_cfg)
     command.history(prod_cfg)
     command.check(prod_cfg)
 
-    # Confirm autogenerate against empty Base.metadata emits zero meaningless migration files.
+    # Confirm autogenerate against an up-to-date schema emits zero redundant migration files.
     isolated_versions = tmp_path / "empty_versions"
     isolated_versions.mkdir()
+    script_location = Path(prod_cfg.get_main_option("script_location") or "")
+    for migration_file in (script_location / "versions").glob("*.py"):
+        shutil.copy2(migration_file, isolated_versions / migration_file.name)
+    initial_count = len(list(isolated_versions.glob("*.py")))
+    assert initial_count == 1
+
     empty_check_cfg = build_alembic_config(version_locations=str(isolated_versions))
     command.revision(empty_check_cfg, message="should be skipped", autogenerate=True)
-    assert list(isolated_versions.glob("*.py")) == []
+    assert len(list(isolated_versions.glob("*.py"))) == initial_count
 
 
 def test_alembic_autogenerate_upgrade_and_downgrade_on_live_postgres(

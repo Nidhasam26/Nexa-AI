@@ -5,8 +5,17 @@ database foundation, and architectural module metadata.
 """
 
 from nexa_ai.core.config import Settings, get_settings
+from nexa_ai.core.events import (
+    BaseEvent,
+    DispatchResult,
+    EventHandler,
+    EventPublisher,
+    HandlerFailure,
+    Subscription,
+)
 from nexa_ai.core.exceptions import (
     ConfigurationError,
+    ConflictError,
     NexaError,
     NotFoundError,
     PermissionDeniedError,
@@ -36,8 +45,15 @@ __all__ = [
     "MODULE_STATUS",
     "Settings",
     "get_settings",
+    "BaseEvent",
+    "DispatchResult",
+    "EventHandler",
+    "EventPublisher",
+    "HandlerFailure",
+    "Subscription",
     "NexaError",
     "ConfigurationError",
+    "ConflictError",
     "ValidationError",
     "NotFoundError",
     "PermissionDeniedError",

@@ -47,6 +47,13 @@ class NotFoundError(NexaError):
     error_code = "not_found"
 
 
+class ConflictError(NexaError):
+    """Raised when an operation conflicts with existing resource state or uniqueness."""
+
+    status_code = 409
+    error_code = "conflict"
+
+
 class PermissionDeniedError(NexaError):
     """Raised when an action violates autonomy or authorization policies."""
 
