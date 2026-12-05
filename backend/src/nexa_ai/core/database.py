@@ -6,24 +6,16 @@ from collections.abc import Generator
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from sqlalchemy import Engine, MetaData, create_engine, text
+from sqlalchemy import Engine, create_engine, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
+from sqlalchemy.orm import Session, sessionmaker
 
 from nexa_ai.core.config import Settings
 from nexa_ai.core.exceptions import ConfigurationError
+from nexa_ai.core.orm import NAMING_CONVENTION, Base
 
 logger = logging.getLogger("nexa_ai.core.database")
-
-# Naming convention ensures predictable Alembic migration constraint names.
-NAMING_CONVENTION: dict[str, str] = {
-    "ix": "ix_%(column_0_label)s",
-    "uq": "uq_%(table_name)s_%(column_0_name)s",
-    "ck": "ck_%(table_name)s_%(constraint_name)s",
-    "fk": "fk_%(table_name)s_%(column_0_name)s_%(referred_table_name)s",
-    "pk": "pk_%(table_name)s",
-}
 
 DatabaseHealthState = Literal["not_configured", "healthy", "unhealthy"]
 
@@ -35,12 +27,6 @@ class DatabaseHealth:
     state: DatabaseHealthState
     detail: str
     latency_ms: float | None = None
-
-
-class Base(DeclarativeBase):
-    """Base declarative model for all SQLAlchemy ORM models."""
-
-    metadata = MetaData(naming_convention=NAMING_CONVENTION)
 
 
 class DatabaseManager:
@@ -192,3 +178,13 @@ def create_database_manager(settings: Settings) -> DatabaseManager:
         connect_timeout=settings.db_connect_timeout,
         echo=settings.db_echo,
     )
+
+
+__all__ = [
+    "Base",
+    "NAMING_CONVENTION",
+    "DatabaseHealth",
+    "DatabaseHealthState",
+    "DatabaseManager",
+    "create_database_manager",
+]

@@ -13,6 +13,14 @@ from nexa_ai.core.exceptions import (
     ServiceUnavailableError,
     ValidationError,
 )
+from nexa_ai.core.models import discover_models
+from nexa_ai.core.orm import (
+    NAMING_CONVENTION,
+    Base,
+    EntityBase,
+    TimestampMixin,
+    UUIDPrimaryKeyMixin,
+)
 
 MODULE_STATUS = "active"
 
@@ -26,4 +34,10 @@ __all__ = [
     "NotFoundError",
     "PermissionDeniedError",
     "ServiceUnavailableError",
+    "Base",
+    "EntityBase",
+    "NAMING_CONVENTION",
+    "TimestampMixin",
+    "UUIDPrimaryKeyMixin",
+    "discover_models",
 ]

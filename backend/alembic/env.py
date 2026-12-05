@@ -6,13 +6,16 @@ from alembic import context
 from sqlalchemy import engine_from_config, pool
 
 from nexa_ai.core.config import get_settings
-from nexa_ai.core.database import Base
+from nexa_ai.core.models import discover_models
+from nexa_ai.core.orm import Base
 
 config = context.config
 
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
+# Import every domain module's `models` submodule before exposing metadata to Alembic.
+discover_models()
 target_metadata = Base.metadata
 
 
@@ -34,6 +37,7 @@ def run_migrations_offline() -> None:
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},
         compare_type=True,
+        compare_server_default=True,
     )
 
     with context.begin_transaction():
@@ -56,6 +60,7 @@ def run_migrations_online() -> None:
             connection=connection,
             target_metadata=target_metadata,
             compare_type=True,
+            compare_server_default=True,
         )
 
         with context.begin_transaction():
