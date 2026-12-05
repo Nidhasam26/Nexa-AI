@@ -1,0 +1,141 @@
+"""Authoritative registry of Nexa-AI modular monolith packages and their status."""
+
+from dataclasses import dataclass
+from typing import Literal
+
+ModuleStatus = Literal["active", "scaffolded"]
+
+
+@dataclass(frozen=True, slots=True)
+class ModuleDescriptor:
+    """Describes an independent architectural module in Nexa-AI."""
+
+    name: str
+    status: ModuleStatus
+    responsibility: str
+
+
+ARCHITECTURAL_MODULES: tuple[ModuleDescriptor, ...] = (
+    ModuleDescriptor(
+        name="api",
+        status="active",
+        responsibility=(
+            "HTTP/WebSocket transport layer, versioned routers, middleware, and error contracts."
+        ),
+    ),
+    ModuleDescriptor(
+        name="core",
+        status="active",
+        responsibility=(
+            "Shared configuration, structured logging, typed exceptions, and database foundation."
+        ),
+    ),
+    ModuleDescriptor(
+        name="perception",
+        status="scaffolded",
+        responsibility="Multimodal sensory intake and raw input signal extraction.",
+    ),
+    ModuleDescriptor(
+        name="input_processing",
+        status="scaffolded",
+        responsibility=(
+            "Input normalization, validation, sanitization, and structural preprocessing."
+        ),
+    ),
+    ModuleDescriptor(
+        name="intelligence",
+        status="scaffolded",
+        responsibility=(
+            "High-level cognitive pipeline coordination across reasoning, memory, and planning."
+        ),
+    ),
+    ModuleDescriptor(
+        name="reasoning",
+        status="scaffolded",
+        responsibility=(
+            "Structured analysis, logical deduction, and multi-step reasoning workflows."
+        ),
+    ),
+    ModuleDescriptor(
+        name="inference",
+        status="scaffolded",
+        responsibility=(
+            "Provider-agnostic model abstraction and inference routing "
+            "(no external providers yet)."
+        ),
+    ),
+    ModuleDescriptor(
+        name="memory",
+        status="scaffolded",
+        responsibility=(
+            "Short-term working context and long-term persistent episodic/semantic memory."
+        ),
+    ),
+    ModuleDescriptor(
+        name="knowledge",
+        status="scaffolded",
+        responsibility="Knowledge acquisition, indexing, and semantic retrieval backed by Qdrant.",
+    ),
+    ModuleDescriptor(
+        name="planning",
+        status="scaffolded",
+        responsibility="Goal decomposition, task graphs, and execution plan generation.",
+    ),
+    ModuleDescriptor(
+        name="decision",
+        status="scaffolded",
+        responsibility="Option scoring, policy evaluation, and autonomy-gated action selection.",
+    ),
+    ModuleDescriptor(
+        name="tools",
+        status="scaffolded",
+        responsibility="Tool contracts, schema registry, and capability discovery.",
+    ),
+    ModuleDescriptor(
+        name="execution",
+        status="scaffolded",
+        responsibility=(
+            "Controlled tool invocation, sandboxing, retries, and autonomous task runtime."
+        ),
+    ),
+    ModuleDescriptor(
+        name="learning",
+        status="scaffolded",
+        responsibility=(
+            "User feedback capture, preference updates, and continuous adaptation loops."
+        ),
+    ),
+    ModuleDescriptor(
+        name="reflection",
+        status="scaffolded",
+        responsibility=(
+            "Self-evaluation, output critique, and verification against goals and constraints."
+        ),
+    ),
+    ModuleDescriptor(
+        name="communication",
+        status="scaffolded",
+        responsibility=(
+            "Conversational state management, response formatting, and streaming delivery."
+        ),
+    ),
+    ModuleDescriptor(
+        name="agents",
+        status="scaffolded",
+        responsibility=(
+            "Autonomous agent lifecycles, role definitions, and multi-agent collaboration."
+        ),
+    ),
+    ModuleDescriptor(
+        name="security",
+        status="scaffolded",
+        responsibility="Authentication, authorization, permission policies, and audit trails.",
+    ),
+    ModuleDescriptor(
+        name="monitoring",
+        status="active",
+        responsibility=(
+            "Health reporting, operational telemetry, metrics, and runtime observability."
+        ),
+    ),
+)

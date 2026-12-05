@@ -1,0 +1,66 @@
+# ==============================================================================
+# Nexa-AI Local Infrastructure Compose File
+# ==============================================================================
+# Resource-conscious configuration designed for ~3.77 GB available Docker RAM.
+# Services are gated behind explicit profiles so you only run what you need:
+#
+#   PostgreSQL only:  docker compose --profile db up -d
+#   Qdrant only:      docker compose --profile vector up -d
+#   Both data stores: docker compose --profile db --profile vector up -d
+#
+# Recommended workflow on memory-constrained machines:
+#   Run FastAPI backend and Next.js frontend natively on the host machine,
+#   and start only the required backing service(s) via Docker profiles.
+# ==============================================================================
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: nexa-postgres
+    profiles: ["db", "all"]
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-nexa}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-nexa_ai}
+    command:
+      - "postgres"
+      - "-c"
+      - "shared_buffers=128MB"
+      - "-c"
+      - "work_mem=4MB"
+      - "-c"
+      - "maintenance_work_mem=32MB"
+      - "-c"
+      - "max_connections=50"
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - nexa_postgres_data:/var/lib/postgresql/data
+    mem_limit: 512m
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-nexa} -d ${POSTGRES_DB:-nexa_ai}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  qdrant:
+    image: qdrant/qdrant:v1.13.4
+    container_name: nexa-qdrant
+    profiles: ["vector", "all"]
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${QDRANT_HTTP_PORT:-6333}:6333"
+      - "127.0.0.1:${QDRANT_GRPC_PORT:-6334}:6334"
+    volumes:
+      - nexa_qdrant_data:/qdrant/storage
+    mem_limit: 512m
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:6333/readyz || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  nexa_postgres_data:
+  nexa_qdrant_data:

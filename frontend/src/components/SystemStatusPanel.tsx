@@ -1,0 +1,211 @@
+"use client";
+
+import { useCallback, useEffect, useState } from "react";
+import {
+  ApiHttpError,
+  fetchHealthReport,
+  fetchSystemModules,
+  getApiBaseUrl,
+} from "@/lib/api";
+import type { HealthReport, SystemModulesReport } from "@/types/system";
+
+type LoadState =
+  | { kind: "loading" }
+  | { kind: "connected"; health: HealthReport; modules: SystemModulesReport }
+  | { kind: "api_error"; status: number; code?: string; message: string; requestId?: string | null }
+  | { kind: "offline"; reason: string };
+
+export function SystemStatusPanel() {
+  const [state, setState] = useState<LoadState>({ kind: "loading" });
+
+  const loadStatus = useCallback(async () => {
+    setState({ kind: "loading" });
+    try {
+      const [health, modules] = await Promise.all([
+        fetchHealthReport(),
+        fetchSystemModules(),
+      ]);
+      setState({ kind: "connected", health, modules });
+    } catch (error) {
+      if (error instanceof ApiHttpError) {
+        setState({
+          kind: "api_error",
+          status: error.status,
+          code: error.code,
+          message: error.message,
+          requestId: error.requestId,
+        });
+        return;
+      }
+      const message =
+        error instanceof Error ? error.message : "Unable to reach backend API.";
+      setState({ kind: "offline", reason: message });
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadStatus();
+  }, [loadStatus]);
+
+  return (
+    <section className="space-y-6">
+      <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-slate-800 bg-slate-900/70 p-5">
+        <div>
+          <h2 className="text-lg font-semibold text-slate-100">
+            Backend Connectivity
+          </h2>
+          <p className="text-sm text-slate-400">
+            API Endpoint:{" "}
+            <code className="rounded bg-slate-800 px-1.5 py-0.5 text-slate-200">
+              {getApiBaseUrl()}
+            </code>
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={() => void loadStatus()}
+          className="rounded-lg border border-slate-700 bg-slate-800 px-4 py-2 text-sm font-medium text-slate-100 transition hover:bg-slate-700"
+        >
+          Refresh Status
+        </button>
+      </div>
+
+      {state.kind === "loading" && (
+        <div className="rounded-xl border border-slate-800 bg-slate-900/50 p-6 text-sm text-slate-400">
+          Checking backend health and module registry...
+        </div>
+      )}
+
+      {state.kind === "api_error" && (
+        <div
+          role="alert"
+          className="rounded-xl border border-rose-500/30 bg-rose-950/20 p-6"
+        >
+          <p className="font-medium text-rose-300">
+            Backend API returned an error (HTTP {state.status})
+          </p>
+          <p className="mt-1 text-sm text-rose-200/80">{state.message}</p>
+          {(state.code || state.requestId) && (
+            <p className="mt-3 font-mono text-xs text-slate-400">
+              {state.code ? `code=${state.code}` : ""}
+              {state.code && state.requestId ? " | " : ""}
+              {state.requestId ? `request_id=${state.requestId}` : ""}
+            </p>
+          )}
+        </div>
+      )}
+
+      {state.kind === "offline" && (
+        <div className="rounded-xl border border-amber-500/30 bg-amber-950/20 p-6">
+          <p className="font-medium text-amber-300">
+            Backend API is currently unreachable
+          </p>
+          <p className="mt-1 text-sm text-amber-200/80">{state.reason}</p>
+          <p className="mt-3 text-xs text-slate-400">
+            Start the FastAPI backend locally with{" "}
+            <code className="rounded bg-slate-900 px-1.5 py-0.5 text-slate-200">
+              uvicorn nexa_ai.main:app --reload
+            </code>{" "}
+            from the backend virtual environment, then click Refresh Status.
+          </p>
+        </div>
+      )}
+
+      {state.kind === "connected" && (
+        <div className="space-y-6">
+          <div className="grid gap-4 sm:grid-cols-3">
+            <div className="rounded-xl border border-emerald-500/30 bg-emerald-950/20 p-5">
+              <p className="text-xs uppercase tracking-wide text-emerald-300">
+                API Status
+              </p>
+              <p className="mt-1 text-2xl font-semibold text-emerald-200">
+                {state.health.status.toUpperCase()}
+              </p>
+              <p className="mt-1 text-xs text-slate-400">
+                {state.health.service} v{state.health.version} ({state.health.environment})
+              </p>
+            </div>
+            <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-5">
+              <p className="text-xs uppercase tracking-wide text-slate-400">
+                Active Foundation Modules
+              </p>
+              <p className="mt-1 text-2xl font-semibold text-slate-100">
+                {state.modules.active_modules} / {state.modules.total_modules}
+              </p>
+              <p className="mt-1 text-xs text-slate-400">
+                {state.modules.scaffolded_modules} scaffolded for upcoming phases
+              </p>
+            </div>
+            <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-5">
+              <p className="text-xs uppercase tracking-wide text-slate-400">
+                Uptime
+              </p>
+              <p className="mt-1 text-2xl font-semibold text-slate-100">
+                {state.health.uptime_seconds.toFixed(1)}s
+              </p>
+              <p className="mt-1 text-xs text-slate-400">
+                Architecture: {state.modules.architecture}
+              </p>
+            </div>
+          </div>
+
+          <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-5">
+            <h3 className="text-base font-semibold text-slate-100">
+              Backing Services
+            </h3>
+            <div className="mt-3 divide-y divide-slate-800">
+              {state.health.components.map((component) => (
+                <div
+                  key={component.name}
+                  className="flex flex-wrap items-center justify-between gap-2 py-3 text-sm"
+                >
+                  <div>
+                    <p className="font-medium capitalize text-slate-200">
+                      {component.name}
+                    </p>
+                    <p className="text-xs text-slate-400">{component.detail}</p>
+                  </div>
+                  <span className="rounded-full border border-slate-700 bg-slate-800 px-2.5 py-0.5 text-xs text-slate-300">
+                    {component.state}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-5">
+            <h3 className="text-base font-semibold text-slate-100">
+              Architectural Modules ({state.modules.total_modules})
+            </h3>
+            <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+              {state.modules.modules.map((mod) => (
+                <div
+                  key={mod.name}
+                  className="rounded-lg border border-slate-800 bg-slate-950/60 p-3.5"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-mono text-sm font-medium text-slate-100">
+                      {mod.name}
+                    </span>
+                    <span
+                      className={
+                        mod.status === "active"
+                          ? "rounded-full bg-emerald-500/15 px-2 py-0.5 text-xs font-medium text-emerald-300"
+                          : "rounded-full bg-slate-800 px-2 py-0.5 text-xs font-medium text-slate-400"
+                      }
+                    >
+                      {mod.status}
+                    </span>
+                  </div>
+                  <p className="mt-2 text-xs leading-relaxed text-slate-400">
+                    {mod.responsibility}
+                  </p>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+    </section>
+  );
+}

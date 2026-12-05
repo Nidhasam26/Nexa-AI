@@ -1,0 +1,169 @@
+# Nexa-AI
+
+Nexa-AI is a modular, intelligent, and autonomous AI agent system designed from the ground up with clean architecture, strict separation of concerns, and user-controlled autonomy.
+
+> **Current Phase: Phase 0 — Foundation**
+>
+> This repository currently implements the verified engineering foundation (modular monolith structure, FastAPI core, structured logging, error handling, lazy SQLAlchemy + Alembic setup, health/module introspection APIs, Next.js + TypeScript + Tailwind frontend shell, testing tooling, and resource-conscious Docker Compose configuration).
+>
+> Cognitive capabilities, external AI provider integrations, vector indexing, and autonomous execution loops are **intentionally scaffolded and not yet implemented**. See [docs/architecture/modules.md](docs/architecture/modules.md) for the exact status of every module.
+
+---
+
+## Technology Stack
+
+| Layer | Technologies |
+| --- | --- |
+| **Backend** | Python 3.12, FastAPI, Pydantic v2, SQLAlchemy 2.0, Alembic, Uvicorn |
+| **Frontend** | Next.js (App Router), React, TypeScript, Tailwind CSS |
+| **Infrastructure** | PostgreSQL 16, Qdrant, Docker, Docker Compose |
+| **Testing & Quality** | Pytest, Ruff, Mypy (backend); ESLint, TypeScript, Playwright (frontend) |
+
+---
+
+## Project Structure
+
+```text
+NEXA-AI/
+├── backend/
+│   ├── .venv/                    # Local Python 3.12 virtual environment (gitignored)
+│   ├── alembic/                  # Alembic database migration scripts & env
+│   ├── alembic.ini               # Alembic configuration
+│   ├── pyproject.toml            # PEP 621 dependency & tool configuration
+│   ├── src/nexa_ai/
+│   │   ├── main.py               # FastAPI application factory & lifespan
+│   │   ├── api/                  # [Active] HTTP transport, routers, middleware, error handlers
+│   │   ├── core/                 # [Active] Config, structured logging, exceptions, DB foundation
+│   │   ├── monitoring/           # [Active] Health & configuration status reporting
+│   │   ├── perception/           # [Scaffolded] Multimodal sensory intake
+│   │   ├── input_processing/     # [Scaffolded] Normalization, validation, sanitization
+│   │   ├── intelligence/         # [Scaffolded] Cognitive pipeline orchestration
+│   │   ├── reasoning/            # [Scaffolded] Structured reasoning & deduction
+│   │   ├── inference/            # [Scaffolded] Provider-agnostic model abstraction
+│   │   ├── memory/               # [Scaffolded] Short-term & long-term memory
+│   │   ├── knowledge/            # [Scaffolded] Knowledge ingestion & Qdrant retrieval
+│   │   ├── planning/             # [Scaffolded] Goal decomposition & task planning
+│   │   ├── decision/             # [Scaffolded] Policy evaluation & action selection
+│   │   ├── tools/                # [Scaffolded] Tool contracts & capability registry
+│   │   ├── execution/            # [Scaffolded] Controlled tool & task runtime
+│   │   ├── learning/             # [Scaffolded] User feedback & adaptation
+│   │   ├── reflection/           # [Scaffolded] Self-critique & output verification
+│   │   ├── communication/        # [Scaffolded] Conversation & streaming delivery
+│   │   ├── agents/               # [Scaffolded] Multi-agent coordination
+│   │   └── security/             # [Scaffolded] Auth, permissions & autonomy controls
+│   └── tests/                    # Unit & API tests (Pytest)
+├── frontend/
+│   ├── src/
+│   │   ├── app/                  # Next.js App Router pages (/, /chat, /admin)
+│   │   ├── components/           # Reusable UI components
+│   │   ├── lib/                  # Typed API client utilities
+│   │   └── types/                # Shared TypeScript contracts
+│   ├── tests/e2e/                # Playwright end-to-end tests
+│   ├── package.json
+│   └── playwright.config.ts
+├── infrastructure/
+│   └── docker/                   # Multi-stage Dockerfiles for backend & frontend
+├── docs/
+│   └── architecture/             # System architecture, module matrix, and ADRs
+├── docker-compose.yml            # Profile-gated, memory-capped local backing stores
+├── .env.example                  # Secret-free environment variable template
+└── .gitignore
+```
+
+---
+
+## Resource-Conscious Local Development (~3.77 GB Docker RAM)
+
+Because this development machine has approximately **3.77 GB RAM available to Docker**, avoid running all services inside containers simultaneously:
+
+1. **Run the FastAPI backend and Next.js frontend natively** on the host machine.
+2. **Start Docker services only when needed** using explicit Compose profiles (`docker-compose.yml` enforces a `512m` memory cap per service and conservative PostgreSQL memory settings):
+
+```powershell
+# Start PostgreSQL only
+docker compose --profile db up -d
+
+# Start Qdrant only
+docker compose --profile vector up -d
+
+# Stop running containers when done
+docker compose down
+```
+
+---
+
+## Local Setup
+
+### 1. Environment Configuration
+
+Copy the template and replace all `CHANGE_ME` values locally (never commit `.env`):
+
+```powershell
+Copy-Item .env.example .env
+```
+
+### 2. Backend Setup (Python 3.12)
+
+Create/use the local virtual environment inside `backend/.venv`:
+
+```powershell
+# Create virtual environment (already created in this workspace)
+C:\Python312\python.exe -m venv backend\.venv
+
+# Install backend package and development tools into backend/.venv
+backend\.venv\Scripts\python.exe -m pip install -e "backend[dev]"
+
+# Run the API server locally
+backend\.venv\Scripts\uvicorn.exe nexa_ai.main:app --app-dir backend/src --reload --host 127.0.0.1 --port 8000
+```
+
+Available endpoints in Phase 0:
+- `GET /api/v1/health` — liveness check, uptime, and honest backing-service configuration status
+- `GET /api/v1/system/modules` — transparent inventory of all 19 architectural modules (`active` vs `scaffolded`)
+- `GET /docs` — interactive OpenAPI documentation
+
+### 3. Frontend Setup (Next.js + TypeScript)
+
+```powershell
+Set-Location frontend
+npm install
+npm run dev
+```
+
+Open `http://127.0.0.1:3000` in your browser.
+
+---
+
+## Testing & Code Quality
+
+### Backend
+
+```powershell
+# Run Pytest test suite
+backend\.venv\Scripts\pytest.exe backend/tests
+
+# Lint and format check (Ruff)
+backend\.venv\Scripts\ruff.exe check backend/src backend/tests
+
+# Static type checking (Mypy)
+backend\.venv\Scripts\mypy.exe --config-file backend/pyproject.toml
+```
+
+### Frontend
+
+```powershell
+Set-Location frontend
+npm run typecheck
+npm run lint
+npm run build
+# Run Playwright E2E tests (requires a running frontend server & Playwright browsers installed)
+npm run test:e2e
+```
+
+---
+
+## Documentation
+
+- [Architecture Overview](docs/architecture/overview.md)
+- [Module Registry & Responsibilities](docs/architecture/modules.md)
+- [ADR-0001: Modular Monolith & Resource-Conscious Infrastructure](docs/architecture/adr-0001-modular-monolith.md)

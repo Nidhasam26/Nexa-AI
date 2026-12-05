@@ -1,0 +1,85 @@
+"""Environment-driven application configuration."""
+
+from functools import lru_cache
+from pathlib import Path
+from typing import Literal
+
+from pydantic import Field, SecretStr
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+# Resolve repository root `.env` if present, without requiring it to exist.
+_REPO_ROOT = Path(__file__).resolve().parents[4]
+_DEFAULT_ENV_FILE = _REPO_ROOT / ".env"
+
+
+class Settings(BaseSettings):
+    """Typed runtime settings loaded from environment variables or `.env`."""
+
+    model_config = SettingsConfigDict(
+        env_prefix="NEXA_",
+        env_file=str(_DEFAULT_ENV_FILE) if _DEFAULT_ENV_FILE.exists() else None,
+        env_file_encoding="utf-8",
+        extra="ignore",
+        case_sensitive=False,
+    )
+
+    app_name: str = Field(default="Nexa-AI", description="Display name of the service.")
+    env: Literal["development", "testing", "staging", "production"] = Field(
+        default="development",
+        description="Runtime environment identifier.",
+    )
+    debug: bool = Field(default=False, description="Enable FastAPI debug mode.")
+    host: str = Field(default="127.0.0.1", description="Bind host for local server.")
+    port: int = Field(default=8000, ge=1, le=65535, description="Bind port for local server.")
+
+    cors_origins: str = Field(
+        default="http://localhost:3000,http://127.0.0.1:3000",
+        description="Comma-separated list of allowed CORS origins.",
+    )
+
+    log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = Field(
+        default="INFO",
+        description="Minimum log severity level.",
+    )
+    log_format: Literal["json", "console"] = Field(
+        default="json",
+        description="Structured output format for logs.",
+    )
+
+    secret_key: SecretStr | None = Field(
+        default=None,
+        description="Application secret key. Must be supplied via environment outside tests.",
+    )
+    database_url: SecretStr | None = Field(
+        default=None,
+        description="SQLAlchemy PostgreSQL connection URL.",
+    )
+    qdrant_url: str | None = Field(
+        default=None,
+        description="Qdrant HTTP endpoint URL.",
+    )
+    qdrant_api_key: SecretStr | None = Field(
+        default=None,
+        description="Optional Qdrant API key.",
+    )
+
+    @property
+    def cors_origin_list(self) -> list[str]:
+        """Return parsed, non-empty CORS origins."""
+        return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]
+
+    @property
+    def is_database_configured(self) -> bool:
+        """Return True when a non-empty database URL is provided."""
+        return self.database_url is not None and bool(self.database_url.get_secret_value().strip())
+
+    @property
+    def is_qdrant_configured(self) -> bool:
+        """Return True when a non-empty Qdrant URL is provided."""
+        return self.qdrant_url is not None and bool(self.qdrant_url.strip())
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    """Return cached runtime settings instance."""
+    return Settings()
