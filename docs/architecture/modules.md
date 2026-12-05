@@ -29,7 +29,7 @@ Every backend package under `backend/src/nexa_ai/` represents a distinct archite
 | `reflection` | `scaffolded` | Post-action self-evaluation, output critique, and goal verification. | `core`, `reasoning` |
 | `communication` | `scaffolded` | Conversational session state, response formatting, and streaming delivery. | `core`, `memory` |
 | `agents` | `scaffolded` | Autonomous agent roles, lifecycle supervision, and multi-agent collaboration protocols. | `core`, `intelligence`, `security` |
-| `security` | `scaffolded` | Authentication, RBAC, user-controlled autonomy gates, permission enforcement, and audit logging. | `core` |
+| `security` | `active` | Phase 1.5 security foundation (secret validation, HTTP security headers, trusted hosts, payload limits, log redaction); auth, RBAC, and autonomy gates planned for later phases. | `core` |
 
 ## Adding Functionality to a Scaffolded Module
 

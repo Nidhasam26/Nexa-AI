@@ -36,6 +36,37 @@ class Settings(BaseSettings):
         default="http://localhost:3000,http://127.0.0.1:3000",
         description="Comma-separated list of allowed CORS origins.",
     )
+    allowed_hosts: str = Field(
+        default="localhost,127.0.0.1,testserver",
+        description="Comma-separated list of allowed Host header values.",
+    )
+    max_request_body_bytes: int = Field(
+        default=1_048_576,
+        ge=1024,
+        le=52_428_800,
+        description="Maximum permitted HTTP request body size in bytes (default 1 MiB).",
+    )
+    security_hsts_enabled: bool = Field(
+        default=False,
+        description="Enable HSTS header on HTTPS requests.",
+    )
+    security_hsts_max_age: int = Field(
+        default=31_536_000,
+        ge=0,
+        le=63_072_000,
+        description="HSTS max-age directive in seconds when HSTS is enabled.",
+    )
+    security_trust_proxy_proto: bool = Field(
+        default=False,
+        description="Trust X-Forwarded-Proto header for HTTPS detection behind a TLS proxy.",
+    )
+    docs_enabled: bool | None = Field(
+        default=None,
+        description=(
+            "Override OpenAPI docs exposure. Defaults to enabled outside production "
+            "and disabled in production."
+        ),
+    )
 
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = Field(
         default="INFO",
@@ -101,6 +132,18 @@ class Settings(BaseSettings):
     def cors_origin_list(self) -> list[str]:
         """Return parsed, non-empty CORS origins."""
         return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]
+
+    @property
+    def allowed_host_list(self) -> list[str]:
+        """Return parsed, non-empty trusted host entries."""
+        return [host.strip() for host in self.allowed_hosts.split(",") if host.strip()]
+
+    @property
+    def is_docs_enabled(self) -> bool:
+        """Return True when interactive OpenAPI documentation endpoints should be served."""
+        if self.docs_enabled is not None:
+            return self.docs_enabled
+        return self.env != "production"
 
     @property
     def is_database_configured(self) -> bool:

@@ -128,8 +128,11 @@ ARCHITECTURAL_MODULES: tuple[ModuleDescriptor, ...] = (
     ),
     ModuleDescriptor(
         name="security",
-        status="scaffolded",
-        responsibility="Authentication, authorization, permission policies, and audit trails.",
+        status="active",
+        responsibility=(
+            "Security foundation (secret validation, HTTP security headers, trusted hosts, "
+            "payload limits, log redaction); auth and RBAC planned for later phases."
+        ),
     ),
     ModuleDescriptor(
         name="monitoring",

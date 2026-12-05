@@ -2,11 +2,11 @@
 
 Nexa-AI is a modular, intelligent, and autonomous AI agent system designed from the ground up with clean architecture, strict separation of concerns, and user-controlled autonomy.
 
-> **Current Phase: Phase 1.4 — Repository Layer Architecture**
+> **Current Phase: Phase 1.5 — Security Foundation**
 >
-> This repository implements the verified Phase 0 foundation, Phase 1.1 live PostgreSQL integration, Phase 1.2 SQLAlchemy 2.0 ORM architecture, Phase 1.3 Alembic migration architecture, and Phase 1.4 typed repository & Unit-of-Work layer (`BaseRepository`, bounded `PageRequest`/`Page`, allowlist filtering, explicit transaction ownership, and live PostgreSQL tests).
+> This repository implements the verified Phase 0 foundation, Phase 1.1 PostgreSQL integration, Phase 1.2 SQLAlchemy 2.0 ORM architecture, Phase 1.3 Alembic migration architecture, Phase 1.4 typed repository & Unit-of-Work layer, and Phase 1.5 security foundation (production secret enforcement, trusted hosts, HTTP security headers with conditional HTTPS-only HSTS, request payload size limits, and log/error secret redaction).
 >
-> Domain tables and domain repositories (authentication, users, conversations, messages, memory), vector indexing, cognitive capabilities, and external AI providers are **intentionally deferred to upcoming phases**. See [docs/architecture/modules.md](docs/architecture/modules.md) for the exact status of every module.
+> Authentication, user accounts, JWT, RBAC, domain tables, vector indexing, cognitive capabilities, and external AI providers are **intentionally deferred to upcoming phases**. See [docs/architecture/modules.md](docs/architecture/modules.md) for the exact status of every module.
 
 ---
 
@@ -170,4 +170,5 @@ npm run test:e2e
 - [SQLAlchemy ORM & Database Architecture](docs/architecture/database-orm.md)
 - [Alembic Migration Architecture & Operations Guide](docs/architecture/migrations.md)
 - [Repository Layer & Transaction Architecture](docs/architecture/repository.md)
+- [Security Foundation Architecture](docs/architecture/security.md)
 - [ADR-0001: Modular Monolith & Resource-Conscious Infrastructure](docs/architecture/adr-0001-modular-monolith.md)

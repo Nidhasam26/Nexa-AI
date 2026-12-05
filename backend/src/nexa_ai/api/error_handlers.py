@@ -1,5 +1,6 @@
 """Centralized FastAPI exception handlers returning structured JSON errors."""
 
+import json
 import logging
 from typing import Any
 
@@ -7,6 +8,7 @@ from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from nexa_ai.core.exceptions import NexaError
 
@@ -19,6 +21,7 @@ _HTTP_STATUS_CODES: dict[int, str] = {
     404: "not_found",
     405: "method_not_allowed",
     409: "conflict",
+    413: "payload_too_large",
     429: "rate_limited",
 }
 
@@ -88,13 +91,22 @@ def register_exception_handlers(app: FastAPI) -> None:
         exc: RequestValidationError,
     ) -> JSONResponse:
         request_id = getattr(request.state, "request_id", None)
+        # Strip raw user "input" and "ctx" from validation errors so secrets are never echoed.
+        sanitized_errors = [
+            {
+                "loc": list(err.get("loc", ())),
+                "msg": str(err.get("msg", "Invalid value.")),
+                "type": str(err.get("type", "value_error")),
+            }
+            for err in exc.errors()
+        ]
         return JSONResponse(
             status_code=422,
             content=_build_error_payload(
                 code="request_validation_error",
                 message="Request validation failed.",
                 request_id=request_id,
-                details=list(exc.errors()),
+                details=sanitized_errors,
             ),
         )
 
@@ -113,3 +125,62 @@ def register_exception_handlers(app: FastAPI) -> None:
                 request_id=request_id,
             ),
         )
+
+
+class UnhandledExceptionMiddleware:
+    """Inner ASGI guard so unhandled 500 responses still pass through security/CORS/request-id.
+
+    Starlette's ServerErrorMiddleware sits outside user middleware; catching unexpected
+    exceptions here keeps ``request_id_var`` active for exception logging and ensures
+    the standardized 500 JSON response flows back out through CORSMiddleware,
+    SecurityHeadersMiddleware, and RequestContextMiddleware.
+    """
+
+    def __init__(self, app: ASGIApp, *, debug: bool = False) -> None:
+        self.app = app
+        self._debug = debug
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        response_started = False
+
+        async def tracking_send(message: Message) -> None:
+            nonlocal response_started
+            if message["type"] == "http.response.start":
+                response_started = True
+            await send(message)
+
+        try:
+            await self.app(scope, receive, tracking_send)
+        except Exception as exc:
+            if self._debug or response_started:
+                raise
+            request_id: str | None = scope.get("state", {}).get("request_id")
+            logger.exception(
+                "Unhandled server exception",
+                extra={
+                    "path": str(scope.get("path", "")),
+                    "exception_type": type(exc).__name__,
+                },
+            )
+            body = json.dumps(
+                _build_error_payload(
+                    code="internal_server_error",
+                    message="An unexpected internal error occurred.",
+                    request_id=request_id,
+                )
+            ).encode("utf-8")
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": 500,
+                    "headers": [
+                        (b"content-type", b"application/json"),
+                        (b"content-length", str(len(body)).encode("ascii")),
+                    ],
+                }
+            )
+            await send({"type": "http.response.body", "body": body, "more_body": False})

@@ -42,9 +42,11 @@ async def test_system_modules_endpoint_lists_all_19_modules(
     data = response.json()
     assert data["architecture"] == "modular-monolith"
     assert data["total_modules"] == 19
-    assert data["active_modules"] == 3
-    assert data["scaffolded_modules"] == 16
+    assert data["active_modules"] == 4
+    assert data["scaffolded_modules"] == 15
     assert len(data["modules"]) == 19
+    active_names = {m["name"] for m in data["modules"] if m["status"] == "active"}
+    assert active_names == {"api", "core", "monitoring", "security"}
 
 
 async def test_nexa_error_handler_returns_structured_envelope(
