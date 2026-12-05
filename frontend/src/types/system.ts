@@ -1,13 +1,18 @@
-export type DependencyState = "not_configured" | "configured_unverified";
+export type DependencyState =
+  | "not_configured"
+  | "configured_unverified"
+  | "healthy"
+  | "unhealthy";
 
 export interface ComponentStatus {
   name: string;
   state: DependencyState;
   detail: string;
+  latency_ms?: number | null;
 }
 
 export interface HealthReport {
-  status: "ok";
+  status: "ok" | "degraded";
   service: string;
   version: string;
   environment: string;

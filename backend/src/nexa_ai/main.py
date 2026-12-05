@@ -28,7 +28,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
 
     db_manager = create_database_manager(runtime_settings)
-    health_service = HealthService(runtime_settings)
+    health_service = HealthService(runtime_settings, db_manager=db_manager)
 
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
@@ -41,6 +41,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "qdrant_configured": runtime_settings.is_qdrant_configured,
             },
         )
+        if db_manager.is_configured:
+            db_health = db_manager.check_connection()
+            if db_health.state == "healthy":
+                logger.info(
+                    "Database connection verified at startup",
+                    extra={"latency_ms": db_health.latency_ms},
+                )
+            else:
+                logger.warning(
+                    "Database unavailable at startup",
+                    extra={"state": db_health.state, "latency_ms": db_health.latency_ms},
+                )
         yield
         db_manager.dispose()
         logger.info("Stopped Nexa-AI backend")

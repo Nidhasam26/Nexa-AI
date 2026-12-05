@@ -52,3 +52,10 @@ class PermissionDeniedError(NexaError):
 
     status_code = 403
     error_code = "permission_denied"
+
+
+class ServiceUnavailableError(NexaError):
+    """Raised when a required backing service is unavailable or not ready."""
+
+    status_code = 503
+    error_code = "service_unavailable"

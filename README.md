@@ -2,11 +2,11 @@
 
 Nexa-AI is a modular, intelligent, and autonomous AI agent system designed from the ground up with clean architecture, strict separation of concerns, and user-controlled autonomy.
 
-> **Current Phase: Phase 0 — Foundation**
+> **Current Phase: Phase 1.1 — PostgreSQL Database Integration**
 >
-> This repository currently implements the verified engineering foundation (modular monolith structure, FastAPI core, structured logging, error handling, lazy SQLAlchemy + Alembic setup, health/module introspection APIs, Next.js + TypeScript + Tailwind frontend shell, testing tooling, and resource-conscious Docker Compose configuration).
+> This repository implements the verified Phase 0 foundation plus live PostgreSQL database integration (pooled SQLAlchemy 2.0 connection lifecycle, sanitized health and `/api/v1/health/ready` readiness checks, FastAPI session dependency injection, Alembic connectivity verification, and automated PostgreSQL integration tests).
 >
-> Cognitive capabilities, external AI provider integrations, vector indexing, and autonomous execution loops are **intentionally scaffolded and not yet implemented**. See [docs/architecture/modules.md](docs/architecture/modules.md) for the exact status of every module.
+> Authentication, vector indexing, cognitive capabilities, external AI provider integrations, and autonomous execution loops are **intentionally deferred to upcoming phases**. See [docs/architecture/modules.md](docs/architecture/modules.md) for the exact status of every module.
 
 ---
 
@@ -117,8 +117,9 @@ backend\.venv\Scripts\python.exe -m pip install -e "backend[dev]"
 backend\.venv\Scripts\uvicorn.exe nexa_ai.main:app --app-dir backend/src --reload --host 127.0.0.1 --port 8000
 ```
 
-Available endpoints in Phase 0:
-- `GET /api/v1/health` — liveness check, uptime, and honest backing-service configuration status
+Available endpoints:
+- `GET /api/v1/health` — liveness check, uptime, and live backing-service health (`healthy` / `unhealthy` / `not_configured`)
+- `GET /api/v1/health/ready` — live PostgreSQL readiness probe (`200` when connected, `503` otherwise)
 - `GET /api/v1/system/modules` — transparent inventory of all 19 architectural modules (`active` vs `scaffolded`)
 - `GET /docs` — interactive OpenAPI documentation
 

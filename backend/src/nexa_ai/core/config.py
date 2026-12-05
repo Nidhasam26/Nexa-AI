@@ -54,6 +54,40 @@ class Settings(BaseSettings):
         default=None,
         description="SQLAlchemy PostgreSQL connection URL.",
     )
+    db_pool_size: int = Field(
+        default=5,
+        ge=1,
+        le=50,
+        description="SQLAlchemy persistent connection pool size.",
+    )
+    db_max_overflow: int = Field(
+        default=5,
+        ge=0,
+        le=50,
+        description="Maximum temporary overflow connections above pool size.",
+    )
+    db_pool_timeout: int = Field(
+        default=10,
+        ge=1,
+        le=120,
+        description="Seconds to wait for a pooled database connection.",
+    )
+    db_pool_recycle: int = Field(
+        default=1800,
+        ge=60,
+        le=86400,
+        description="Seconds before recycling idle database connections.",
+    )
+    db_connect_timeout: int = Field(
+        default=3,
+        ge=1,
+        le=30,
+        description="PostgreSQL TCP connection timeout in seconds.",
+    )
+    db_echo: bool = Field(
+        default=False,
+        description="Enable SQLAlchemy SQL statement logging.",
+    )
     qdrant_url: str | None = Field(
         default=None,
         description="Qdrant HTTP endpoint URL.",

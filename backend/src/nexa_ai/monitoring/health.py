@@ -7,22 +7,24 @@ from pydantic import BaseModel
 
 from nexa_ai import __version__
 from nexa_ai.core.config import Settings
+from nexa_ai.core.database import DatabaseHealthState, DatabaseManager
 
-DependencyState = Literal["not_configured", "configured_unverified"]
+DependencyState = Literal["not_configured", "configured_unverified", "healthy", "unhealthy"]
 
 
 class ComponentStatus(BaseModel):
-    """Honest status for an external backing service without faking connectivity."""
+    """Honest status for an external backing service."""
 
     name: str
     state: DependencyState
     detail: str
+    latency_ms: float | None = None
 
 
 class HealthReport(BaseModel):
-    """Structured health check response model."""
+    """Structured liveness and component health response model."""
 
-    status: Literal["ok"]
+    status: Literal["ok", "degraded"]
     service: str
     version: str
     environment: str
@@ -31,49 +33,95 @@ class HealthReport(BaseModel):
     components: list[ComponentStatus]
 
 
-class HealthService:
-    """Produces accurate liveness and configuration status reports."""
+class ReadinessReport(BaseModel):
+    """Structured readiness report verifying required backing stores."""
 
-    def __init__(self, settings: Settings, started_at: datetime | None = None) -> None:
+    status: Literal["ready", "not_ready"]
+    service: str
+    version: str
+    timestamp: datetime
+    database: ComponentStatus
+
+
+class HealthService:
+    """Produces accurate liveness and live database readiness reports."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        db_manager: DatabaseManager | None = None,
+        started_at: datetime | None = None,
+    ) -> None:
         self._settings = settings
+        self._db_manager = db_manager
         self._started_at = started_at or datetime.now(tz=UTC)
 
+    def _get_postgres_status(self) -> ComponentStatus:
+        if self._db_manager is not None:
+            db_health = self._db_manager.check_connection()
+            return ComponentStatus(
+                name="postgresql",
+                state=db_health.state,
+                detail=db_health.detail,
+                latency_ms=db_health.latency_ms,
+            )
+
+        state: DatabaseHealthState | Literal["configured_unverified"] = (
+            "configured_unverified"
+            if self._settings.is_database_configured
+            else "not_configured"
+        )
+        detail = (
+            "NEXA_DATABASE_URL is configured; no DatabaseManager attached."
+            if self._settings.is_database_configured
+            else "NEXA_DATABASE_URL is not set."
+        )
+        return ComponentStatus(name="postgresql", state=state, detail=detail)
+
     def get_health(self) -> HealthReport:
-        """Build a live health report reflecting actual runtime configuration."""
+        """Build a live health report reflecting actual runtime connectivity."""
         now = datetime.now(tz=UTC)
         uptime = max(0.0, round((now - self._started_at).total_seconds(), 3))
 
-        components = [
-            ComponentStatus(
-                name="postgresql",
-                state="configured_unverified"
-                if self._settings.is_database_configured
-                else "not_configured",
-                detail=(
-                    "NEXA_DATABASE_URL is configured; live DB ping is deferred to readiness checks."
-                    if self._settings.is_database_configured
-                    else "NEXA_DATABASE_URL is not set."
-                ),
-            ),
-            ComponentStatus(
-                name="qdrant",
-                state="configured_unverified"
+        postgres_component = self._get_postgres_status()
+        qdrant_component = ComponentStatus(
+            name="qdrant",
+            state="configured_unverified"
+            if self._settings.is_qdrant_configured
+            else "not_configured",
+            detail=(
+                "NEXA_QDRANT_URL is configured; live vector store ping is not yet enabled."
                 if self._settings.is_qdrant_configured
-                else "not_configured",
-                detail=(
-                    "NEXA_QDRANT_URL is configured; live vector store ping is not yet enabled."
-                    if self._settings.is_qdrant_configured
-                    else "NEXA_QDRANT_URL is not set."
-                ),
+                else "NEXA_QDRANT_URL is not set."
             ),
-        ]
+        )
+
+        components = [postgres_component, qdrant_component]
+        overall_status: Literal["ok", "degraded"] = (
+            "degraded" if any(comp.state == "unhealthy" for comp in components) else "ok"
+        )
 
         return HealthReport(
-            status="ok",
+            status=overall_status,
             service=self._settings.app_name,
             version=__version__,
             environment=self._settings.env,
             timestamp=now,
             uptime_seconds=uptime,
             components=components,
+        )
+
+    def get_readiness(self) -> ReadinessReport:
+        """Verify live PostgreSQL connectivity for readiness probes."""
+        now = datetime.now(tz=UTC)
+        postgres_component = self._get_postgres_status()
+        ready_state: Literal["ready", "not_ready"] = (
+            "ready" if postgres_component.state == "healthy" else "not_ready"
+        )
+        return ReadinessReport(
+            status=ready_state,
+            service=self._settings.app_name,
+            version=__version__,
+            timestamp=now,
+            database=postgres_component,
         )

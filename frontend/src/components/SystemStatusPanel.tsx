@@ -114,11 +114,29 @@ export function SystemStatusPanel() {
       {state.kind === "connected" && (
         <div className="space-y-6">
           <div className="grid gap-4 sm:grid-cols-3">
-            <div className="rounded-xl border border-emerald-500/30 bg-emerald-950/20 p-5">
-              <p className="text-xs uppercase tracking-wide text-emerald-300">
+            <div
+              className={
+                state.health.status === "ok"
+                  ? "rounded-xl border border-emerald-500/30 bg-emerald-950/20 p-5"
+                  : "rounded-xl border border-amber-500/30 bg-amber-950/20 p-5"
+              }
+            >
+              <p
+                className={
+                  state.health.status === "ok"
+                    ? "text-xs uppercase tracking-wide text-emerald-300"
+                    : "text-xs uppercase tracking-wide text-amber-300"
+                }
+              >
                 API Status
               </p>
-              <p className="mt-1 text-2xl font-semibold text-emerald-200">
+              <p
+                className={
+                  state.health.status === "ok"
+                    ? "mt-1 text-2xl font-semibold text-emerald-200"
+                    : "mt-1 text-2xl font-semibold text-amber-200"
+                }
+              >
                 {state.health.status.toUpperCase()}
               </p>
               <p className="mt-1 text-xs text-slate-400">
@@ -165,9 +183,24 @@ export function SystemStatusPanel() {
                     </p>
                     <p className="text-xs text-slate-400">{component.detail}</p>
                   </div>
-                  <span className="rounded-full border border-slate-700 bg-slate-800 px-2.5 py-0.5 text-xs text-slate-300">
-                    {component.state}
-                  </span>
+                  <div className="flex items-center gap-2">
+                    {typeof component.latency_ms === "number" && (
+                      <span className="font-mono text-xs text-slate-400">
+                        {component.latency_ms.toFixed(1)} ms
+                      </span>
+                    )}
+                    <span
+                      className={
+                        component.state === "healthy"
+                          ? "rounded-full border border-emerald-500/30 bg-emerald-500/15 px-2.5 py-0.5 text-xs text-emerald-300"
+                          : component.state === "unhealthy"
+                            ? "rounded-full border border-rose-500/30 bg-rose-500/15 px-2.5 py-0.5 text-xs text-rose-300"
+                            : "rounded-full border border-slate-700 bg-slate-800 px-2.5 py-0.5 text-xs text-slate-300"
+                      }
+                    >
+                      {component.state}
+                    </span>
+                  </div>
                 </div>
               ))}
             </div>

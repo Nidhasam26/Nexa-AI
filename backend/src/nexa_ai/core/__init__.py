@@ -10,6 +10,7 @@ from nexa_ai.core.exceptions import (
     NexaError,
     NotFoundError,
     PermissionDeniedError,
+    ServiceUnavailableError,
     ValidationError,
 )
 
@@ -24,4 +25,5 @@ __all__ = [
     "ValidationError",
     "NotFoundError",
     "PermissionDeniedError",
+    "ServiceUnavailableError",
 ]

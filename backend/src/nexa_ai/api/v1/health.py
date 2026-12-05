@@ -1,11 +1,12 @@
-"""Health and system metadata endpoints for API v1."""
+"""Health, readiness, and system metadata endpoints for API v1."""
 
 from fastapi import APIRouter, Request
 from pydantic import BaseModel
 
 from nexa_ai import __version__
+from nexa_ai.core.exceptions import ServiceUnavailableError
 from nexa_ai.core.registry import ARCHITECTURAL_MODULES, ModuleStatus
-from nexa_ai.monitoring.health import HealthReport, HealthService
+from nexa_ai.monitoring.health import HealthReport, HealthService, ReadinessReport
 
 router = APIRouter(tags=["system"])
 
@@ -32,9 +33,29 @@ class SystemModulesResponse(BaseModel):
 
 @router.get("/health", response_model=HealthReport, summary="Service health check")
 async def health_check(request: Request) -> HealthReport:
-    """Return liveness status, uptime, and honest backing-service configuration state."""
+    """Return liveness status, uptime, and honest backing-service health."""
     health_service: HealthService = request.app.state.health_service
     return health_service.get_health()
+
+
+@router.get(
+    "/health/ready",
+    response_model=ReadinessReport,
+    summary="Database readiness check",
+)
+async def readiness_check(request: Request) -> ReadinessReport:
+    """Verify PostgreSQL connectivity and return 503 if the database is not ready."""
+    health_service: HealthService = request.app.state.health_service
+    report = health_service.get_readiness()
+    if report.status != "ready":
+        raise ServiceUnavailableError(
+            "Service is not ready: database check failed.",
+            details={
+                "database_state": report.database.state,
+                "detail": report.database.detail,
+            },
+        )
+    return report
 
 
 @router.get(

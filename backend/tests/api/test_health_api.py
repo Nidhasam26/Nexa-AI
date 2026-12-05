@@ -2,8 +2,10 @@
 
 import httpx
 import pytest
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI
+from sqlalchemy.orm import Session
 
+from nexa_ai.api.dependencies import get_db_session
 from nexa_ai.core.exceptions import NotFoundError
 
 pytestmark = pytest.mark.api
@@ -98,3 +100,31 @@ async def test_unsafe_request_id_header_is_replaced(
     assert response.status_code == 200
     assert response.headers["X-Request-ID"] != unsafe_value
     assert len(response.headers["X-Request-ID"]) == 36
+
+
+async def test_readiness_endpoint_returns_503_when_database_not_configured(
+    async_client: httpx.AsyncClient,
+) -> None:
+    response = await async_client.get(
+        "/api/v1/health/ready",
+        headers={"X-Request-ID": "trace-ready-503"},
+    )
+    assert response.status_code == 503
+    assert response.headers["X-Request-ID"] == "trace-ready-503"
+    body = response.json()
+    assert body["request_id"] == "trace-ready-503"
+    assert body["error"]["code"] == "service_unavailable"
+    assert body["error"]["details"]["database_state"] == "not_configured"
+
+
+async def test_db_session_dependency_returns_503_when_unconfigured(
+    app: FastAPI,
+    async_client: httpx.AsyncClient,
+) -> None:
+    @app.get("/api/v1/_test-db-dep")
+    async def _use_db(session: Session = Depends(get_db_session)) -> dict[str, bool]:  # noqa: B008
+        return {"ok": session is not None}
+
+    response = await async_client.get("/api/v1/_test-db-dep")
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "service_unavailable"
