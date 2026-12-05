@@ -27,7 +27,7 @@ Every backend package under `backend/src/nexa_ai/` represents a distinct archite
 | `execution` | `scaffolded` | Controlled execution of approved tools and autonomous tasks with retries, timeouts, and cancellation. | `core`, `tools`, `security` |
 | `learning` | `scaffolded` | Capturing user feedback, tracking outcomes, and updating adaptation signals. | `core`, `memory` |
 | `reflection` | `scaffolded` | Post-action self-evaluation, output critique, and goal verification. | `core`, `reasoning` |
-| `communication` | `scaffolded` | Conversational session state, response formatting, and streaming delivery. | `core`, `memory` |
+| `communication` | `active` | Phase 1.6 internal async event dispatcher, bounded background task supervisor, and application lifecycle coordinator; conversational sessions and streaming delivery planned later. | `core` |
 | `agents` | `scaffolded` | Autonomous agent roles, lifecycle supervision, and multi-agent collaboration protocols. | `core`, `intelligence`, `security` |
 | `security` | `active` | Phase 1.5 security foundation (secret validation, HTTP security headers, trusted hosts, payload limits, log redaction); auth, RBAC, and autonomy gates planned for later phases. | `core` |
 

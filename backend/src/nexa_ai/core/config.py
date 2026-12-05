@@ -67,6 +67,18 @@ class Settings(BaseSettings):
             "and disabled in production."
         ),
     )
+    max_background_tasks: int = Field(
+        default=16,
+        ge=1,
+        le=256,
+        description="Maximum concurrent in-process background tasks.",
+    )
+    task_shutdown_timeout_seconds: float = Field(
+        default=5.0,
+        gt=0.0,
+        le=60.0,
+        description="Graceful drain timeout in seconds before cancelling pending tasks.",
+    )
 
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = Field(
         default="INFO",

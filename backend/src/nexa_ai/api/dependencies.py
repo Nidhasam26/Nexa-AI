@@ -7,6 +7,7 @@ from fastapi import Request
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from nexa_ai.communication import BackgroundTaskManager, EventDispatcher
 from nexa_ai.core.database import DatabaseManager
 from nexa_ai.core.exceptions import ConfigurationError, ServiceUnavailableError
 
@@ -17,6 +18,18 @@ def get_db_manager(request: Request) -> DatabaseManager:
     """Return the application's DatabaseManager instance."""
     db_manager: DatabaseManager = request.app.state.db_manager
     return db_manager
+
+
+def get_event_dispatcher(request: Request) -> EventDispatcher:
+    """Return the application's in-process EventDispatcher instance."""
+    dispatcher: EventDispatcher = request.app.state.event_dispatcher
+    return dispatcher
+
+
+def get_task_manager(request: Request) -> BackgroundTaskManager:
+    """Return the application's supervised BackgroundTaskManager instance."""
+    manager: BackgroundTaskManager = request.app.state.task_manager
+    return manager
 
 
 def get_db_session(request: Request) -> Generator[Session, None, None]:

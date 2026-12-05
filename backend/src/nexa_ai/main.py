@@ -1,6 +1,5 @@
 """FastAPI application factory and entrypoint for Nexa-AI."""
 
-import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
@@ -15,6 +14,11 @@ from nexa_ai.api.error_handlers import (
 )
 from nexa_ai.api.middleware import RequestContextMiddleware
 from nexa_ai.api.router import api_router
+from nexa_ai.communication import (
+    ApplicationLifecycle,
+    BackgroundTaskManager,
+    EventDispatcher,
+)
 from nexa_ai.core.config import Settings, get_settings
 from nexa_ai.core.database import create_database_manager
 from nexa_ai.core.logging import configure_logging
@@ -25,8 +29,6 @@ from nexa_ai.security import (
     SecurityHeadersMiddleware,
     validate_runtime_security,
 )
-
-logger = logging.getLogger("nexa_ai.main")
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -41,33 +43,26 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     db_manager = create_database_manager(runtime_settings)
     health_service = HealthService(runtime_settings, db_manager=db_manager)
+    event_dispatcher = EventDispatcher()
+    task_manager = BackgroundTaskManager(
+        max_concurrent_tasks=runtime_settings.max_background_tasks,
+        shutdown_timeout_seconds=runtime_settings.task_shutdown_timeout_seconds,
+    )
+    lifecycle = ApplicationLifecycle(
+        settings=runtime_settings,
+        db_manager=db_manager,
+        event_dispatcher=event_dispatcher,
+        task_manager=task_manager,
+    )
 
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
-        logger.info(
-            "Starting Nexa-AI backend",
-            extra={
-                "version": __version__,
-                "environment": runtime_settings.env,
-                "database_configured": db_manager.is_configured,
-                "qdrant_configured": runtime_settings.is_qdrant_configured,
-            },
-        )
-        if db_manager.is_configured:
-            db_health = db_manager.check_connection()
-            if db_health.state == "healthy":
-                logger.info(
-                    "Database connection verified at startup",
-                    extra={"latency_ms": db_health.latency_ms},
-                )
-            else:
-                logger.warning(
-                    "Database unavailable at startup",
-                    extra={"state": db_health.state, "latency_ms": db_health.latency_ms},
-                )
-        yield
-        db_manager.dispose()
-        logger.info("Stopped Nexa-AI backend")
+        del application
+        await lifecycle.startup()
+        try:
+            yield
+        finally:
+            await lifecycle.shutdown()
 
     docs_enabled = runtime_settings.is_docs_enabled
     application = FastAPI(
@@ -84,6 +79,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.state.settings = runtime_settings
     application.state.db_manager = db_manager
     application.state.health_service = health_service
+    application.state.event_dispatcher = event_dispatcher
+    application.state.task_manager = task_manager
+    application.state.lifecycle = lifecycle
 
     # Starlette executes middleware in reverse registration order (last added is outermost).
     # Order from outermost to innermost:

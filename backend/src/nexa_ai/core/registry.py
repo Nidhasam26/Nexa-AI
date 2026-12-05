@@ -114,9 +114,10 @@ ARCHITECTURAL_MODULES: tuple[ModuleDescriptor, ...] = (
     ),
     ModuleDescriptor(
         name="communication",
-        status="scaffolded",
+        status="active",
         responsibility=(
-            "Conversational state management, response formatting, and streaming delivery."
+            "Internal async event dispatcher, bounded background task manager, and "
+            "application lifecycle coordination; streaming and chat sessions planned later."
         ),
     ),
     ModuleDescriptor(
