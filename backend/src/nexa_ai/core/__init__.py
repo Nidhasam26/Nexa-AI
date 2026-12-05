@@ -21,6 +21,14 @@ from nexa_ai.core.orm import (
     TimestampMixin,
     UUIDPrimaryKeyMixin,
 )
+from nexa_ai.core.repository import (
+    DEFAULT_PAGE_LIMIT,
+    MAX_PAGE_LIMIT,
+    BaseRepository,
+    Page,
+    PageRequest,
+)
+from nexa_ai.core.unit_of_work import UnitOfWork, create_unit_of_work
 
 MODULE_STATUS = "active"
 
@@ -40,4 +48,11 @@ __all__ = [
     "TimestampMixin",
     "UUIDPrimaryKeyMixin",
     "discover_models",
+    "DEFAULT_PAGE_LIMIT",
+    "MAX_PAGE_LIMIT",
+    "BaseRepository",
+    "Page",
+    "PageRequest",
+    "UnitOfWork",
+    "create_unit_of_work",
 ]
