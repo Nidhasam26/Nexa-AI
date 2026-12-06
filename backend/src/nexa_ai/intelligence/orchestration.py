@@ -1,17 +1,27 @@
 """Conversation turn orchestration bridging persistence and provider-agnostic inference."""
 
+import asyncio
+import contextlib
 import logging
+import time
 import uuid
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
-from typing import Any
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Any, Literal
+
+from sqlalchemy.exc import SQLAlchemyError
 
 from nexa_ai.communication.models import Message
 from nexa_ai.communication.services import (
     MAX_MESSAGE_CONTENT_LENGTH,
     ConversationService,
 )
-from nexa_ai.core.exceptions import ConflictError, ValidationError
+from nexa_ai.core.exceptions import (
+    ConflictError,
+    NexaError,
+    ServiceUnavailableError,
+    ValidationError,
+)
 from nexa_ai.core.logging import request_id_var
 from nexa_ai.inference import (
     GenerationConfig,
@@ -20,46 +30,199 @@ from nexa_ai.inference import (
     InferenceProvider,
     InferenceRequest,
     InferenceResponseError,
+    InferenceStreamDelta,
+    InferenceTimeoutError,
+    StreamingInferenceProvider,
     TokenUsage,
 )
 
 logger = logging.getLogger("nexa_ai.intelligence.orchestration")
 
+CancelReason = Literal["user_cancelled", "client_disconnected", "server_shutdown"]
+DisconnectChecker = Callable[[], Awaitable[bool]]
+
+
+class ActiveTurnHandle:
+    """In-process runtime control handle for one active conversational turn."""
+
+    def __init__(
+        self,
+        *,
+        owner_id: uuid.UUID,
+        conversation_id: uuid.UUID,
+        turn_id: uuid.UUID | None = None,
+    ) -> None:
+        self.turn_id = turn_id or uuid.uuid4()
+        self.owner_id = owner_id
+        self.conversation_id = conversation_id
+        self.cancel_event = asyncio.Event()
+        self.finished_event = asyncio.Event()
+        self._cancel_reason: CancelReason | None = None
+        self._persisting = False
+        self._provider_task: asyncio.Task[Any] | None = None
+
+    @property
+    def cancel_reason(self) -> CancelReason | None:
+        """Return the reason cancellation was requested, if any."""
+        return self._cancel_reason
+
+    @property
+    def is_cancelled(self) -> bool:
+        """Return True if cancellation has been requested for this turn."""
+        return self.cancel_event.is_set()
+
+    @property
+    def is_persisting(self) -> bool:
+        """Return True once generation succeeded and Transaction B has begun."""
+        return self._persisting
+
+    def mark_persisting(self) -> None:
+        """Mark the atomic point of no return before Transaction B persists the reply."""
+        self._persisting = True
+
+    def attach_provider_task(self, task: asyncio.Task[Any]) -> None:
+        """Bind the upstream provider task so cancellation propagates immediately."""
+        self._provider_task = task
+        if self.cancel_event.is_set() and not task.done():
+            task.cancel()
+
+    def request_cancel(self, reason: CancelReason = "user_cancelled") -> bool:
+        """Request cancellation of this active turn if not yet persisting.
+
+        Returns False if generation already completed and Transaction B has begun
+        committing (preventing DB/client split-brain).
+        """
+        if self._persisting:
+            return False
+        if self._cancel_reason is None:
+            self._cancel_reason = reason
+        self.cancel_event.set()
+        if self._provider_task is not None and not self._provider_task.done():
+            self._provider_task.cancel()
+        return True
+
+    def mark_finished(self) -> None:
+        """Signal that this turn has completed cleanup and released its guard."""
+        self.finished_event.set()
+
 
 class ActiveTurnGuard:
-    """In-process per-conversation active-turn guard.
+    """In-process per-conversation active-turn guard and cancellation registry.
 
-    Rejects overlapping turns on the same ``conversation_id`` within a single
-    worker process with ``ConflictError`` (HTTP 409) without holding any
-    database connection or lock during external inference.
+    Keyed by ``(owner_id, conversation_id)`` so:
+      - Overlapping turns by the same owner on the same conversation fail fast
+        with ``ConflictError`` (HTTP 409) without holding any DB connection.
+      - Another user probing an active ``conversation_id`` does not collide with
+        the owner's key and proceeds to standard ownership validation (HTTP 404).
 
     Important concurrency boundary:
         This guard is strictly **in-process** and does **not** provide
-        cross-worker serialization in multi-process or multi-replica deployments.
-        Database-level sequence integrity across workers remains enforced by
-        PostgreSQL ``SELECT ... FOR UPDATE`` on ``conversations`` and the
-        ``UNIQUE(conversation_id, sequence_number)`` constraint on ``messages``.
+        cross-worker serialization or cross-worker cancellation in multi-process
+        or multi-replica deployments. Database-level sequence integrity across
+        workers remains enforced by PostgreSQL ``SELECT ... FOR UPDATE`` on
+        ``conversations`` and ``UNIQUE(conversation_id, sequence_number)`` on
+        ``messages``.
     """
 
     def __init__(self) -> None:
-        self._active_conversations: set[uuid.UUID] = set()
+        self._active: dict[tuple[uuid.UUID, uuid.UUID], ActiveTurnHandle] = {}
 
-    def is_active(self, conversation_id: uuid.UUID) -> bool:
+    @property
+    def active_count(self) -> int:
+        """Return the number of currently active in-process turns."""
+        return len(self._active)
+
+    def is_active(
+        self,
+        conversation_id: uuid.UUID,
+        *,
+        owner_id: uuid.UUID | None = None,
+    ) -> bool:
         """Return True if a turn is currently in flight for ``conversation_id``."""
-        return conversation_id in self._active_conversations
+        if owner_id is not None:
+            return (owner_id, conversation_id) in self._active
+        return any(cid == conversation_id for (_, cid) in self._active)
 
-    def acquire(self, conversation_id: uuid.UUID) -> None:
-        """Mark ``conversation_id`` active or raise ``ConflictError`` if already running."""
-        if conversation_id in self._active_conversations:
+    def acquire(
+        self,
+        owner_id: uuid.UUID,
+        conversation_id: uuid.UUID,
+    ) -> ActiveTurnHandle:
+        """Mark ``(owner_id, conversation_id)`` active or raise ``ConflictError``."""
+        key = (owner_id, conversation_id)
+        if key in self._active:
             raise ConflictError(
                 "A turn is already in progress for this conversation.",
                 details={"conversation_id": str(conversation_id)},
             )
-        self._active_conversations.add(conversation_id)
+        handle = ActiveTurnHandle(owner_id=owner_id, conversation_id=conversation_id)
+        self._active[key] = handle
+        return handle
 
-    def release(self, conversation_id: uuid.UUID) -> None:
-        """Release ``conversation_id`` safely (idempotent)."""
-        self._active_conversations.discard(conversation_id)
+    def release(
+        self,
+        owner_id: uuid.UUID,
+        conversation_id: uuid.UUID,
+        *,
+        turn_id: uuid.UUID | None = None,
+    ) -> None:
+        """Release ``(owner_id, conversation_id)`` safely (idempotent & turn-scoped)."""
+        key = (owner_id, conversation_id)
+        current = self._active.get(key)
+        if current is None:
+            return
+        if turn_id is not None and current.turn_id != turn_id:
+            return
+        self._active.pop(key, None)
+        current.mark_finished()
+
+    def request_cancel(
+        self,
+        owner_id: uuid.UUID,
+        conversation_id: uuid.UUID,
+        *,
+        reason: CancelReason = "user_cancelled",
+    ) -> ActiveTurnHandle | None:
+        """Request cancellation for an active turn owned by ``owner_id``."""
+        handle = self._active.get((owner_id, conversation_id))
+        if handle is None:
+            return None
+        if not handle.request_cancel(reason):
+            return None
+        return handle
+
+    async def cancel_all_for_shutdown(self, *, timeout_seconds: float = 2.0) -> int:
+        """Cancel all active in-process turns during shutdown and await bounded cleanup."""
+        handles = tuple(self._active.values())
+        if not handles:
+            return 0
+
+        cancelled = 0
+        for handle in handles:
+            if handle.request_cancel("server_shutdown"):
+                cancelled += 1
+
+        wait_tasks = [asyncio.create_task(h.finished_event.wait()) for h in handles]
+        try:
+            done, pending = await asyncio.wait(wait_tasks, timeout=max(0.0, timeout_seconds))
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+            del done
+        finally:
+            for handle in handles:
+                self.release(
+                    handle.owner_id,
+                    handle.conversation_id,
+                    turn_id=handle.turn_id,
+                )
+
+        logger.info(
+            "Shutdown cancelled active inference turns",
+            extra={"cancelled_turns": cancelled, "total_tracked": len(handles)},
+        )
+        return cancelled
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,6 +239,105 @@ class TurnResult:
     latency_ms: float | None
 
 
+@dataclass(frozen=True, slots=True)
+class TurnStartedEvent:
+    """Emitted once an SSE streaming turn starts after Tx A commits."""
+
+    turn_id: uuid.UUID
+    conversation_id: uuid.UUID
+    user_message: Message
+    provider: str
+    model: str
+    request_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class MessageDeltaEvent:
+    """Emitted for each incremental non-empty text delta streamed by the provider."""
+
+    turn_id: uuid.UUID
+    conversation_id: uuid.UUID
+    index: int
+    delta: str
+
+
+@dataclass(frozen=True, slots=True)
+class TurnHeartbeatEvent:
+    """Internal keep-alive marker serialized as an SSE comment line."""
+
+
+@dataclass(frozen=True, slots=True)
+class TurnCompletedEvent:
+    """Terminal SSE event emitted only after Transaction B commits the assistant reply."""
+
+    turn_id: uuid.UUID
+    conversation_id: uuid.UUID
+    result: TurnResult
+    request_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class TurnCancelledEvent:
+    """Terminal SSE event emitted when an active turn is cancelled while connected."""
+
+    turn_id: uuid.UUID
+    conversation_id: uuid.UUID
+    user_message_id: uuid.UUID
+    reason: CancelReason
+    request_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class TurnErrorEvent:
+    """Terminal SSE event emitted on provider, validation, or post-stream persistence error."""
+
+    turn_id: uuid.UUID
+    conversation_id: uuid.UUID
+    code: str
+    message: str
+    retryable: bool
+    user_message_id: uuid.UUID
+    details: dict[str, Any] = field(default_factory=dict)
+    request_id: str | None = None
+
+
+TurnStreamEvent = (
+    TurnStartedEvent
+    | MessageDeltaEvent
+    | TurnHeartbeatEvent
+    | TurnCompletedEvent
+    | TurnCancelledEvent
+    | TurnErrorEvent
+)
+
+
+@dataclass(slots=True)
+class PreparedStreamTurn:
+    """State handed from pre-stream validation/Tx A into the SSE async generator."""
+
+    handle: ActiveTurnHandle
+    guard: ActiveTurnGuard
+    conversation_id: uuid.UUID
+    owner_id: uuid.UUID
+    user_message: Message
+    inference_request: InferenceRequest
+    provider: StreamingInferenceProvider
+    request_id: str | None
+    started_at: float
+    _released: bool = False
+
+    def release(self) -> None:
+        """Release the active-turn guard exactly once (idempotent)."""
+        if self._released:
+            return
+        self._released = True
+        self.guard.release(
+            self.owner_id,
+            self.conversation_id,
+            turn_id=self.handle.turn_id,
+        )
+
+
 def build_inference_messages(
     history: Sequence[Message],
     *,
@@ -83,14 +345,14 @@ def build_inference_messages(
 ) -> tuple[InferenceMessage, ...]:
     """Convert persisted ``Message`` history into provider-agnostic ``InferenceMessage``s.
 
-    Explicit Phase 2.2 history role policy:
+    Explicit Phase 2.2/2.3 history role policy:
       - ``user`` -> included chronologically as ``InferenceMessage(role='user')``.
       - ``assistant`` -> included chronologically as ``InferenceMessage(role='assistant')``.
       - ``system`` -> included chronologically as ``InferenceMessage(role='system')``;
         provider adapters (such as Gemini) merge these after server-configured system
         instructions in chronological order.
-      - ``tool`` -> explicitly skipped in Phase 2.2 (tool execution is not yet enabled);
-        only the skipped message count is logged at DEBUG level, never message content.
+      - ``tool`` -> explicitly skipped until tool execution is implemented; only the
+        skipped message count is logged at DEBUG level, never message content.
     """
     converted: list[InferenceMessage] = []
     skipped_tool_count = 0
@@ -109,7 +371,7 @@ def build_inference_messages(
 
     if skipped_tool_count > 0:
         logger.debug(
-            "Skipped historical tool messages during Phase 2.2 inference assembly",
+            "Skipped historical tool messages during inference assembly",
             extra={
                 "conversation_id": str(conversation_id),
                 "skipped_tool_messages": skipped_tool_count,
@@ -122,14 +384,14 @@ def build_inference_messages(
 class TurnOrchestrator:
     """Coordinates split-transaction persistence and provider-agnostic AI inference.
 
-    Transaction boundary guarantee:
+    Transaction boundary guarantee (non-streaming and streaming):
       - Transaction A persists the user message and loads bounded history, then
         commits and releases the database connection **before** inference begins.
-      - External inference runs asynchronously with **zero** DB connections held.
+      - External inference/streaming runs asynchronously with **zero** DB connections held.
       - Transaction B revalidates user status, conversation ownership, and active
-        conversation status before persisting the assistant reply.
-      - Provider failures preserve the user message and never persist empty or
-        partial assistant rows.
+        conversation status before persisting the completed assistant reply.
+      - Provider failures, timeouts, and cancellations preserve the user message
+        and never persist empty or incomplete assistant rows.
     """
 
     def __init__(
@@ -141,6 +403,9 @@ class TurnOrchestrator:
         max_history_messages: int = 50,
         max_output_tokens: int = 2048,
         timeout_seconds: float = 30.0,
+        stream_heartbeat_seconds: float = 15.0,
+        stream_idle_timeout_seconds: float = 30.0,
+        stream_max_duration_seconds: float = 180.0,
         default_system_prompt: str | None = None,
     ) -> None:
         self._conversation_service = conversation_service
@@ -149,11 +414,70 @@ class TurnOrchestrator:
         self._max_history_messages = max_history_messages
         self._max_output_tokens = max_output_tokens
         self._timeout_seconds = timeout_seconds
+        self._stream_heartbeat_seconds = stream_heartbeat_seconds
+        self._stream_idle_timeout_seconds = stream_idle_timeout_seconds
+        self._stream_max_duration_seconds = stream_max_duration_seconds
         self._default_system_prompt = (
             default_system_prompt.strip()
             if default_system_prompt and default_system_prompt.strip()
             else None
         )
+
+    def _build_generation_config(
+        self,
+        *,
+        temperature: float | None,
+        max_output_tokens: int | None,
+        top_p: float | None,
+    ) -> GenerationConfig:
+        effective_max_tokens = (
+            self._max_output_tokens if max_output_tokens is None else max_output_tokens
+        )
+        if effective_max_tokens < 1 or effective_max_tokens > self._max_output_tokens:
+            raise ValidationError(
+                f"max_output_tokens must be between 1 and {self._max_output_tokens}.",
+                details={
+                    "field": "max_output_tokens",
+                    "max_output_tokens": self._max_output_tokens,
+                },
+            )
+
+        # Always enforce the server-configured default model (no client overrides).
+        return GenerationConfig(
+            model=self._inference_provider.default_model,
+            temperature=temperature,
+            max_output_tokens=effective_max_tokens,
+            top_p=top_p,
+            system_instruction=self._default_system_prompt,
+        )
+
+    @staticmethod
+    def _build_assistant_metadata(
+        *,
+        provider: str,
+        model: str,
+        user_message_id: uuid.UUID,
+        finish_reason: str | None,
+        latency_ms: float | None,
+        usage: TokenUsage | None,
+        streamed: bool = False,
+    ) -> dict[str, Any]:
+        assistant_metadata: dict[str, Any] = {
+            "provider": provider,
+            "model": model,
+            "in_reply_to_message_id": str(user_message_id),
+        }
+        if streamed:
+            assistant_metadata["streamed"] = True
+        if finish_reason is not None:
+            assistant_metadata["finish_reason"] = finish_reason
+        if latency_ms is not None:
+            assistant_metadata["latency_ms"] = latency_ms
+        if usage is not None:
+            usage_dict = usage.to_metadata()
+            if usage_dict:
+                assistant_metadata["usage"] = usage_dict
+        return assistant_metadata
 
     async def execute_turn(
         self,
@@ -167,29 +491,13 @@ class TurnOrchestrator:
         top_p: float | None = None,
     ) -> TurnResult:
         """Execute one non-streaming conversational turn with split DB transactions."""
-        effective_max_tokens = (
-            self._max_output_tokens if max_output_tokens is None else max_output_tokens
-        )
-        if effective_max_tokens < 1 or effective_max_tokens > self._max_output_tokens:
-            raise ValidationError(
-                f"max_output_tokens must be between 1 and {self._max_output_tokens}.",
-                details={
-                    "field": "max_output_tokens",
-                    "max_output_tokens": self._max_output_tokens,
-                },
-            )
-
-        # Always enforce the server-configured default model in Phase 2.2
-        # (no client-supplied model overrides permitted).
-        gen_config = GenerationConfig(
-            model=self._inference_provider.default_model,
+        gen_config = self._build_generation_config(
             temperature=temperature,
-            max_output_tokens=effective_max_tokens,
+            max_output_tokens=max_output_tokens,
             top_p=top_p,
-            system_instruction=self._default_system_prompt,
         )
 
-        self._active_turn_guard.acquire(conversation_id)
+        handle = self._active_turn_guard.acquire(owner_id, conversation_id)
         try:
             # Phase 1 (Short DB Tx A): Validate owner & conversation, persist user
             # message, load bounded recent history, commit and release DB connection.
@@ -243,19 +551,15 @@ class TurnOrchestrator:
 
             # Phase 3 (Short DB Tx B): Revalidate user status, ownership, and active
             # conversation status under FOR UPDATE before persisting assistant reply.
-            assistant_metadata: dict[str, Any] = {
-                "provider": response.provider,
-                "model": response.model,
-                "in_reply_to_message_id": str(user_message.id),
-            }
-            if response.finish_reason is not None:
-                assistant_metadata["finish_reason"] = response.finish_reason
-            if response.latency_ms is not None:
-                assistant_metadata["latency_ms"] = response.latency_ms
-            if response.usage is not None:
-                usage_dict = response.usage.to_metadata()
-                if usage_dict:
-                    assistant_metadata["usage"] = usage_dict
+            handle.mark_persisting()
+            assistant_metadata = self._build_assistant_metadata(
+                provider=response.provider,
+                model=response.model,
+                user_message_id=user_message.id,
+                finish_reason=response.finish_reason,
+                latency_ms=response.latency_ms,
+                usage=response.usage,
+            )
 
             assistant_message = await self._conversation_service.append_generated_message(
                 conversation_id=conversation_id,
@@ -289,12 +593,497 @@ class TurnOrchestrator:
                 latency_ms=response.latency_ms,
             )
         finally:
-            self._active_turn_guard.release(conversation_id)
+            self._active_turn_guard.release(
+                owner_id,
+                conversation_id,
+                turn_id=handle.turn_id,
+            )
+
+    async def prepare_streaming_turn(
+        self,
+        *,
+        conversation_id: uuid.UUID,
+        owner_id: uuid.UUID,
+        content: str,
+        metadata: Mapping[str, Any] | None = None,
+        temperature: float | None = None,
+        max_output_tokens: int | None = None,
+        top_p: float | None = None,
+    ) -> PreparedStreamTurn:
+        """Run pre-stream validation, acquire ActiveTurnGuard, and commit Transaction A.
+
+        Executed before HTTP streaming headers are sent so validation, auth,
+        ownership (404), archived/concurrent conflict (409), and pre-stream DB
+        errors (503) return standard HTTP JSON error responses.
+        """
+        if not isinstance(self._inference_provider, StreamingInferenceProvider):
+            raise ServiceUnavailableError(
+                "Configured AI inference provider does not support streaming."
+            )
+
+        gen_config = self._build_generation_config(
+            temperature=temperature,
+            max_output_tokens=max_output_tokens,
+            top_p=top_p,
+        )
+
+        handle = self._active_turn_guard.acquire(owner_id, conversation_id)
+        try:
+            user_message, history = (
+                await self._conversation_service.append_user_message_and_load_history(
+                    conversation_id=conversation_id,
+                    owner_id=owner_id,
+                    content=content,
+                    metadata=metadata,
+                    history_limit=self._max_history_messages,
+                )
+            )
+            inference_messages = build_inference_messages(
+                history,
+                conversation_id=conversation_id,
+            )
+            req_id = request_id_var.get()
+            inference_request = InferenceRequest(
+                messages=inference_messages,
+                config=gen_config,
+                request_id=req_id,
+                timeout_seconds=self._stream_idle_timeout_seconds,
+            )
+            return PreparedStreamTurn(
+                handle=handle,
+                guard=self._active_turn_guard,
+                conversation_id=conversation_id,
+                owner_id=owner_id,
+                user_message=user_message,
+                inference_request=inference_request,
+                provider=self._inference_provider,
+                request_id=req_id,
+                started_at=time.perf_counter(),
+            )
+        except BaseException:
+            self._active_turn_guard.release(
+                owner_id,
+                conversation_id,
+                turn_id=handle.turn_id,
+            )
+            raise
+
+    async def stream_prepared_turn(
+        self,
+        prepared: PreparedStreamTurn,
+        *,
+        is_disconnected: DisconnectChecker | None = None,
+    ) -> AsyncIterator[TurnStreamEvent]:
+        """Stream deltas with zero DB connections held, then persist via Transaction B."""
+        handle = prepared.handle
+        provider = prepared.provider
+        model = prepared.inference_request.config.model or provider.default_model
+        queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue(maxsize=4)
+        producer_task: asyncio.Task[None] | None = None
+
+        async def _check_disconnected() -> bool:
+            if is_disconnected is None:
+                return False
+            try:
+                return await is_disconnected()
+            except Exception:
+                return False
+
+        async def _produce() -> None:
+            try:
+                async for delta in provider.stream(prepared.inference_request):
+                    await queue.put(("delta", delta))
+                await queue.put(("done", None))
+            except asyncio.CancelledError:
+                raise
+            except InferenceError as exc:
+                await queue.put(("inference_error", exc))
+            except Exception as exc:
+                await queue.put(("unexpected_error", exc))
+
+        async def _stop_producer() -> None:
+            if producer_task is not None and not producer_task.done():
+                producer_task.cancel()
+            if producer_task is not None:
+                with contextlib.suppress(BaseException):
+                    await asyncio.wait_for(
+                        asyncio.gather(producer_task, return_exceptions=True),
+                        timeout=2.0,
+                    )
+
+        try:
+            yield TurnStartedEvent(
+                turn_id=handle.turn_id,
+                conversation_id=prepared.conversation_id,
+                user_message=prepared.user_message,
+                provider=provider.provider_name,
+                model=model,
+                request_id=prepared.request_id,
+            )
+
+            producer_task = asyncio.create_task(
+                _produce(),
+                name=f"nexa-stream:{handle.turn_id.hex[:8]}",
+            )
+            handle.attach_provider_task(producer_task)
+
+            chunks: list[str] = []
+            total_chars = 0
+            chunk_index = 0
+            last_finish_reason: str | None = None
+            last_usage: TokenUsage | None = None
+            deadline = time.monotonic() + self._stream_max_duration_seconds
+
+            while True:
+                if handle.is_cancelled:
+                    await _stop_producer()
+                    reason = handle.cancel_reason or "user_cancelled"
+                    logger.info(
+                        "Streaming turn cancelled; incomplete draft discarded",
+                        extra={
+                            "turn_id": str(handle.turn_id),
+                            "conversation_id": str(prepared.conversation_id),
+                            "user_message_id": str(prepared.user_message.id),
+                            "reason": reason,
+                            "chunk_count": chunk_index,
+                        },
+                    )
+                    if reason != "client_disconnected" and not await _check_disconnected():
+                        yield TurnCancelledEvent(
+                            turn_id=handle.turn_id,
+                            conversation_id=prepared.conversation_id,
+                            user_message_id=prepared.user_message.id,
+                            reason=reason,
+                            request_id=prepared.request_id,
+                        )
+                    return
+
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    await _stop_producer()
+                    timeout_exc = InferenceTimeoutError(provider=provider.provider_name)
+                    timeout_exc.details["user_message_id"] = str(prepared.user_message.id)
+                    logger.warning(
+                        "Streaming turn exceeded max duration; draft discarded",
+                        extra={
+                            "turn_id": str(handle.turn_id),
+                            "conversation_id": str(prepared.conversation_id),
+                            "user_message_id": str(prepared.user_message.id),
+                            "provider": provider.provider_name,
+                            "chunk_count": chunk_index,
+                        },
+                    )
+                    yield TurnErrorEvent(
+                        turn_id=handle.turn_id,
+                        conversation_id=prepared.conversation_id,
+                        code=timeout_exc.error_code,
+                        message=timeout_exc.message,
+                        retryable=timeout_exc.retryable,
+                        user_message_id=prepared.user_message.id,
+                        details=dict(timeout_exc.details),
+                        request_id=prepared.request_id,
+                    )
+                    return
+
+                wait_slice = min(self._stream_heartbeat_seconds, remaining)
+                get_task: asyncio.Task[tuple[str, Any]] = asyncio.create_task(queue.get())
+                cancel_task: asyncio.Task[bool] = asyncio.create_task(handle.cancel_event.wait())
+                try:
+                    done, pending = await asyncio.wait(
+                        (get_task, cancel_task),
+                        timeout=wait_slice,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    for pending_task in pending:
+                        pending_task.cancel()
+                    if pending:
+                        await asyncio.gather(*pending, return_exceptions=True)
+                except BaseException:
+                    for t in (get_task, cancel_task):
+                        if not t.done():
+                            t.cancel()
+                    await asyncio.gather(get_task, cancel_task, return_exceptions=True)
+                    raise
+
+                if cancel_task in done or handle.is_cancelled:
+                    continue
+
+                if get_task not in done:
+                    if await _check_disconnected():
+                        handle.request_cancel("client_disconnected")
+                        continue
+                    yield TurnHeartbeatEvent()
+                    continue
+
+                kind, payload = get_task.result()
+                if kind == "done":
+                    break
+
+                if kind == "inference_error":
+                    await _stop_producer()
+                    inf_exc: InferenceError = payload
+                    inf_exc.details["user_message_id"] = str(prepared.user_message.id)
+                    logger.warning(
+                        "Streaming inference failed; user message preserved, draft discarded",
+                        extra={
+                            "turn_id": str(handle.turn_id),
+                            "conversation_id": str(prepared.conversation_id),
+                            "user_message_id": str(prepared.user_message.id),
+                            "provider": inf_exc.provider,
+                            "error_code": inf_exc.error_code,
+                            "retryable": inf_exc.retryable,
+                            "chunk_count": chunk_index,
+                        },
+                    )
+                    yield TurnErrorEvent(
+                        turn_id=handle.turn_id,
+                        conversation_id=prepared.conversation_id,
+                        code=inf_exc.error_code,
+                        message=inf_exc.message,
+                        retryable=inf_exc.retryable,
+                        user_message_id=prepared.user_message.id,
+                        details=dict(inf_exc.details),
+                        request_id=prepared.request_id,
+                    )
+                    return
+
+                if kind == "unexpected_error":
+                    await _stop_producer()
+                    unexpected_exc: Exception = payload
+                    logger.error(
+                        "Unexpected error during streaming inference; draft discarded",
+                        extra={
+                            "turn_id": str(handle.turn_id),
+                            "conversation_id": str(prepared.conversation_id),
+                            "user_message_id": str(prepared.user_message.id),
+                            "provider": provider.provider_name,
+                            "error_type": type(unexpected_exc).__name__,
+                        },
+                    )
+                    yield TurnErrorEvent(
+                        turn_id=handle.turn_id,
+                        conversation_id=prepared.conversation_id,
+                        code="inference_error",
+                        message="An unexpected error occurred during AI generation.",
+                        retryable=False,
+                        user_message_id=prepared.user_message.id,
+                        details={
+                            "provider": provider.provider_name,
+                            "retryable": False,
+                            "user_message_id": str(prepared.user_message.id),
+                        },
+                        request_id=prepared.request_id,
+                    )
+                    return
+
+                delta: InferenceStreamDelta = payload
+                if delta.finish_reason is not None:
+                    last_finish_reason = delta.finish_reason
+                if delta.usage is not None:
+                    last_usage = delta.usage
+                if delta.text:
+                    total_chars += len(delta.text)
+                    if total_chars > MAX_MESSAGE_CONTENT_LENGTH:
+                        await _stop_producer()
+                        size_exc = InferenceResponseError(
+                            provider=provider.provider_name,
+                            reason="output_too_large",
+                            details={"user_message_id": str(prepared.user_message.id)},
+                        )
+                        logger.warning(
+                            "Streaming output exceeded max message length; draft discarded",
+                            extra={
+                                "turn_id": str(handle.turn_id),
+                                "conversation_id": str(prepared.conversation_id),
+                                "user_message_id": str(prepared.user_message.id),
+                                "provider": provider.provider_name,
+                                "chunk_count": chunk_index,
+                            },
+                        )
+                        yield TurnErrorEvent(
+                            turn_id=handle.turn_id,
+                            conversation_id=prepared.conversation_id,
+                            code=size_exc.error_code,
+                            message=size_exc.message,
+                            retryable=False,
+                            user_message_id=prepared.user_message.id,
+                            details=dict(size_exc.details),
+                            request_id=prepared.request_id,
+                        )
+                        return
+
+                    chunks.append(delta.text)
+                    yield MessageDeltaEvent(
+                        turn_id=handle.turn_id,
+                        conversation_id=prepared.conversation_id,
+                        index=chunk_index,
+                        delta=delta.text,
+                    )
+                    chunk_index += 1
+
+            # Cancellation vs completion race check BEFORE entering Transaction B.
+            if handle.is_cancelled or await _check_disconnected():
+                if not handle.is_cancelled:
+                    handle.request_cancel("client_disconnected")
+                reason = handle.cancel_reason or "user_cancelled"
+                if reason != "client_disconnected" and not await _check_disconnected():
+                    yield TurnCancelledEvent(
+                        turn_id=handle.turn_id,
+                        conversation_id=prepared.conversation_id,
+                        user_message_id=prepared.user_message.id,
+                        reason=reason,
+                        request_id=prepared.request_id,
+                    )
+                return
+
+            combined_text = "".join(chunks)
+            if not combined_text or not combined_text.strip():
+                empty_exc = InferenceResponseError(
+                    provider=provider.provider_name,
+                    reason="empty_or_blocked_content",
+                    details={"user_message_id": str(prepared.user_message.id)},
+                )
+                logger.warning(
+                    "Streaming inference yielded empty response; nothing persisted",
+                    extra={
+                        "turn_id": str(handle.turn_id),
+                        "conversation_id": str(prepared.conversation_id),
+                        "user_message_id": str(prepared.user_message.id),
+                        "provider": provider.provider_name,
+                    },
+                )
+                yield TurnErrorEvent(
+                    turn_id=handle.turn_id,
+                    conversation_id=prepared.conversation_id,
+                    code=empty_exc.error_code,
+                    message=empty_exc.message,
+                    retryable=False,
+                    user_message_id=prepared.user_message.id,
+                    details=dict(empty_exc.details),
+                    request_id=prepared.request_id,
+                )
+                return
+
+            # Phase 3 (Short DB Tx B): Mark point of no return and revalidate user status,
+            # conversation ownership, and active conversation status before persistence.
+            handle.mark_persisting()
+            latency_ms = round((time.perf_counter() - prepared.started_at) * 1000.0, 2)
+            assistant_metadata = self._build_assistant_metadata(
+                provider=provider.provider_name,
+                model=model,
+                user_message_id=prepared.user_message.id,
+                finish_reason=last_finish_reason,
+                latency_ms=latency_ms,
+                usage=last_usage,
+                streamed=True,
+            )
+
+            try:
+                assistant_message = await self._conversation_service.append_generated_message(
+                    conversation_id=prepared.conversation_id,
+                    owner_id=prepared.owner_id,
+                    role="assistant",
+                    content=combined_text,
+                    metadata=assistant_metadata,
+                )
+            except NexaError as exc:
+                logger.warning(
+                    "Post-stream persistence rejected due to conversation or user state",
+                    extra={
+                        "turn_id": str(handle.turn_id),
+                        "conversation_id": str(prepared.conversation_id),
+                        "user_message_id": str(prepared.user_message.id),
+                        "error_code": exc.error_code,
+                    },
+                )
+                details = dict(exc.details)
+                details["user_message_id"] = str(prepared.user_message.id)
+                yield TurnErrorEvent(
+                    turn_id=handle.turn_id,
+                    conversation_id=prepared.conversation_id,
+                    code=exc.error_code,
+                    message=exc.message,
+                    retryable=False,
+                    user_message_id=prepared.user_message.id,
+                    details=details,
+                    request_id=prepared.request_id,
+                )
+                return
+            except SQLAlchemyError as exc:
+                logger.error(
+                    "Database error persisting streamed assistant message",
+                    extra={
+                        "turn_id": str(handle.turn_id),
+                        "conversation_id": str(prepared.conversation_id),
+                        "user_message_id": str(prepared.user_message.id),
+                        "error_type": type(exc).__name__,
+                    },
+                )
+                yield TurnErrorEvent(
+                    turn_id=handle.turn_id,
+                    conversation_id=prepared.conversation_id,
+                    code="service_unavailable",
+                    message="Database is currently unavailable.",
+                    retryable=True,
+                    user_message_id=prepared.user_message.id,
+                    details={"user_message_id": str(prepared.user_message.id)},
+                    request_id=prepared.request_id,
+                )
+                return
+
+            turn_result = TurnResult(
+                conversation_id=prepared.conversation_id,
+                user_message=prepared.user_message,
+                assistant_message=assistant_message,
+                provider=provider.provider_name,
+                model=model,
+                finish_reason=last_finish_reason,
+                usage=last_usage,
+                latency_ms=latency_ms,
+            )
+            logger.info(
+                "Streaming conversation turn completed",
+                extra={
+                    "turn_id": str(handle.turn_id),
+                    "conversation_id": str(prepared.conversation_id),
+                    "user_message_id": str(prepared.user_message.id),
+                    "assistant_message_id": str(assistant_message.id),
+                    "provider": provider.provider_name,
+                    "model": model,
+                    "finish_reason": last_finish_reason,
+                    "chunk_count": chunk_index,
+                    "latency_ms": latency_ms,
+                },
+            )
+            yield TurnCompletedEvent(
+                turn_id=handle.turn_id,
+                conversation_id=prepared.conversation_id,
+                result=turn_result,
+                request_id=prepared.request_id,
+            )
+        except asyncio.CancelledError:
+            if not handle.is_cancelled and not handle.is_persisting:
+                handle.request_cancel("client_disconnected")
+            raise
+        finally:
+            await _stop_producer()
+            prepared.release()
 
 
 __all__ = [
     "ActiveTurnGuard",
+    "ActiveTurnHandle",
+    "CancelReason",
+    "DisconnectChecker",
+    "MessageDeltaEvent",
+    "PreparedStreamTurn",
+    "TurnCancelledEvent",
+    "TurnCompletedEvent",
+    "TurnErrorEvent",
+    "TurnHeartbeatEvent",
     "TurnOrchestrator",
     "TurnResult",
+    "TurnStartedEvent",
+    "TurnStreamEvent",
     "build_inference_messages",
 ]

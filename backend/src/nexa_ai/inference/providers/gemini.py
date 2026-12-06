@@ -1,8 +1,10 @@
 """Isolated async Google Gemini REST adapter built on HTTPX."""
 
+import json
 import logging
 import re
 import time
+from collections.abc import AsyncIterator
 from typing import Any
 
 import httpx
@@ -10,6 +12,7 @@ import httpx
 from nexa_ai.inference.contracts import (
     InferenceRequest,
     InferenceResponse,
+    InferenceStreamDelta,
     TokenUsage,
 )
 from nexa_ai.inference.errors import (
@@ -236,6 +239,135 @@ class GeminiInferenceProvider:
             provider_request_id=provider_request_id,
         )
 
+    def _parse_stream_chunk(self, data: Any) -> InferenceStreamDelta:
+        """Parse one Gemini SSE JSON chunk into a provider-independent delta."""
+        if not isinstance(data, dict):
+            raise InferenceResponseError(
+                provider=self.provider_name,
+                reason="malformed_stream_chunk",
+            )
+
+        candidates = data.get("candidates")
+        text = ""
+        finish_reason: str | None = None
+
+        if isinstance(candidates, list) and candidates:
+            first_candidate = candidates[0]
+            if not isinstance(first_candidate, dict):
+                raise InferenceResponseError(
+                    provider=self.provider_name,
+                    reason="malformed_stream_chunk",
+                )
+            finish_reason_raw = first_candidate.get("finishReason")
+            if isinstance(finish_reason_raw, str):
+                finish_reason = finish_reason_raw.lower()
+            content_obj = first_candidate.get("content")
+            parts = content_obj.get("parts") if isinstance(content_obj, dict) else None
+            if isinstance(parts, list):
+                text = "".join(
+                    part["text"]
+                    for part in parts
+                    if isinstance(part, dict) and isinstance(part.get("text"), str)
+                )
+        else:
+            prompt_feedback = data.get("promptFeedback")
+            if (
+                isinstance(prompt_feedback, dict)
+                and isinstance(prompt_feedback.get("blockReason"), str)
+            ):
+                raise InferenceResponseError(
+                    provider=self.provider_name,
+                    reason="prompt_blocked",
+                )
+
+        usage: TokenUsage | None = None
+        usage_raw = data.get("usageMetadata")
+        if isinstance(usage_raw, dict):
+            prompt_tokens = _parse_optional_int(usage_raw.get("promptTokenCount"))
+            completion_tokens = _parse_optional_int(usage_raw.get("candidatesTokenCount"))
+            total_tokens = _parse_optional_int(usage_raw.get("totalTokenCount"))
+            if any(v is not None for v in (prompt_tokens, completion_tokens, total_tokens)):
+                usage = TokenUsage(
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
+                    total_tokens=total_tokens,
+                )
+
+        provider_request_id = (
+            data["responseId"] if isinstance(data.get("responseId"), str) else None
+        )
+
+        return InferenceStreamDelta(
+            text=text,
+            finish_reason=finish_reason,
+            usage=usage,
+            provider_request_id=provider_request_id,
+        )
+
+    def _raise_for_upstream_status(
+        self,
+        *,
+        status_code: int,
+        retry_after_header: str | None,
+        model: str,
+        latency_ms: float,
+    ) -> None:
+        if status_code in {401, 403}:
+            logger.error(
+                "Gemini provider rejected authentication credentials",
+                extra={
+                    "provider": self.provider_name,
+                    "model": model,
+                    "upstream_status": status_code,
+                    "latency_ms": latency_ms,
+                },
+            )
+            raise InferenceAuthenticationError(provider=self.provider_name)
+
+        if status_code == 429:
+            retry_after = _parse_retry_after(retry_after_header)
+            logger.warning(
+                "Gemini provider rate limit reached",
+                extra={
+                    "provider": self.provider_name,
+                    "model": model,
+                    "upstream_status": status_code,
+                    "retry_after_seconds": retry_after,
+                    "latency_ms": latency_ms,
+                },
+            )
+            raise InferenceRateLimitError(
+                provider=self.provider_name,
+                retry_after_seconds=retry_after,
+            )
+
+        if 500 <= status_code <= 599:
+            logger.warning(
+                "Gemini provider returned server error",
+                extra={
+                    "provider": self.provider_name,
+                    "model": model,
+                    "upstream_status": status_code,
+                    "latency_ms": latency_ms,
+                },
+            )
+            raise InferenceUnavailableError(provider=self.provider_name)
+
+        if status_code != 200:
+            logger.warning(
+                "Gemini provider rejected request with non-200 status",
+                extra={
+                    "provider": self.provider_name,
+                    "model": model,
+                    "upstream_status": status_code,
+                    "latency_ms": latency_ms,
+                },
+            )
+            raise InferenceResponseError(
+                provider=self.provider_name,
+                reason="upstream_rejected_request",
+            )
+
     async def generate(self, request: InferenceRequest) -> InferenceResponse:
         """Execute a non-streaming ``generateContent`` call against Google Gemini."""
         model = _validate_model_name(request.config.model or self._default_model)
@@ -286,63 +418,12 @@ class GeminiInferenceProvider:
             raise InferenceUnavailableError(provider=self.provider_name) from None
 
         latency_ms = round((time.perf_counter() - start) * 1000.0, 2)
-        status_code = response.status_code
-
-        if status_code in {401, 403}:
-            logger.error(
-                "Gemini provider rejected authentication credentials",
-                extra={
-                    "provider": self.provider_name,
-                    "model": model,
-                    "upstream_status": status_code,
-                    "latency_ms": latency_ms,
-                },
-            )
-            raise InferenceAuthenticationError(provider=self.provider_name)
-
-        if status_code == 429:
-            retry_after = _parse_retry_after(response.headers.get("retry-after"))
-            logger.warning(
-                "Gemini provider rate limit reached",
-                extra={
-                    "provider": self.provider_name,
-                    "model": model,
-                    "upstream_status": status_code,
-                    "retry_after_seconds": retry_after,
-                    "latency_ms": latency_ms,
-                },
-            )
-            raise InferenceRateLimitError(
-                provider=self.provider_name,
-                retry_after_seconds=retry_after,
-            )
-
-        if 500 <= status_code <= 599:
-            logger.warning(
-                "Gemini provider returned server error",
-                extra={
-                    "provider": self.provider_name,
-                    "model": model,
-                    "upstream_status": status_code,
-                    "latency_ms": latency_ms,
-                },
-            )
-            raise InferenceUnavailableError(provider=self.provider_name)
-
-        if status_code != 200:
-            logger.warning(
-                "Gemini provider rejected request with non-200 status",
-                extra={
-                    "provider": self.provider_name,
-                    "model": model,
-                    "upstream_status": status_code,
-                    "latency_ms": latency_ms,
-                },
-            )
-            raise InferenceResponseError(
-                provider=self.provider_name,
-                reason="upstream_rejected_request",
-            )
+        self._raise_for_upstream_status(
+            status_code=response.status_code,
+            retry_after_header=response.headers.get("retry-after"),
+            model=model,
+            latency_ms=latency_ms,
+        )
 
         try:
             body = response.json()
@@ -372,6 +453,128 @@ class GeminiInferenceProvider:
             },
         )
         return result
+
+    async def stream(
+        self,
+        request: InferenceRequest,
+    ) -> AsyncIterator[InferenceStreamDelta]:
+        """Stream incremental text deltas from Gemini ``:streamGenerateContent?alt=sse``.
+
+        Sends ``NEXA_GEMINI_API_KEY`` strictly via ``x-goog-api-key`` header and closes
+        the underlying HTTPX stream immediately upon completion, error, or cancellation.
+        """
+        model = _validate_model_name(request.config.model or self._default_model)
+        url = f"{self._base_url}/models/{model}:streamGenerateContent"
+        payload = self._build_payload(request)
+        headers = {
+            "x-goog-api-key": self._api_key,
+            "Content-Type": "application/json",
+            "Accept": "text/event-stream",
+        }
+        idle_timeout = (
+            request.timeout_seconds
+            if request.timeout_seconds is not None
+            else self._timeout_seconds
+        )
+        timeout = httpx.Timeout(
+            connect=min(10.0, idle_timeout),
+            read=idle_timeout,
+            write=min(10.0, idle_timeout),
+            pool=min(10.0, idle_timeout),
+        )
+
+        start = time.perf_counter()
+        chunk_count = 0
+
+        def _decode_event_lines(lines: list[str]) -> InferenceStreamDelta | None:
+            raw_data = "\n".join(lines).strip()
+            if not raw_data or raw_data == "[DONE]":
+                return None
+            try:
+                parsed = json.loads(raw_data)
+            except ValueError:
+                raise InferenceResponseError(
+                    provider=self.provider_name,
+                    reason="malformed_stream_chunk",
+                ) from None
+            return self._parse_stream_chunk(parsed)
+
+        try:
+            async with self._client.stream(
+                "POST",
+                url,
+                params={"alt": "sse"},
+                json=payload,
+                headers=headers,
+                timeout=timeout,
+            ) as response:
+                latency_ms = round((time.perf_counter() - start) * 1000.0, 2)
+                self._raise_for_upstream_status(
+                    status_code=response.status_code,
+                    retry_after_header=response.headers.get("retry-after"),
+                    model=model,
+                    latency_ms=latency_ms,
+                )
+
+                data_lines: list[str] = []
+                async for raw_line in response.aiter_lines():
+                    line = raw_line.rstrip("\r")
+                    if not line:
+                        if data_lines:
+                            delta = _decode_event_lines(data_lines)
+                            data_lines.clear()
+                            if delta is not None:
+                                chunk_count += 1
+                                yield delta
+                        continue
+                    if line.startswith(":"):
+                        continue
+                    if line.startswith("data:"):
+                        data_lines.append(line[5:].lstrip(" "))
+
+                if data_lines:
+                    delta = _decode_event_lines(data_lines)
+                    data_lines.clear()
+                    if delta is not None:
+                        chunk_count += 1
+                        yield delta
+        except httpx.TimeoutException as exc:
+            latency_ms = round((time.perf_counter() - start) * 1000.0, 2)
+            logger.warning(
+                "Gemini streaming inference timed out",
+                extra={
+                    "provider": self.provider_name,
+                    "model": model,
+                    "latency_ms": latency_ms,
+                    "chunk_count": chunk_count,
+                    "error_type": type(exc).__name__,
+                },
+            )
+            raise InferenceTimeoutError(provider=self.provider_name) from None
+        except httpx.HTTPError as exc:
+            latency_ms = round((time.perf_counter() - start) * 1000.0, 2)
+            logger.warning(
+                "Gemini streaming transport error",
+                extra={
+                    "provider": self.provider_name,
+                    "model": model,
+                    "latency_ms": latency_ms,
+                    "chunk_count": chunk_count,
+                    "error_type": type(exc).__name__,
+                },
+            )
+            raise InferenceUnavailableError(provider=self.provider_name) from None
+
+        latency_ms = round((time.perf_counter() - start) * 1000.0, 2)
+        logger.info(
+            "Gemini streaming inference completed",
+            extra={
+                "provider": self.provider_name,
+                "model": model,
+                "latency_ms": latency_ms,
+                "chunk_count": chunk_count,
+            },
+        )
 
     async def aclose(self) -> None:
         """Close the owned HTTPX async client cleanly."""

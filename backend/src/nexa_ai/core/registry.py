@@ -46,8 +46,9 @@ ARCHITECTURAL_MODULES: tuple[ModuleDescriptor, ...] = (
         name="intelligence",
         status="active",
         responsibility=(
-            "Conversational turn orchestration bridging persistence and provider-agnostic "
-            "AI inference with split transactions and in-process turn concurrency guards."
+            "Conversational turn orchestration (non-streaming and SSE streaming) bridging "
+            "persistence and provider-agnostic AI inference with split transactions and "
+            "in-process turn concurrency/cancellation guards."
         ),
     ),
     ModuleDescriptor(
@@ -61,8 +62,9 @@ ARCHITECTURAL_MODULES: tuple[ModuleDescriptor, ...] = (
         name="inference",
         status="active",
         responsibility=(
-            "Provider-agnostic AI inference contracts, typed provider errors, deterministic "
-            "mock provider, and async Google Gemini REST adapter."
+            "Provider-agnostic AI inference contracts (non-streaming and async delta "
+            "streaming), typed provider errors, deterministic mock provider, and async "
+            "Google Gemini REST adapter."
         ),
     ),
     ModuleDescriptor(

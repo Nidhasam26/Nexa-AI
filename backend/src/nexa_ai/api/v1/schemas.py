@@ -280,10 +280,19 @@ class TurnResponse(BaseModel):
         )
 
 
+class CancelTurnResponse(BaseModel):
+    """Public DTO confirming explicit cancellation of an active in-process turn."""
+
+    status: Literal["cancellation_requested"] = "cancellation_requested"
+    conversation_id: uuid.UUID
+    turn_id: uuid.UUID
+
+
 __all__ = [
     "AuthLoginRequest",
     "AuthRegisterRequest",
     "AuthTokenResponse",
+    "CancelTurnResponse",
     "ConversationResponse",
     "CreateConversationRequest",
     "CreateTurnRequest",

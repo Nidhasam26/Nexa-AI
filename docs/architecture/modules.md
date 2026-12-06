@@ -16,9 +16,9 @@ Every backend package under `backend/src/nexa_ai/` represents a distinct archite
 | `monitoring` | `active` | Honest service health reporting, uptime tracking, and future metrics/tracing integration. | `core` |
 | `perception` | `scaffolded` | Multimodal sensory intake (text, files, audio, images) into canonical internal representations. | `core` |
 | `input_processing` | `scaffolded` | Input normalization, validation, sanitization, and structural preprocessing. | `core`, `perception` |
-| `intelligence` | `active` | Phase 2.2 conversational turn orchestration (`TurnOrchestrator`, in-process `ActiveTurnGuard` — single-worker only) coordinating split-transaction persistence and provider-agnostic AI inference. | `core`, `communication`, `inference` |
+| `intelligence` | `active` | Phase 2.2/2.3 conversational turn orchestration (`TurnOrchestrator` non-streaming & SSE streaming, in-process `ActiveTurnGuard` & cancellation — single-worker only) coordinating split-transaction persistence and provider-agnostic AI inference. | `core`, `communication`, `inference` |
 | `reasoning` | `scaffolded` | Structured analytical reasoning, logical deduction, and multi-step problem decomposition. | `core`, `inference` |
-| `inference` | `active` | Phase 2.2 provider-agnostic AI inference contracts, typed provider error hierarchy, deterministic mock provider, and async HTTPX Google Gemini REST adapter. | `core` |
+| `inference` | `active` | Phase 2.2/2.3 provider-agnostic AI inference contracts (non-streaming & async delta streaming), typed provider error hierarchy, deterministic mock provider, and async HTTPX Google Gemini REST adapter. | `core` |
 | `memory` | `scaffolded` | Short-term working context and long-term persistent episodic/semantic memory. | `core` (PostgreSQL) |
 | `knowledge` | `scaffolded` | Knowledge acquisition, chunking, indexing, and semantic retrieval. | `core` (PostgreSQL, Qdrant) |
 | `planning` | `scaffolded` | Goal decomposition, dependency-aware task graphs, and execution plans. | `core`, `reasoning` |

@@ -2,13 +2,13 @@
 
 Nexa-AI is a modular, intelligent, and autonomous AI agent system designed from the ground up with clean architecture, strict separation of concerns, and user-controlled autonomy.
 
-> **Current Phase: Phase 2.2 — Provider-Agnostic AI Inference & Turn Orchestration**
+> **Current Phase: Phase 2.3 — SSE Streaming & Cancellation**
 >
-> This repository implements the verified Phase 0–1.7 infrastructure foundations, Phase 2.0 core domain architecture (`users`, `conversations`, `messages` models, repositories, services, domain events, and REST v1 endpoints), Phase 2.1 authentication & authorization (Argon2id password hashing, short-lived HS256 JWT access tokens, rotating HttpOnly refresh sessions with family-wide reuse detection, CSRF protection, and RBAC), and Phase 2.2 provider-agnostic AI inference & turn orchestration (`inference` contracts, error hierarchy, deterministic mock provider, async HTTPX Google Gemini adapter, and `intelligence` split-transaction `TurnOrchestrator` with an in-process per-conversation active-turn guard).
+> This repository implements the verified Phase 0–1.7 infrastructure foundations, Phase 2.0 core domain architecture (`users`, `conversations`, `messages` models, repositories, services, domain events, and REST v1 endpoints), Phase 2.1 authentication & authorization (Argon2id password hashing, short-lived HS256 JWT access tokens, rotating HttpOnly refresh sessions with family-wide reuse detection, CSRF protection, and RBAC), Phase 2.2 provider-agnostic AI inference & turn orchestration (`inference` contracts, error hierarchy, deterministic mock provider, async HTTPX Google Gemini adapter, and `intelligence` split-transaction `TurnOrchestrator`), and Phase 2.3 SSE streaming & cancellation (`POST .../turns/stream`, `POST .../turns/cancel`, Gemini `:streamGenerateContent?alt=sse`, keep-alive heartbeats, disconnect/shutdown cancellation, and safe draft discard).
 >
-> Note: The in-process per-conversation active-turn guard prevents overlapping turns within a single worker process and does not provide cross-worker serialization; PostgreSQL `FOR UPDATE` row locking and unique message sequencing preserve database consistency across workers.
+> Note: The in-process per-conversation active-turn guard and `/turns/cancel` operate within a single worker process and do not provide cross-worker serialization or cross-worker cancellation; PostgreSQL `FOR UPDATE` row locking and unique message sequencing preserve database consistency across workers.
 >
-> SSE/WebSocket streaming (Phase 2.3), frontend chat workspace (Phase 2.4), OAuth/SSO, email verification, MFA, vector indexing, tool execution, and distributed brokers/workers are **intentionally deferred to upcoming phases**. See [docs/architecture/modules.md](docs/architecture/modules.md) for the exact status of every module.
+> Frontend chat workspace (Phase 2.4), OAuth/SSO, email verification, MFA, vector indexing, tool execution, and distributed brokers/workers are **intentionally deferred to upcoming phases**. See [docs/architecture/modules.md](docs/architecture/modules.md) for the exact status of every module.
 
 ---
 
@@ -125,7 +125,7 @@ Available endpoints:
 - `GET /api/v1/system/modules` — transparent inventory of all 19 architectural modules (`active` vs `scaffolded`)
 - `POST /api/v1/auth/register`, `POST /api/v1/auth/login`, `POST /api/v1/auth/refresh`, `POST /api/v1/auth/logout`, `POST /api/v1/auth/logout-all` — Argon2id credential authentication and rotating HttpOnly refresh sessions
 - `GET /api/v1/users/me`, `PATCH /api/v1/users/me`, `POST /api/v1/users/{user_id}/suspend`, `POST /api/v1/users/{user_id}/reactivate` — authenticated self-profile and admin-only lifecycle endpoints
-- `POST/GET /api/v1/conversations`, `GET/PATCH/DELETE /api/v1/conversations/{conversation_id}`, `POST .../archive`, `POST .../unarchive`, `GET/POST /api/v1/conversations/{conversation_id}/messages`, `POST /api/v1/conversations/{conversation_id}/turns` — owner-scoped conversations, user messages, and non-streaming AI turn orchestration
+- `POST/GET /api/v1/conversations`, `GET/PATCH/DELETE /api/v1/conversations/{conversation_id}`, `POST .../archive`, `POST .../unarchive`, `GET/POST /api/v1/conversations/{conversation_id}/messages`, `POST /api/v1/conversations/{conversation_id}/turns`, `POST /api/v1/conversations/{conversation_id}/turns/stream`, `POST /api/v1/conversations/{conversation_id}/turns/cancel` — owner-scoped conversations, user messages, non-streaming and SSE-streaming AI turns with cancellation
 - `GET /docs` — interactive OpenAPI documentation (disabled in `production` by default)
 
 ### 3. Frontend Setup (Next.js + TypeScript)

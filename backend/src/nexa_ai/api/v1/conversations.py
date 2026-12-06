@@ -1,12 +1,14 @@
 """REST API v1 endpoints for owner-scoped conversations and user messages."""
 
 import uuid
+from collections.abc import AsyncIterator
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, Query, status
+from fastapi import APIRouter, Depends, Query, Request, status
 
 from nexa_ai.api.dependencies import (
     ActorContext,
+    get_active_turn_guard,
     get_actor_context,
     get_conversation_service,
     get_turn_orchestrator,
@@ -14,6 +16,7 @@ from nexa_ai.api.dependencies import (
     run_blocking_db_call,
 )
 from nexa_ai.api.v1.schemas import (
+    CancelTurnResponse,
     ConversationResponse,
     CreateConversationRequest,
     CreateTurnRequest,
@@ -23,9 +26,11 @@ from nexa_ai.api.v1.schemas import (
     TurnResponse,
     UpdateConversationTitleRequest,
 )
+from nexa_ai.api.v1.sse import TurnStreamingResponse, serialize_turn_stream_event
 from nexa_ai.communication import ConversationService
+from nexa_ai.core.exceptions import NotFoundError
 from nexa_ai.core.repository import DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT, PageRequest
-from nexa_ai.intelligence import TurnOrchestrator
+from nexa_ai.intelligence import ActiveTurnGuard, TurnOrchestrator
 
 router = APIRouter(prefix="/conversations", tags=["conversations"])
 
@@ -251,3 +256,64 @@ async def create_conversation_turn(
         )
     )
     return TurnResponse.from_result(result)
+
+
+@router.post(
+    "/{conversation_id}/turns/stream",
+    summary="Stream an AI turn over Server-Sent Events (SSE) in an owned active conversation",
+)
+async def stream_conversation_turn(
+    conversation_id: uuid.UUID,
+    payload: CreateTurnRequest,
+    request: Request,
+    actor: ActorContext = Depends(get_actor_context),  # noqa: B008
+    orchestrator: TurnOrchestrator = Depends(get_turn_orchestrator),  # noqa: B008
+) -> TurnStreamingResponse:
+    """Validate and commit the user message first, then stream deltas over SSE."""
+    prepared = await run_async_db_call(
+        orchestrator.prepare_streaming_turn(
+            conversation_id=conversation_id,
+            owner_id=actor.user_id,
+            content=payload.content,
+            metadata=payload.metadata,
+            temperature=payload.temperature,
+            max_output_tokens=payload.max_output_tokens,
+            top_p=payload.top_p,
+        )
+    )
+
+    async def _sse_generator() -> AsyncIterator[str]:
+        async for event in orchestrator.stream_prepared_turn(
+            prepared,
+            is_disconnected=request.is_disconnected,
+        ):
+            yield serialize_turn_stream_event(event)
+
+    return TurnStreamingResponse(_sse_generator(), on_finish=prepared.release)
+
+
+@router.post(
+    "/{conversation_id}/turns/cancel",
+    response_model=CancelTurnResponse,
+    summary="Cancel an active in-process streaming turn for an owned conversation",
+)
+async def cancel_conversation_turn(
+    conversation_id: uuid.UUID,
+    actor: ActorContext = Depends(get_actor_context),  # noqa: B008
+    active_turn_guard: ActiveTurnGuard = Depends(get_active_turn_guard),  # noqa: B008
+) -> CancelTurnResponse:
+    """Request cancellation of the active in-process turn owned by ``actor``."""
+    handle = active_turn_guard.request_cancel(
+        actor.user_id,
+        conversation_id,
+        reason="user_cancelled",
+    )
+    if handle is None:
+        raise NotFoundError(
+            "No cancellable active turn was found for this conversation.",
+            details={"entity": "Turn"},
+        )
+    return CancelTurnResponse(
+        conversation_id=conversation_id,
+        turn_id=handle.turn_id,
+    )

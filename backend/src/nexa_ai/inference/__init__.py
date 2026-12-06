@@ -8,6 +8,8 @@ from nexa_ai.inference.contracts import (
     InferenceRequest,
     InferenceResponse,
     InferenceRole,
+    InferenceStreamDelta,
+    StreamingInferenceProvider,
     TokenUsage,
 )
 from nexa_ai.inference.errors import (
@@ -47,10 +49,12 @@ __all__ = [
     "InferenceResponse",
     "InferenceResponseError",
     "InferenceRole",
+    "InferenceStreamDelta",
     "InferenceTimeoutError",
     "InferenceUnavailableError",
     "MockFailureMode",
     "MockInferenceProvider",
+    "StreamingInferenceProvider",
     "TokenUsage",
     "create_inference_provider",
 ]

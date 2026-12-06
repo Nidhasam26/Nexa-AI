@@ -142,6 +142,9 @@ def get_turn_orchestrator(
         max_history_messages=settings.inference_max_history_messages,
         max_output_tokens=settings.inference_max_output_tokens,
         timeout_seconds=settings.inference_timeout_seconds,
+        stream_heartbeat_seconds=settings.inference_stream_heartbeat_seconds,
+        stream_idle_timeout_seconds=settings.inference_stream_idle_timeout_seconds,
+        stream_max_duration_seconds=settings.inference_stream_max_duration_seconds,
         default_system_prompt=settings.inference_system_prompt,
     )
 

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import secrets
+from collections.abc import AsyncIterator
 from typing import Any
 
 import httpx
@@ -22,9 +24,11 @@ from nexa_ai.inference import (
     InferenceRateLimitError,
     InferenceRequest,
     InferenceResponseError,
+    InferenceStreamDelta,
     InferenceTimeoutError,
     InferenceUnavailableError,
     MockInferenceProvider,
+    StreamingInferenceProvider,
     TokenUsage,
     create_inference_provider,
 )
@@ -362,3 +366,165 @@ def test_create_inference_provider_factory_and_production_guards() -> None:
     )
     assert isinstance(gemini_provider, GeminiInferenceProvider)
     assert gemini_provider.default_model == "gemini-2.5-flash"
+
+
+async def test_mock_inference_provider_streaming_deltas_mid_stream_failure_and_cancellation() -> (
+    None
+):
+    provider = MockInferenceProvider(
+        default_model="nexa-mock-stream",
+        fixed_response="alpha beta gamma",
+    )
+    assert isinstance(provider, StreamingInferenceProvider)
+    req = InferenceRequest(messages=(InferenceMessage(role="user", content="Stream test"),))
+
+    deltas = [delta async for delta in provider.stream(req)]
+    assert "".join(d.text for d in deltas) == "alpha beta gamma"
+    assert deltas[-1].finish_reason == "stop"
+    assert deltas[-1].usage is not None and deltas[-1].usage.completion_tokens == 3
+
+    # Mid-stream failure emits first chunk then raises InferenceUnavailableError.
+    provider.set_failure_mode("unavailable", fail_after_chunks=1)
+    received: list[str] = []
+    with pytest.raises(InferenceUnavailableError):
+        async for delta in provider.stream(req):
+            received.append(delta.text)
+    assert received == ["alpha"]
+
+    # Cancelling a slow mock stream increments cancelled_streams cleanly.
+    provider.set_failure_mode(None)
+    provider.set_delay(0.0, chunk_delay_seconds=0.5)
+
+    async def _consume() -> None:
+        async for _ in provider.stream(req):
+            pass
+
+    task = asyncio.create_task(_consume())
+    await asyncio.sleep(0.05)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert provider.cancelled_streams == 1
+
+
+async def test_gemini_adapter_streaming_sse_parsing_headers_errors_and_cancellation() -> None:
+    secret_key = "AIzaSyGeminiStreamSecret_555"
+    captured: dict[str, Any] = {}
+    stream_closed = False
+
+    class _TrackedAsyncByteStream(httpx.AsyncByteStream):
+        def __init__(self, chunks: list[bytes]) -> None:
+            self._chunks = chunks
+
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            for chunk in self._chunks:
+                yield chunk
+
+        async def aclose(self) -> None:
+            nonlocal stream_closed
+            stream_closed = True
+
+    sse_chunks = [
+        b": keepalive\n\n",
+        (
+            b'data: {"responseId":"gs-1","candidates":[{"content":{"role":"model",'
+            b'"parts":[{"text":"Hello "}]}}]}\n\n'
+        ),
+        (
+            b'data: {"responseId":"gs-1","candidates":[{"finishReason":"STOP",'
+            b'"content":{"role":"model","parts":[{"text":"world!"}]}}],'
+            b'"usageMetadata":{"promptTokenCount":9,"candidatesTokenCount":2,'
+            b'"totalTokenCount":11}}\n\n'
+        ),
+    ]
+
+    def _ok_handler(request: httpx.Request) -> httpx.Response:
+        captured["url"] = str(request.url)
+        captured["headers"] = dict(request.headers)
+        return httpx.Response(
+            status_code=200,
+            headers={"content-type": "text/event-stream"},
+            stream=_TrackedAsyncByteStream(sse_chunks),
+        )
+
+    req = InferenceRequest(
+        messages=(InferenceMessage(role="user", content="PRIVATE_STREAM_PROMPT"),),
+    )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_ok_handler)) as client:
+        provider = GeminiInferenceProvider(api_key=secret_key, http_client=client)
+        assert isinstance(provider, StreamingInferenceProvider)
+        deltas = [d async for d in provider.stream(req)]
+
+    assert stream_closed is True
+    assert "alt=sse" in captured["url"]
+    assert "key=" not in captured["url"]
+    assert secret_key not in captured["url"]
+    assert captured["headers"]["x-goog-api-key"] == secret_key
+    assert [d.text for d in deltas] == ["Hello ", "world!"]
+    assert deltas[-1].finish_reason == "stop"
+    assert deltas[-1].usage == TokenUsage(prompt_tokens=9, completion_tokens=2, total_tokens=11)
+
+    # Mid-stream cancellation closes the underlying HTTPX stream cleanly.
+    stream_closed = False
+
+    class _InfiniteByteStream(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield (
+                b'data: {"candidates":[{"content":{"role":"model",'
+                b'"parts":[{"text":"first "}]}}]}\n\n'
+            )
+            await asyncio.sleep(10.0)
+
+        async def aclose(self) -> None:
+            nonlocal stream_closed
+            stream_closed = True
+
+    def _slow_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            status_code=200,
+            headers={"content-type": "text/event-stream"},
+            stream=_InfiniteByteStream(),
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_slow_handler)) as client:
+        provider = GeminiInferenceProvider(api_key=secret_key, http_client=client)
+        ait = provider.stream(req)
+        first: InferenceStreamDelta = await anext(ait)
+        assert first.text == "first "
+        await ait.aclose()
+    assert stream_closed is True
+
+    # Upstream 429 and malformed SSE chunk map safely without leaking secrets or raw bodies.
+    def _rate_limit_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            status_code=429,
+            headers={"Retry-After": "9"},
+            json={"error": {"message": "RAW_STREAM_THROTTLE_SECRET"}},
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_rate_limit_handler)) as client:
+        provider = GeminiInferenceProvider(api_key=secret_key, http_client=client)
+        with pytest.raises(InferenceRateLimitError) as rl_err:
+            async for _ in provider.stream(req):
+                pass
+    assert rl_err.value.status_code == 503
+    assert rl_err.value.error_code == "inference_provider_rate_limited"
+    assert rl_err.value.details["upstream_throttled"] is True
+    assert "RAW_STREAM_THROTTLE_SECRET" not in f"{rl_err.value} {rl_err.value.details}"
+    assert secret_key not in f"{rl_err.value} {rl_err.value.details}"
+
+    def _bad_chunk_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            status_code=200,
+            headers={"content-type": "text/event-stream"},
+            content=b"data: {not-json-RAW_BAD_BODY}\n\n",
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_bad_chunk_handler)) as client:
+        provider = GeminiInferenceProvider(api_key=secret_key, http_client=client)
+        with pytest.raises(InferenceResponseError) as bad_err:
+            async for _ in provider.stream(req):
+                pass
+    assert bad_err.value.reason == "malformed_stream_chunk"
+    assert "RAW_BAD_BODY" not in f"{bad_err.value} {bad_err.value.details}"

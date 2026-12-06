@@ -211,6 +211,24 @@ class Settings(BaseSettings):
         le=120.0,
         description="Maximum timeout in seconds for an external AI inference request.",
     )
+    inference_stream_heartbeat_seconds: float = Field(
+        default=15.0,
+        gt=0.0,
+        le=60.0,
+        description="Interval in seconds between SSE keep-alive heartbeat comments.",
+    )
+    inference_stream_idle_timeout_seconds: float = Field(
+        default=30.0,
+        gt=0.0,
+        le=120.0,
+        description="Maximum idle read timeout in seconds between upstream streaming chunks.",
+    )
+    inference_stream_max_duration_seconds: float = Field(
+        default=180.0,
+        gt=0.0,
+        le=600.0,
+        description="Hard upper bound in seconds for total SSE turn streaming duration.",
+    )
     inference_max_history_messages: int = Field(
         default=50,
         ge=1,

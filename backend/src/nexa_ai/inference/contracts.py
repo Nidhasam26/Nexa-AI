@@ -1,5 +1,6 @@
 """Provider-agnostic AI inference contracts and protocol definitions."""
 
+from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from typing import Literal, Protocol, runtime_checkable
 
@@ -122,6 +123,16 @@ class InferenceResponse:
     provider_request_id: str | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class InferenceStreamDelta:
+    """Provider-independent incremental output delta emitted during streaming."""
+
+    text: str = ""
+    finish_reason: str | None = None
+    usage: TokenUsage | None = None
+    provider_request_id: str | None = None
+
+
 @runtime_checkable
 class InferenceProvider(Protocol):
     """Protocol implemented by all AI inference providers in Nexa-AI."""
@@ -145,6 +156,15 @@ class InferenceProvider(Protocol):
         ...
 
 
+@runtime_checkable
+class StreamingInferenceProvider(InferenceProvider, Protocol):
+    """Extension protocol for inference providers supporting async delta streaming."""
+
+    def stream(self, request: InferenceRequest) -> AsyncIterator[InferenceStreamDelta]:
+        """Yield incremental ``InferenceStreamDelta`` chunks from the provider."""
+        ...
+
+
 __all__ = [
     "INFERENCE_ROLE_VALUES",
     "GenerationConfig",
@@ -153,5 +173,7 @@ __all__ = [
     "InferenceRequest",
     "InferenceResponse",
     "InferenceRole",
+    "InferenceStreamDelta",
+    "StreamingInferenceProvider",
     "TokenUsage",
 ]

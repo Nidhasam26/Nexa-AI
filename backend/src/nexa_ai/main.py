@@ -57,17 +57,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         max_concurrent_tasks=runtime_settings.max_background_tasks,
         shutdown_timeout_seconds=runtime_settings.task_shutdown_timeout_seconds,
     )
-    shutdown_hooks: tuple[ShutdownHook, ...] = (
-        (("inference_provider", inference_provider.aclose),)
-        if inference_provider is not None
-        else ()
-    )
+    async def _cancel_active_turns() -> None:
+        await active_turn_guard.cancel_all_for_shutdown()
+
+    shutdown_hooks_list: list[ShutdownHook] = [
+        ("active_turns", _cancel_active_turns),
+    ]
+    if inference_provider is not None:
+        shutdown_hooks_list.append(("inference_provider", inference_provider.aclose))
+
     lifecycle = ApplicationLifecycle(
         settings=runtime_settings,
         db_manager=db_manager,
         event_dispatcher=event_dispatcher,
         task_manager=task_manager,
-        shutdown_hooks=shutdown_hooks,
+        shutdown_hooks=tuple(shutdown_hooks_list),
     )
 
     @asynccontextmanager

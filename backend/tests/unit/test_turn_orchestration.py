@@ -24,10 +24,19 @@ from nexa_ai.inference import (
     InferenceRateLimitError,
     InferenceRequest,
     InferenceResponseError,
+    InferenceStreamDelta,
     InferenceTimeoutError,
     MockInferenceProvider,
 )
-from nexa_ai.intelligence import ActiveTurnGuard, TurnOrchestrator
+from nexa_ai.intelligence import (
+    ActiveTurnGuard,
+    MessageDeltaEvent,
+    TurnCancelledEvent,
+    TurnCompletedEvent,
+    TurnErrorEvent,
+    TurnOrchestrator,
+    TurnStartedEvent,
+)
 from nexa_ai.security import UserService
 
 pytestmark = pytest.mark.unit
@@ -327,5 +336,244 @@ async def test_turn_orchestrator_revalidates_state_mid_inference_and_enforces_ac
         proceed.set()
         with pytest.raises(PermissionDeniedError):
             await turn_task
+    finally:
+        db_manager.dispose()
+
+
+async def test_streaming_turn_happy_path_empty_oversized_and_mid_stream_failure(
+    tmp_path: Path,
+) -> None:
+    db_manager = _make_sqlite_db(tmp_path)
+    user_service = UserService(db_manager=db_manager)
+    convo_service = ConversationService(db_manager=db_manager)
+
+    try:
+        user = await user_service.create_user(email="stream-unit@example.com", display_name="SU")
+        convo = await convo_service.create_conversation(owner_id=user.id, title="Stream Unit")
+
+        # 1. Happy path: turn.started -> message.delta* -> turn.completed + DB persistence.
+        provider = MockInferenceProvider(fixed_response="one two three")
+        orch = TurnOrchestrator(
+            conversation_service=convo_service,
+            inference_provider=provider,
+        )
+        prepared = await orch.prepare_streaming_turn(
+            conversation_id=convo.id,
+            owner_id=user.id,
+            content="Count to three",
+        )
+        events = [evt async for evt in orch.stream_prepared_turn(prepared)]
+        assert isinstance(events[0], TurnStartedEvent)
+        deltas = [e for e in events if isinstance(e, MessageDeltaEvent)]
+        assert "".join(d.delta for d in deltas) == "one two three"
+        assert [d.index for d in deltas] == [0, 1, 2]
+        assert isinstance(events[-1], TurnCompletedEvent)
+        assert events[-1].result.assistant_message.sequence_number == 2
+        assert events[-1].result.assistant_message.metadata_json["streamed"] is True
+
+        # 2. Mid-stream provider error emits partial deltas then TurnErrorEvent; zero assistant row.
+        provider.set_failure_mode("unavailable", fail_after_chunks=1)
+        prep_fail = await orch.prepare_streaming_turn(
+            conversation_id=convo.id,
+            owner_id=user.id,
+            content="Fail mid-stream",
+        )
+        fail_events = [evt async for evt in orch.stream_prepared_turn(prep_fail)]
+        assert any(isinstance(e, MessageDeltaEvent) for e in fail_events)
+        assert isinstance(fail_events[-1], TurnErrorEvent)
+        assert fail_events[-1].code == "inference_unavailable"
+        msgs = convo_service.list_messages(conversation_id=convo.id, owner_id=user.id)
+        assert msgs.total == 3 and msgs.items[-1].role == "user"
+
+        # 3. Empty streamed response emits TurnErrorEvent; nothing persisted.
+        empty_provider = MockInferenceProvider(fixed_response="   ")
+        empty_orch = TurnOrchestrator(
+            conversation_service=convo_service,
+            inference_provider=empty_provider,
+        )
+        prep_empty = await empty_orch.prepare_streaming_turn(
+            conversation_id=convo.id,
+            owner_id=user.id,
+            content="Trigger empty stream",
+        )
+        empty_events = [evt async for evt in empty_orch.stream_prepared_turn(prep_empty)]
+        assert isinstance(empty_events[-1], TurnErrorEvent)
+        assert empty_events[-1].code == "inference_invalid_response"
+        assert convo_service.list_messages(conversation_id=convo.id, owner_id=user.id).total == 4
+
+        # 4. Oversized streamed output aborts immediately mid-stream without persisting.
+        big_provider = MockInferenceProvider(
+            fixed_response="x" * (MAX_MESSAGE_CONTENT_LENGTH + 10)
+        )
+        big_orch = TurnOrchestrator(
+            conversation_service=convo_service,
+            inference_provider=big_provider,
+        )
+        prep_big = await big_orch.prepare_streaming_turn(
+            conversation_id=convo.id,
+            owner_id=user.id,
+            content="Trigger oversized stream",
+        )
+        big_events = [evt async for evt in big_orch.stream_prepared_turn(prep_big)]
+        assert isinstance(big_events[-1], TurnErrorEvent)
+        assert big_events[-1].details["reason"] == "output_too_large"
+        assert convo_service.list_messages(conversation_id=convo.id, owner_id=user.id).total == 5
+    finally:
+        db_manager.dispose()
+
+
+async def test_streaming_turn_cancellation_disconnect_shutdown_and_tx_b_revalidation(
+    tmp_path: Path,
+) -> None:
+    db_manager = _make_sqlite_db(tmp_path)
+    user_service = UserService(db_manager=db_manager)
+    convo_service = ConversationService(db_manager=db_manager)
+
+    try:
+        user = await user_service.create_user(email="cancel-unit@example.com", display_name="CU")
+        other = await user_service.create_user(email="other-unit@example.com", display_name="OU")
+        c1 = await convo_service.create_conversation(owner_id=user.id, title="Cancel Stream")
+        c2 = await convo_service.create_conversation(owner_id=user.id, title="Shutdown Stream")
+        c3 = await convo_service.create_conversation(owner_id=user.id, title="Archive Stream")
+        c4 = await convo_service.create_conversation(owner_id=user.id, title="Disconnect Stream")
+
+        guard = ActiveTurnGuard()
+
+        class _GatedStreamProvider(MockInferenceProvider):
+            def __init__(self) -> None:
+                super().__init__(fixed_response="chunk1 chunk2")
+                self.chunk1_emitted = asyncio.Event()
+                self.release = asyncio.Event()
+
+            async def stream(self, request: InferenceRequest) -> Any:
+                try:
+                    yield InferenceStreamDelta(text="chunk1 ")
+                    self.chunk1_emitted.set()
+                    await self.release.wait()
+                    yield InferenceStreamDelta(text="chunk2", finish_reason="stop")
+                except asyncio.CancelledError:
+                    self._cancelled_streams += 1
+                    raise
+
+        # 1. Explicit user cancellation emits TurnCancelledEvent, cancels provider, discards draft.
+        provider = _GatedStreamProvider()
+        orch = TurnOrchestrator(
+            conversation_service=convo_service,
+            inference_provider=provider,
+            active_turn_guard=guard,
+        )
+        prep = await orch.prepare_streaming_turn(
+            conversation_id=c1.id,
+            owner_id=user.id,
+            content="Cancel me mid-stream",
+        )
+        # Other user cannot cancel owner's turn.
+        assert guard.request_cancel(other.id, c1.id) is None
+
+        collected: list[Any] = []
+
+        async def _run_stream() -> None:
+            async for evt in orch.stream_prepared_turn(prep):
+                collected.append(evt)
+
+        stream_task = asyncio.create_task(_run_stream())
+        await provider.chunk1_emitted.wait()
+        cancelled_handle = guard.request_cancel(user.id, c1.id, reason="user_cancelled")
+        assert cancelled_handle is not None
+        await stream_task
+
+        assert isinstance(collected[-1], TurnCancelledEvent)
+        assert collected[-1].reason == "user_cancelled"
+        assert provider.cancelled_streams == 1
+        assert guard.is_active(c1.id, owner_id=user.id) is False
+        c1_msgs = convo_service.list_messages(conversation_id=c1.id, owner_id=user.id)
+        assert c1_msgs.total == 1 and c1_msgs.items[0].role == "user"
+
+        # 2. Shutdown cancels active stream with reason='server_shutdown' and waits cleanup.
+        provider2 = _GatedStreamProvider()
+        orch2 = TurnOrchestrator(
+            conversation_service=convo_service,
+            inference_provider=provider2,
+            active_turn_guard=guard,
+        )
+        prep2 = await orch2.prepare_streaming_turn(
+            conversation_id=c2.id,
+            owner_id=user.id,
+            content="Shutdown mid-stream",
+        )
+        collected2: list[Any] = []
+
+        async def _run_stream2() -> None:
+            async for evt in orch2.stream_prepared_turn(prep2):
+                collected2.append(evt)
+
+        stream_task2 = asyncio.create_task(_run_stream2())
+        await provider2.chunk1_emitted.wait()
+        cancelled_count = await guard.cancel_all_for_shutdown(timeout_seconds=2.0)
+        assert cancelled_count == 1
+        await stream_task2
+        assert isinstance(collected2[-1], TurnCancelledEvent)
+        assert collected2[-1].reason == "server_shutdown"
+        assert guard.active_count == 0
+        assert convo_service.list_messages(conversation_id=c2.id, owner_id=user.id).total == 1
+
+        # 3. Client disconnect (CancelledError) cancels upstream and releases guard cleanly.
+        provider4 = _GatedStreamProvider()
+        orch4 = TurnOrchestrator(
+            conversation_service=convo_service,
+            inference_provider=provider4,
+            active_turn_guard=guard,
+        )
+        prep4 = await orch4.prepare_streaming_turn(
+            conversation_id=c4.id,
+            owner_id=user.id,
+            content="Disconnect mid-stream",
+        )
+
+        async def _run_stream4() -> None:
+            async for _ in orch4.stream_prepared_turn(prep4):
+                pass
+
+        stream_task4 = asyncio.create_task(_run_stream4())
+        await provider4.chunk1_emitted.wait()
+        stream_task4.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await stream_task4
+        assert provider4.cancelled_streams == 1
+        assert guard.is_active(c4.id, owner_id=user.id) is False
+        assert convo_service.list_messages(conversation_id=c4.id, owner_id=user.id).total == 1
+
+        # 4. Archiving conversation mid-stream causes Tx B to fail safely with TurnErrorEvent.
+        provider3 = _GatedStreamProvider()
+        orch3 = TurnOrchestrator(
+            conversation_service=convo_service,
+            inference_provider=provider3,
+            active_turn_guard=guard,
+        )
+        prep3 = await orch3.prepare_streaming_turn(
+            conversation_id=c3.id,
+            owner_id=user.id,
+            content="Archive mid-stream",
+        )
+        collected3: list[Any] = []
+
+        async def _run_stream3() -> None:
+            async for evt in orch3.stream_prepared_turn(prep3):
+                collected3.append(evt)
+
+        stream_task3 = asyncio.create_task(_run_stream3())
+        await provider3.chunk1_emitted.wait()
+        await convo_service.archive_conversation(conversation_id=c3.id, owner_id=user.id)
+        provider3.release.set()
+        await stream_task3
+        assert isinstance(collected3[-1], TurnErrorEvent)
+        assert collected3[-1].code == "conflict"
+        assert convo_service.list_messages(conversation_id=c3.id, owner_id=user.id).total == 1
+
+        # 5. Cancellation/completion race: once mark_persisting() is set, cancel returns None.
+        h = guard.acquire(user.id, c1.id)
+        h.mark_persisting()
+        assert guard.request_cancel(user.id, c1.id) is None
+        guard.release(user.id, c1.id, turn_id=h.turn_id)
     finally:
         db_manager.dispose()
