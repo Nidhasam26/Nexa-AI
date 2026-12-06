@@ -1,0 +1,222 @@
+"""REST API v1 endpoints for owner-scoped conversations and user messages."""
+
+import uuid
+from typing import Annotated, Literal
+
+from fastapi import APIRouter, Depends, Query, status
+
+from nexa_ai.api.dependencies import (
+    ActorContext,
+    get_actor_context,
+    get_conversation_service,
+    run_async_db_call,
+    run_blocking_db_call,
+)
+from nexa_ai.api.v1.schemas import (
+    ConversationResponse,
+    CreateConversationRequest,
+    CreateUserMessageRequest,
+    MessageResponse,
+    PageResponse,
+    UpdateConversationTitleRequest,
+)
+from nexa_ai.communication import ConversationService
+from nexa_ai.core.repository import DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT, PageRequest
+
+router = APIRouter(prefix="/conversations", tags=["conversations"])
+
+ListableConversationStatus = Literal["active", "archived"]
+
+
+@router.post(
+    "",
+    response_model=ConversationResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Create a new conversation for the current user",
+)
+async def create_conversation(
+    payload: CreateConversationRequest,
+    actor: ActorContext = Depends(get_actor_context),  # noqa: B008
+    convo_service: ConversationService = Depends(get_conversation_service),  # noqa: B008
+) -> ConversationResponse:
+    """Create an active conversation owned by the verified acting user."""
+    conversation = await run_async_db_call(
+        convo_service.create_conversation(
+            owner_id=actor.user_id,
+            title=payload.title,
+            metadata=payload.metadata,
+        )
+    )
+    return ConversationResponse.from_model(conversation)
+
+
+@router.get(
+    "",
+    response_model=PageResponse[ConversationResponse],
+    summary="List the current user's conversations",
+)
+async def list_conversations(
+    conversation_status: Annotated[
+        ListableConversationStatus | None,
+        Query(alias="status"),
+    ] = None,
+    limit: Annotated[int, Query(ge=1, le=MAX_PAGE_LIMIT)] = DEFAULT_PAGE_LIMIT,
+    offset: Annotated[int, Query(ge=0)] = 0,
+    actor: ActorContext = Depends(get_actor_context),  # noqa: B008
+    convo_service: ConversationService = Depends(get_conversation_service),  # noqa: B008
+) -> PageResponse[ConversationResponse]:
+    """Return a bounded page of non-deleted conversations owned by the acting user."""
+    page = await run_blocking_db_call(
+        convo_service.list_conversations,
+        owner_id=actor.user_id,
+        status=conversation_status,
+        page=PageRequest(limit=limit, offset=offset),
+    )
+    return PageResponse.from_page(page, ConversationResponse.from_model)
+
+
+@router.get(
+    "/{conversation_id}",
+    response_model=ConversationResponse,
+    summary="Retrieve an owned conversation",
+)
+async def get_conversation(
+    conversation_id: uuid.UUID,
+    actor: ActorContext = Depends(get_actor_context),  # noqa: B008
+    convo_service: ConversationService = Depends(get_conversation_service),  # noqa: B008
+) -> ConversationResponse:
+    """Fetch a non-deleted conversation owned by the acting user (404 otherwise)."""
+    conversation = await run_blocking_db_call(
+        convo_service.get_conversation,
+        conversation_id=conversation_id,
+        owner_id=actor.user_id,
+    )
+    return ConversationResponse.from_model(conversation)
+
+
+@router.patch(
+    "/{conversation_id}",
+    response_model=ConversationResponse,
+    summary="Update an owned conversation's title",
+)
+async def update_conversation_title(
+    conversation_id: uuid.UUID,
+    payload: UpdateConversationTitleRequest,
+    actor: ActorContext = Depends(get_actor_context),  # noqa: B008
+    convo_service: ConversationService = Depends(get_conversation_service),  # noqa: B008
+) -> ConversationResponse:
+    """Rename a non-deleted conversation owned by the acting user."""
+    conversation = await run_async_db_call(
+        convo_service.update_conversation_title(
+            conversation_id=conversation_id,
+            owner_id=actor.user_id,
+            title=payload.title,
+        )
+    )
+    return ConversationResponse.from_model(conversation)
+
+
+@router.post(
+    "/{conversation_id}/archive",
+    response_model=ConversationResponse,
+    summary="Archive an owned active conversation",
+)
+async def archive_conversation(
+    conversation_id: uuid.UUID,
+    actor: ActorContext = Depends(get_actor_context),  # noqa: B008
+    convo_service: ConversationService = Depends(get_conversation_service),  # noqa: B008
+) -> ConversationResponse:
+    """Transition an owned active conversation to ``archived``."""
+    conversation = await run_async_db_call(
+        convo_service.archive_conversation(
+            conversation_id=conversation_id,
+            owner_id=actor.user_id,
+        )
+    )
+    return ConversationResponse.from_model(conversation)
+
+
+@router.post(
+    "/{conversation_id}/unarchive",
+    response_model=ConversationResponse,
+    summary="Unarchive an owned archived conversation",
+)
+async def unarchive_conversation(
+    conversation_id: uuid.UUID,
+    actor: ActorContext = Depends(get_actor_context),  # noqa: B008
+    convo_service: ConversationService = Depends(get_conversation_service),  # noqa: B008
+) -> ConversationResponse:
+    """Restore an owned archived conversation back to ``active``."""
+    conversation = await run_async_db_call(
+        convo_service.unarchive_conversation(
+            conversation_id=conversation_id,
+            owner_id=actor.user_id,
+        )
+    )
+    return ConversationResponse.from_model(conversation)
+
+
+@router.delete(
+    "/{conversation_id}",
+    response_model=ConversationResponse,
+    summary="Soft-delete an owned conversation",
+)
+async def soft_delete_conversation(
+    conversation_id: uuid.UUID,
+    actor: ActorContext = Depends(get_actor_context),  # noqa: B008
+    convo_service: ConversationService = Depends(get_conversation_service),  # noqa: B008
+) -> ConversationResponse:
+    """Soft-delete an owned conversation and return the updated resource DTO."""
+    conversation = await run_async_db_call(
+        convo_service.soft_delete_conversation(
+            conversation_id=conversation_id,
+            owner_id=actor.user_id,
+        )
+    )
+    return ConversationResponse.from_model(conversation)
+
+
+@router.get(
+    "/{conversation_id}/messages",
+    response_model=PageResponse[MessageResponse],
+    summary="List ordered messages in an owned conversation",
+)
+async def list_conversation_messages(
+    conversation_id: uuid.UUID,
+    limit: Annotated[int, Query(ge=1, le=MAX_PAGE_LIMIT)] = DEFAULT_PAGE_LIMIT,
+    offset: Annotated[int, Query(ge=0)] = 0,
+    actor: ActorContext = Depends(get_actor_context),  # noqa: B008
+    convo_service: ConversationService = Depends(get_conversation_service),  # noqa: B008
+) -> PageResponse[MessageResponse]:
+    """Return bounded pages of messages ordered deterministically by ``sequence_number``."""
+    page = await run_blocking_db_call(
+        convo_service.list_messages,
+        conversation_id=conversation_id,
+        owner_id=actor.user_id,
+        page=PageRequest(limit=limit, offset=offset),
+    )
+    return PageResponse.from_page(page, MessageResponse.from_model)
+
+
+@router.post(
+    "/{conversation_id}/messages",
+    response_model=MessageResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Submit a user message to an owned active conversation",
+)
+async def create_user_message(
+    conversation_id: uuid.UUID,
+    payload: CreateUserMessageRequest,
+    actor: ActorContext = Depends(get_actor_context),  # noqa: B008
+    convo_service: ConversationService = Depends(get_conversation_service),  # noqa: B008
+) -> MessageResponse:
+    """Append a user-authored message (never allows assistant/system/tool roles over HTTP)."""
+    message = await run_async_db_call(
+        convo_service.append_user_message(
+            conversation_id=conversation_id,
+            owner_id=actor.user_id,
+            content=payload.content,
+            metadata=payload.metadata,
+        )
+    )
+    return MessageResponse.from_model(message)

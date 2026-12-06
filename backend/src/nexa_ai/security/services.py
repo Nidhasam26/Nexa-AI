@@ -1,5 +1,6 @@
 """Domain service for Nexa-AI user identity and account lifecycle management."""
 
+import asyncio
 import logging
 import re
 import uuid
@@ -90,23 +91,29 @@ class UserService:
         normalized_email = normalize_email(email)
         normalized_name = normalize_display_name(display_name)
 
-        try:
-            with create_unit_of_work(self._db_manager) as uow:
-                repo = UserRepository(uow.session)
-                if repo.get_by_active_email(normalized_email) is not None:
-                    raise ConflictError("An account with this email address already exists.")
+        def _create_tx() -> User:
+            try:
+                with create_unit_of_work(self._db_manager) as uow:
+                    repo = UserRepository(uow.session)
+                    if repo.get_by_active_email(normalized_email) is not None:
+                        raise ConflictError("An account with this email address already exists.")
 
-                user = repo.add(
-                    User(
-                        email=normalized_email,
-                        display_name=normalized_name,
-                        status="active",
-                    ),
-                    flush=True,
-                )
-                uow.commit()
-        except IntegrityError as exc:
-            raise ConflictError("An account with this email address already exists.") from exc
+                    created = repo.add(
+                        User(
+                            email=normalized_email,
+                            display_name=normalized_name,
+                            status="active",
+                        ),
+                        flush=True,
+                    )
+                    uow.commit()
+                    return created
+            except IntegrityError as exc:
+                raise ConflictError(
+                    "An account with this email address already exists."
+                ) from exc
+
+        user = await asyncio.to_thread(_create_tx)
 
         await self._publish_after_commit(
             UserCreatedEvent(
@@ -165,34 +172,43 @@ class UserService:
     ) -> User:
         """Update display name for an active user (rejects suspended or deleted users)."""
         normalized_name = normalize_display_name(display_name)
-        with create_unit_of_work(self._db_manager) as uow:
-            repo = UserRepository(uow.session)
-            user = repo.get_non_deleted_by_id(user_id)
-            if user is None:
-                raise NotFoundError("User was not found.", details={"entity": "User"})
-            if user.status != "active":
-                raise PermissionDeniedError("Suspended user accounts cannot be modified.")
-            user.display_name = normalized_name
-            uow.flush()
-            uow.commit()
-            return user
+
+        def _update_tx() -> User:
+            with create_unit_of_work(self._db_manager) as uow:
+                repo = UserRepository(uow.session)
+                user = repo.get_non_deleted_by_id(user_id)
+                if user is None:
+                    raise NotFoundError("User was not found.", details={"entity": "User"})
+                if user.status != "active":
+                    raise PermissionDeniedError("Suspended user accounts cannot be modified.")
+                user.display_name = normalized_name
+                uow.flush()
+                uow.commit()
+                return user
+
+        return await asyncio.to_thread(_update_tx)
 
     async def suspend_user(self, user_id: uuid.UUID) -> User:
         """Transition an active user account to ``suspended`` (internal/admin domain op)."""
-        with create_unit_of_work(self._db_manager) as uow:
-            repo = UserRepository(uow.session)
-            user = repo.get_by_id(user_id)
-            if user is None:
-                raise NotFoundError("User was not found.", details={"entity": "User"})
-            if user.status == "deleted":
-                raise ConflictError("Deleted user accounts cannot be suspended.")
-            if user.status == "suspended":
-                raise ConflictError("User account is already suspended.")
 
-            previous = cast(UserStatus, user.status)
-            user.status = "suspended"
-            uow.flush()
-            uow.commit()
+        def _suspend_tx() -> tuple[User, UserStatus]:
+            with create_unit_of_work(self._db_manager) as uow:
+                repo = UserRepository(uow.session)
+                user = repo.get_by_id(user_id)
+                if user is None:
+                    raise NotFoundError("User was not found.", details={"entity": "User"})
+                if user.status == "deleted":
+                    raise ConflictError("Deleted user accounts cannot be suspended.")
+                if user.status == "suspended":
+                    raise ConflictError("User account is already suspended.")
+
+                previous = cast(UserStatus, user.status)
+                user.status = "suspended"
+                uow.flush()
+                uow.commit()
+                return user, previous
+
+        user, previous = await asyncio.to_thread(_suspend_tx)
 
         await self._publish_after_commit(
             UserStatusChangedEvent(
@@ -206,20 +222,25 @@ class UserService:
 
     async def reactivate_user(self, user_id: uuid.UUID) -> User:
         """Transition a suspended user account back to ``active`` (internal/admin domain op)."""
-        with create_unit_of_work(self._db_manager) as uow:
-            repo = UserRepository(uow.session)
-            user = repo.get_by_id(user_id)
-            if user is None:
-                raise NotFoundError("User was not found.", details={"entity": "User"})
-            if user.status == "deleted":
-                raise ConflictError("Deleted user accounts cannot be reactivated.")
-            if user.status == "active":
-                raise ConflictError("User account is already active.")
 
-            previous = cast(UserStatus, user.status)
-            user.status = "active"
-            uow.flush()
-            uow.commit()
+        def _reactivate_tx() -> tuple[User, UserStatus]:
+            with create_unit_of_work(self._db_manager) as uow:
+                repo = UserRepository(uow.session)
+                user = repo.get_by_id(user_id)
+                if user is None:
+                    raise NotFoundError("User was not found.", details={"entity": "User"})
+                if user.status == "deleted":
+                    raise ConflictError("Deleted user accounts cannot be reactivated.")
+                if user.status == "active":
+                    raise ConflictError("User account is already active.")
+
+                previous = cast(UserStatus, user.status)
+                user.status = "active"
+                uow.flush()
+                uow.commit()
+                return user, previous
+
+        user, previous = await asyncio.to_thread(_reactivate_tx)
 
         await self._publish_after_commit(
             UserStatusChangedEvent(
@@ -233,19 +254,24 @@ class UserService:
 
     async def soft_delete_user(self, user_id: uuid.UUID) -> User:
         """Soft-delete a user account, preserving historical rows and freeing active email."""
-        with create_unit_of_work(self._db_manager) as uow:
-            repo = UserRepository(uow.session)
-            user = repo.get_by_id(user_id)
-            if user is None:
-                raise NotFoundError("User was not found.", details={"entity": "User"})
-            if user.status == "deleted":
-                raise ConflictError("User account is already deleted.")
 
-            previous = cast(UserStatus, user.status)
-            user.status = "deleted"
-            user.deleted_at = utc_now()
-            uow.flush()
-            uow.commit()
+        def _delete_tx() -> tuple[User, UserStatus]:
+            with create_unit_of_work(self._db_manager) as uow:
+                repo = UserRepository(uow.session)
+                user = repo.get_by_id(user_id)
+                if user is None:
+                    raise NotFoundError("User was not found.", details={"entity": "User"})
+                if user.status == "deleted":
+                    raise ConflictError("User account is already deleted.")
+
+                previous = cast(UserStatus, user.status)
+                user.status = "deleted"
+                user.deleted_at = utc_now()
+                uow.flush()
+                uow.commit()
+                return user, previous
+
+        user, previous = await asyncio.to_thread(_delete_tx)
 
         await self._publish_after_commit(
             UserStatusChangedEvent(

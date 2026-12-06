@@ -1,5 +1,6 @@
 """Domain service for Nexa-AI conversations and deterministically ordered messages."""
 
+import asyncio
 import json
 import logging
 import uuid
@@ -171,19 +172,23 @@ class ConversationService:
         normalized_title = normalize_conversation_title(title)
         validated_metadata = validate_metadata(metadata)
 
-        with create_unit_of_work(self._db_manager) as uow:
-            self._require_active_owner(uow.session, owner_id)
-            repo = ConversationRepository(uow.session)
-            conversation = repo.add(
-                Conversation(
-                    owner_id=owner_id,
-                    title=normalized_title,
-                    status="active",
-                    metadata_json=validated_metadata,
-                ),
-                flush=True,
-            )
-            uow.commit()
+        def _create_tx() -> Conversation:
+            with create_unit_of_work(self._db_manager) as uow:
+                self._require_active_owner(uow.session, owner_id)
+                repo = ConversationRepository(uow.session)
+                created = repo.add(
+                    Conversation(
+                        owner_id=owner_id,
+                        title=normalized_title,
+                        status="active",
+                        metadata_json=validated_metadata,
+                    ),
+                    flush=True,
+                )
+                uow.commit()
+                return created
+
+        conversation = await asyncio.to_thread(_create_tx)
 
         await self._publish_after_commit(
             ConversationCreatedEvent(
@@ -244,21 +249,24 @@ class ConversationService:
         """Update the title of an owned non-deleted conversation."""
         normalized_title = normalize_conversation_title(title)
 
-        with create_unit_of_work(self._db_manager) as uow:
-            self._require_active_owner(uow.session, owner_id)
-            conversation = ConversationRepository(uow.session).get_for_owner(
-                conversation_id,
-                owner_id,
-            )
-            if conversation is None:
-                raise NotFoundError(
-                    "Conversation was not found.",
-                    details={"entity": "Conversation"},
+        def _update_tx() -> Conversation:
+            with create_unit_of_work(self._db_manager) as uow:
+                self._require_active_owner(uow.session, owner_id)
+                conversation = ConversationRepository(uow.session).get_for_owner(
+                    conversation_id,
+                    owner_id,
                 )
-            conversation.title = normalized_title
-            uow.flush()
-            uow.commit()
-            return conversation
+                if conversation is None:
+                    raise NotFoundError(
+                        "Conversation was not found.",
+                        details={"entity": "Conversation"},
+                    )
+                conversation.title = normalized_title
+                uow.flush()
+                uow.commit()
+                return conversation
+
+        return await asyncio.to_thread(_update_tx)
 
     async def archive_conversation(
         self,
@@ -267,24 +275,29 @@ class ConversationService:
         owner_id: uuid.UUID,
     ) -> Conversation:
         """Archive an owned active conversation."""
-        with create_unit_of_work(self._db_manager) as uow:
-            self._require_active_owner(uow.session, owner_id)
-            conversation = ConversationRepository(uow.session).get_for_owner(
-                conversation_id,
-                owner_id,
-            )
-            if conversation is None:
-                raise NotFoundError(
-                    "Conversation was not found.",
-                    details={"entity": "Conversation"},
-                )
-            if conversation.status == "archived":
-                raise ConflictError("Conversation is already archived.")
 
-            conversation.status = "archived"
-            conversation.archived_at = utc_now()
-            uow.flush()
-            uow.commit()
+        def _archive_tx() -> Conversation:
+            with create_unit_of_work(self._db_manager) as uow:
+                self._require_active_owner(uow.session, owner_id)
+                conversation = ConversationRepository(uow.session).get_for_owner(
+                    conversation_id,
+                    owner_id,
+                )
+                if conversation is None:
+                    raise NotFoundError(
+                        "Conversation was not found.",
+                        details={"entity": "Conversation"},
+                    )
+                if conversation.status == "archived":
+                    raise ConflictError("Conversation is already archived.")
+
+                conversation.status = "archived"
+                conversation.archived_at = utc_now()
+                uow.flush()
+                uow.commit()
+                return conversation
+
+        conversation = await asyncio.to_thread(_archive_tx)
 
         await self._publish_after_commit(
             ConversationArchivedEvent(
@@ -302,24 +315,29 @@ class ConversationService:
         owner_id: uuid.UUID,
     ) -> Conversation:
         """Restore an owned archived conversation back to ``active``."""
-        with create_unit_of_work(self._db_manager) as uow:
-            self._require_active_owner(uow.session, owner_id)
-            conversation = ConversationRepository(uow.session).get_for_owner(
-                conversation_id,
-                owner_id,
-            )
-            if conversation is None:
-                raise NotFoundError(
-                    "Conversation was not found.",
-                    details={"entity": "Conversation"},
-                )
-            if conversation.status != "archived":
-                raise ConflictError("Only archived conversations can be unarchived.")
 
-            conversation.status = "active"
-            conversation.archived_at = None
-            uow.flush()
-            uow.commit()
+        def _unarchive_tx() -> Conversation:
+            with create_unit_of_work(self._db_manager) as uow:
+                self._require_active_owner(uow.session, owner_id)
+                conversation = ConversationRepository(uow.session).get_for_owner(
+                    conversation_id,
+                    owner_id,
+                )
+                if conversation is None:
+                    raise NotFoundError(
+                        "Conversation was not found.",
+                        details={"entity": "Conversation"},
+                    )
+                if conversation.status != "archived":
+                    raise ConflictError("Only archived conversations can be unarchived.")
+
+                conversation.status = "active"
+                conversation.archived_at = None
+                uow.flush()
+                uow.commit()
+                return conversation
+
+        conversation = await asyncio.to_thread(_unarchive_tx)
 
         await self._publish_after_commit(
             ConversationUnarchivedEvent(
@@ -337,23 +355,28 @@ class ConversationService:
         owner_id: uuid.UUID,
     ) -> Conversation:
         """Soft-delete an owned non-deleted conversation."""
-        with create_unit_of_work(self._db_manager) as uow:
-            self._require_active_owner(uow.session, owner_id)
-            conversation = ConversationRepository(uow.session).get_for_owner(
-                conversation_id,
-                owner_id,
-            )
-            if conversation is None:
-                raise NotFoundError(
-                    "Conversation was not found.",
-                    details={"entity": "Conversation"},
-                )
 
-            conversation.status = "deleted"
-            conversation.archived_at = None
-            conversation.deleted_at = utc_now()
-            uow.flush()
-            uow.commit()
+        def _delete_tx() -> Conversation:
+            with create_unit_of_work(self._db_manager) as uow:
+                self._require_active_owner(uow.session, owner_id)
+                conversation = ConversationRepository(uow.session).get_for_owner(
+                    conversation_id,
+                    owner_id,
+                )
+                if conversation is None:
+                    raise NotFoundError(
+                        "Conversation was not found.",
+                        details={"entity": "Conversation"},
+                    )
+
+                conversation.status = "deleted"
+                conversation.archived_at = None
+                conversation.deleted_at = utc_now()
+                uow.flush()
+                uow.commit()
+                return conversation
+
+        conversation = await asyncio.to_thread(_delete_tx)
 
         await self._publish_after_commit(
             ConversationDeletedEvent(
@@ -377,43 +400,49 @@ class ConversationService:
         validated_content = validate_message_content(content)
         validated_metadata = validate_metadata(metadata)
 
-        try:
-            with create_unit_of_work(self._db_manager) as uow:
-                self._require_active_owner(uow.session, owner_id)
-                convo_repo = ConversationRepository(uow.session)
-                conversation = convo_repo.get_for_owner(
-                    conversation_id,
-                    owner_id,
-                    for_update=True,
-                )
-                if conversation is None:
-                    raise NotFoundError(
-                        "Conversation was not found.",
-                        details={"entity": "Conversation"},
+        def _append_tx() -> Message:
+            try:
+                with create_unit_of_work(self._db_manager) as uow:
+                    self._require_active_owner(uow.session, owner_id)
+                    convo_repo = ConversationRepository(uow.session)
+                    conversation = convo_repo.get_for_owner(
+                        conversation_id,
+                        owner_id,
+                        for_update=True,
                     )
-                if conversation.status != "active":
-                    raise ConflictError(
-                        "Messages can only be added to active conversations."
-                    )
+                    if conversation is None:
+                        raise NotFoundError(
+                            "Conversation was not found.",
+                            details={"entity": "Conversation"},
+                        )
+                    if conversation.status != "active":
+                        raise ConflictError(
+                            "Messages can only be added to active conversations."
+                        )
 
-                msg_repo = MessageRepository(uow.session)
-                next_seq = msg_repo.get_next_sequence_number(conversation.id)
-                message = msg_repo.add(
-                    Message(
-                        conversation_id=conversation.id,
-                        sender_user_id=sender_user_id,
-                        role=role,
-                        content=validated_content,
-                        sequence_number=next_seq,
-                        metadata_json=validated_metadata,
-                    ),
-                    flush=True,
-                )
-                conversation.last_message_at = message.created_at
-                uow.flush()
-                uow.commit()
-        except IntegrityError as exc:
-            raise ConflictError("Message could not be persisted due to a state conflict.") from exc
+                    msg_repo = MessageRepository(uow.session)
+                    next_seq = msg_repo.get_next_sequence_number(conversation.id)
+                    created = msg_repo.add(
+                        Message(
+                            conversation_id=conversation.id,
+                            sender_user_id=sender_user_id,
+                            role=role,
+                            content=validated_content,
+                            sequence_number=next_seq,
+                            metadata_json=validated_metadata,
+                        ),
+                        flush=True,
+                    )
+                    conversation.last_message_at = created.created_at
+                    uow.flush()
+                    uow.commit()
+                    return created
+            except IntegrityError as exc:
+                raise ConflictError(
+                    "Message could not be persisted due to a state conflict."
+                ) from exc
+
+        message = await asyncio.to_thread(_append_tx)
 
         await self._publish_after_commit(
             MessageCreatedEvent(
