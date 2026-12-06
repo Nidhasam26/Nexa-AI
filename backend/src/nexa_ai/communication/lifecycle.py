@@ -1,6 +1,7 @@
 """Deterministic, idempotent application lifecycle coordinator."""
 
 import logging
+from collections.abc import Awaitable, Callable, Sequence
 from typing import Literal
 
 from nexa_ai import __version__
@@ -12,6 +13,7 @@ from nexa_ai.core.database import DatabaseManager
 logger = logging.getLogger("nexa_ai.communication.lifecycle")
 
 LifecycleState = Literal["created", "starting", "running", "stopping", "stopped", "failed"]
+ShutdownHook = tuple[str, Callable[[], Awaitable[None]]]
 
 
 class ApplicationLifecycle:
@@ -22,9 +24,10 @@ class ApplicationLifecycle:
       2. Verify PostgreSQL connectivity (non-fatal telemetry if configured).
 
     Shutdown order (always executes all cleanup steps even on partial error):
-      1. Drain and cancel ``BackgroundTaskManager`` (while DB pool is still open).
-      2. Clear ``EventDispatcher`` subscriptions.
-      3. Dispose ``DatabaseManager`` connection pool.
+      1. Drain and cancel ``BackgroundTaskManager`` (while resources are still open).
+      2. Run registered generic async ``shutdown_hooks`` (isolated per hook).
+      3. Clear ``EventDispatcher`` subscriptions.
+      4. Dispose ``DatabaseManager`` connection pool.
     """
 
     def __init__(
@@ -34,11 +37,13 @@ class ApplicationLifecycle:
         db_manager: DatabaseManager,
         event_dispatcher: EventDispatcher,
         task_manager: BackgroundTaskManager,
+        shutdown_hooks: Sequence[ShutdownHook] = (),
     ) -> None:
         self._settings = settings
         self._db_manager = db_manager
         self._event_dispatcher = event_dispatcher
         self._task_manager = task_manager
+        self._shutdown_hooks: tuple[ShutdownHook, ...] = tuple(shutdown_hooks)
         self._state: LifecycleState = "created"
 
     @property
@@ -56,6 +61,15 @@ class ApplicationLifecycle:
                 logger.exception("Background task manager shutdown failed")
                 errors.append(exc)
         finally:
+            for hook_name, hook in self._shutdown_hooks:
+                try:
+                    await hook()
+                except Exception as exc:
+                    logger.exception(
+                        "Lifecycle shutdown hook failed",
+                        extra={"hook_name": hook_name},
+                    )
+                    errors.append(exc)
             try:
                 self._event_dispatcher.clear()
             except Exception as exc:

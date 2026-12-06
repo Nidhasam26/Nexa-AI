@@ -23,6 +23,8 @@ from nexa_ai.core.exceptions import (
     PermissionDeniedError,
     ServiceUnavailableError,
 )
+from nexa_ai.inference import InferenceProvider
+from nexa_ai.intelligence import ActiveTurnGuard, TurnOrchestrator
 from nexa_ai.security import AuthService, PasswordService, TokenService, UserRole, UserService
 
 logger = logging.getLogger("nexa_ai.api.dependencies")
@@ -75,6 +77,20 @@ def get_password_service(request: Request) -> PasswordService:
     return service
 
 
+def get_inference_provider(request: Request) -> InferenceProvider:
+    """Return the configured ``InferenceProvider`` or fail cleanly with HTTP 503."""
+    provider: InferenceProvider | None = getattr(request.app.state, "inference_provider", None)
+    if provider is None:
+        raise ServiceUnavailableError("AI inference provider is not configured.")
+    return provider
+
+
+def get_active_turn_guard(request: Request) -> ActiveTurnGuard:
+    """Return the application's in-process per-conversation active-turn guard."""
+    guard: ActiveTurnGuard = request.app.state.active_turn_guard
+    return guard
+
+
 def get_user_service(
     db_manager: DatabaseManager = Depends(get_db_manager),  # noqa: B008
     dispatcher: EventDispatcher = Depends(get_event_dispatcher),  # noqa: B008
@@ -110,6 +126,24 @@ def get_conversation_service(
     if not db_manager.is_configured:
         raise ServiceUnavailableError("Database is not configured.")
     return ConversationService(db_manager=db_manager, event_publisher=dispatcher)
+
+
+def get_turn_orchestrator(
+    settings: Settings = Depends(get_settings_dep),  # noqa: B008
+    conversation_service: ConversationService = Depends(get_conversation_service),  # noqa: B008
+    inference_provider: InferenceProvider = Depends(get_inference_provider),  # noqa: B008
+    active_turn_guard: ActiveTurnGuard = Depends(get_active_turn_guard),  # noqa: B008
+) -> TurnOrchestrator:
+    """Provide a request-wired ``TurnOrchestrator`` sharing the app's active-turn guard."""
+    return TurnOrchestrator(
+        conversation_service=conversation_service,
+        inference_provider=inference_provider,
+        active_turn_guard=active_turn_guard,
+        max_history_messages=settings.inference_max_history_messages,
+        max_output_tokens=settings.inference_max_output_tokens,
+        timeout_seconds=settings.inference_timeout_seconds,
+        default_system_prompt=settings.inference_system_prompt,
+    )
 
 
 async def run_blocking_db_call[ResultT](

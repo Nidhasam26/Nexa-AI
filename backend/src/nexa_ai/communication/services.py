@@ -474,6 +474,90 @@ class ConversationService:
             metadata=metadata,
         )
 
+    async def append_user_message_and_load_history(
+        self,
+        *,
+        conversation_id: uuid.UUID,
+        owner_id: uuid.UUID,
+        content: str,
+        metadata: Mapping[str, Any] | None = None,
+        history_limit: int = 50,
+    ) -> tuple[Message, tuple[Message, ...]]:
+        """Atomically persist a user message and load bounded recent history up to it.
+
+        Commits and closes the ``UnitOfWork`` before returning so callers never hold
+        a database connection open across external inference calls.
+        """
+        validated_content = validate_message_content(content)
+        validated_metadata = validate_metadata(metadata)
+        if history_limit < 1:
+            raise ValidationError(
+                "History limit must be at least 1.",
+                details={"field": "history_limit"},
+            )
+
+        def _append_and_load_tx() -> tuple[Message, tuple[Message, ...]]:
+            try:
+                with create_unit_of_work(self._db_manager) as uow:
+                    self._require_active_owner(uow.session, owner_id)
+                    convo_repo = ConversationRepository(uow.session)
+                    conversation = convo_repo.get_for_owner(
+                        conversation_id,
+                        owner_id,
+                        for_update=True,
+                    )
+                    if conversation is None:
+                        raise NotFoundError(
+                            "Conversation was not found.",
+                            details={"entity": "Conversation"},
+                        )
+                    if conversation.status != "active":
+                        raise ConflictError(
+                            "Messages can only be added to active conversations."
+                        )
+
+                    msg_repo = MessageRepository(uow.session)
+                    next_seq = msg_repo.get_next_sequence_number(conversation.id)
+                    created = msg_repo.add(
+                        Message(
+                            conversation_id=conversation.id,
+                            sender_user_id=owner_id,
+                            role="user",
+                            content=validated_content,
+                            sequence_number=next_seq,
+                            metadata_json=validated_metadata,
+                        ),
+                        flush=True,
+                    )
+                    conversation.last_message_at = created.created_at
+                    uow.flush()
+
+                    history = msg_repo.list_recent_for_conversation(
+                        conversation.id,
+                        limit=history_limit,
+                        up_to_sequence=created.sequence_number,
+                    )
+                    uow.commit()
+                    return created, history
+            except IntegrityError as exc:
+                raise ConflictError(
+                    "Message could not be persisted due to a state conflict."
+                ) from exc
+
+        message, history = await asyncio.to_thread(_append_and_load_tx)
+
+        await self._publish_after_commit(
+            MessageCreatedEvent(
+                message_id=message.id,
+                conversation_id=conversation_id,
+                owner_id=owner_id,
+                role="user",
+                sequence_number=message.sequence_number,
+                source="communication",
+            )
+        )
+        return message, history
+
     async def append_generated_message(
         self,
         *,

@@ -1,10 +1,18 @@
-"""Intelligence orchestration module (scaffolded).
+"""Intelligence orchestration module coordinating conversational AI turns."""
 
-Planned responsibility: High-level cognitive pipeline coordination bridging
-perception, memory, knowledge, reasoning, planning, and communication.
-Status: Not yet implemented in Phase 0 (foundation).
-"""
+from nexa_ai.intelligence.orchestration import (
+    ActiveTurnGuard,
+    TurnOrchestrator,
+    TurnResult,
+    build_inference_messages,
+)
 
-MODULE_STATUS = "scaffolded"
+MODULE_STATUS = "active"
 
-__all__ = ["MODULE_STATUS"]
+__all__ = [
+    "MODULE_STATUS",
+    "ActiveTurnGuard",
+    "TurnOrchestrator",
+    "TurnResult",
+    "build_inference_messages",
+]

@@ -171,6 +171,55 @@ def test_production_and_staging_security_invariants() -> None:
             )
         )
 
+    # Mock inference provider is strictly forbidden in production and staging
+    for strict_env in ("production", "staging"):
+        with pytest.raises(ConfigurationError, match="NEXA_INFERENCE_PROVIDER='mock'"):
+            validate_runtime_security(
+                Settings(
+                    _env_file=None,
+                    env=strict_env,
+                    secret_key=strong,
+                    cors_origins="https://app.nexa.example",
+                    allowed_hosts="api.nexa.example",
+                    inference_provider="mock",
+                )
+            )
+
+    # Gemini provider requires a non-empty, non-placeholder API key in every environment
+    with pytest.raises(ConfigurationError, match="NEXA_GEMINI_API_KEY"):
+        validate_runtime_security(
+            Settings(
+                _env_file=None,
+                env="development",
+                inference_provider="gemini",
+                gemini_api_key=None,
+            )
+        )
+    with pytest.raises(ConfigurationError, match="placeholder"):
+        validate_runtime_security(
+            Settings(
+                _env_file=None,
+                env="development",
+                inference_provider="gemini",
+                gemini_api_key=SecretStr("CHANGE_ME_GEMINI_KEY"),
+            )
+        )
+
+    # Gemini base URL must use HTTPS in production
+    with pytest.raises(ConfigurationError, match="NEXA_GEMINI_BASE_URL"):
+        validate_runtime_security(
+            Settings(
+                _env_file=None,
+                env="production",
+                secret_key=strong,
+                cors_origins="https://app.nexa.example",
+                allowed_hosts="api.nexa.example",
+                inference_provider="gemini",
+                gemini_api_key=SecretStr("AIzaSyRealLookingTestKey9876543210"),
+                gemini_base_url="http://insecure.gemini.example",
+            )
+        )
+
 
 def test_development_remains_convenient_without_secret_key() -> None:
     dev = Settings(_env_file=None, env="development", secret_key=None)
@@ -181,17 +230,20 @@ def test_development_remains_convenient_without_secret_key() -> None:
 def test_log_redaction_scrubs_nested_args_formatted_messages_and_exceptions() -> None:
     db_url = "postgresql+psycopg://nexa:TOP_SECRET_DB_PASS@127.0.0.1:5433/nexa_ai"
     scrubbed_url = redact_string(
-        f"Connecting to {db_url} with Bearer eyJhbGciOiJIUzI1NiJ9.abc api_key=INLINE_API_KEY_999"
+        f"Connecting to {db_url} with Bearer eyJhbGciOiJIUzI1NiJ9.abc "
+        "api_key=INLINE_API_KEY_999 x-goog-api-key: GEMINI_HEADER_SECRET_777"
     )
     assert "TOP_SECRET_DB_PASS" not in scrubbed_url
     assert "eyJhbGciOiJIUzI1NiJ9.abc" not in scrubbed_url
     assert "INLINE_API_KEY_999" not in scrubbed_url
+    assert "GEMINI_HEADER_SECRET_777" not in scrubbed_url
     assert REDACTED in scrubbed_url
 
     nested = redact_value(
         {
             "user": "alice",
             "password": "plain_password_123",
+            "x-goog-api-key": "GEMINI_MAP_SECRET",
             "nested": {
                 "api_key": "sk-test-secret",
                 "secret_obj": SecretStr("wrapped-secret"),
@@ -202,6 +254,7 @@ def test_log_redaction_scrubs_nested_args_formatted_messages_and_exceptions() ->
     )
     assert nested["user"] == "alice"
     assert nested["password"] == REDACTED
+    assert nested["x-goog-api-key"] == REDACTED
     assert nested["nested"]["api_key"] == REDACTED
     assert nested["nested"]["secret_obj"] == REDACTED
     assert nested["nested"]["items"][0]["token"] == REDACTED

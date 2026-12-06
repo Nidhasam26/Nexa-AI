@@ -4,6 +4,28 @@ from nexa_ai.core.config import Settings
 from nexa_ai.core.exceptions import ConfigurationError
 from nexa_ai.security.secrets import validate_secret_key
 
+_PLACEHOLDER_API_KEY_MARKERS: tuple[str, ...] = (
+    "change_me",
+    "changeme",
+    "replace_me",
+    "replaceme",
+    "your_api_key",
+    "your-api-key",
+    "placeholder",
+    "dummy",
+)
+
+
+def _validate_provider_api_key(api_key: str, *, env_var: str) -> None:
+    cleaned = api_key.strip()
+    if not cleaned:
+        raise ConfigurationError(f"{env_var} must be configured with a non-empty API key.")
+    lowered = cleaned.lower()
+    if any(marker in lowered for marker in _PLACEHOLDER_API_KEY_MARKERS):
+        raise ConfigurationError(
+            f"{env_var} appears to be a placeholder value and cannot be used."
+        )
+
 
 def validate_runtime_security(settings: Settings) -> None:
     """Validate security-critical settings before starting the FastAPI application."""
@@ -24,9 +46,24 @@ def validate_runtime_security(settings: Settings) -> None:
             "NEXA_AUTH_REFRESH_COOKIE_SAMESITE='none' requires Secure cookies."
         )
 
+    if settings.inference_provider == "gemini":
+        if settings.gemini_api_key is None:
+            raise ConfigurationError(
+                "NEXA_GEMINI_API_KEY is required when NEXA_INFERENCE_PROVIDER='gemini'."
+            )
+        _validate_provider_api_key(
+            settings.gemini_api_key.get_secret_value(),
+            env_var="NEXA_GEMINI_API_KEY",
+        )
+
     is_strict_env = settings.env in {"production", "staging"}
     if not is_strict_env:
         return
+
+    if settings.inference_provider == "mock":
+        raise ConfigurationError(
+            f"NEXA_INFERENCE_PROVIDER='mock' is forbidden when NEXA_ENV is '{settings.env}'."
+        )
 
     if not settings.is_refresh_cookie_secure:
         raise ConfigurationError(
@@ -54,3 +91,9 @@ def validate_runtime_security(settings: Settings) -> None:
                 raise ConfigurationError(
                     "All NEXA_CORS_ORIGINS entries must use 'https://' in production."
                 )
+        if settings.inference_provider == "gemini" and not settings.gemini_base_url.startswith(
+            "https://"
+        ):
+            raise ConfigurationError(
+                "NEXA_GEMINI_BASE_URL must use 'https://' in production."
+            )

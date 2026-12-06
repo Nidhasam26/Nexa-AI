@@ -101,5 +101,29 @@ class MessageRepository(BaseRepository[Message, uuid.UUID]):
         )
         return self._execute_page(stmt, page=page, apply_default_ordering=False)
 
+    def list_recent_for_conversation(
+        self,
+        conversation_id: uuid.UUID,
+        *,
+        limit: int,
+        up_to_sequence: int | None = None,
+    ) -> tuple[Message, ...]:
+        """Return up to ``limit`` most recent messages in strict chronological order."""
+        if limit < 1:
+            raise ValidationError(
+                "History limit must be at least 1.",
+                details={"field": "limit"},
+            )
+        stmt = self._base_select().where(Message.conversation_id == conversation_id)
+        if up_to_sequence is not None:
+            stmt = stmt.where(Message.sequence_number <= up_to_sequence)
+        stmt = stmt.order_by(
+            Message.sequence_number.desc(),
+            Message.id.desc(),
+        ).limit(limit)
+        newest_first = list(self._session.scalars(stmt).all())
+        newest_first.reverse()
+        return tuple(newest_first)
+
 
 __all__ = ["ConversationRepository", "MessageRepository"]

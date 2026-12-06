@@ -9,19 +9,23 @@ from nexa_ai.api.dependencies import (
     ActorContext,
     get_actor_context,
     get_conversation_service,
+    get_turn_orchestrator,
     run_async_db_call,
     run_blocking_db_call,
 )
 from nexa_ai.api.v1.schemas import (
     ConversationResponse,
     CreateConversationRequest,
+    CreateTurnRequest,
     CreateUserMessageRequest,
     MessageResponse,
     PageResponse,
+    TurnResponse,
     UpdateConversationTitleRequest,
 )
 from nexa_ai.communication import ConversationService
 from nexa_ai.core.repository import DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT, PageRequest
+from nexa_ai.intelligence import TurnOrchestrator
 
 router = APIRouter(prefix="/conversations", tags=["conversations"])
 
@@ -220,3 +224,30 @@ async def create_user_message(
         )
     )
     return MessageResponse.from_model(message)
+
+
+@router.post(
+    "/{conversation_id}/turns",
+    response_model=TurnResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Execute a non-streaming AI turn in an owned active conversation",
+)
+async def create_conversation_turn(
+    conversation_id: uuid.UUID,
+    payload: CreateTurnRequest,
+    actor: ActorContext = Depends(get_actor_context),  # noqa: B008
+    orchestrator: TurnOrchestrator = Depends(get_turn_orchestrator),  # noqa: B008
+) -> TurnResponse:
+    """Persist a user message, invoke the configured AI provider, and persist the reply."""
+    result = await run_async_db_call(
+        orchestrator.execute_turn(
+            conversation_id=conversation_id,
+            owner_id=actor.user_id,
+            content=payload.content,
+            metadata=payload.metadata,
+            temperature=payload.temperature,
+            max_output_tokens=payload.max_output_tokens,
+            top_p=payload.top_p,
+        )
+    )
+    return TurnResponse.from_result(result)

@@ -44,9 +44,10 @@ ARCHITECTURAL_MODULES: tuple[ModuleDescriptor, ...] = (
     ),
     ModuleDescriptor(
         name="intelligence",
-        status="scaffolded",
+        status="active",
         responsibility=(
-            "High-level cognitive pipeline coordination across reasoning, memory, and planning."
+            "Conversational turn orchestration bridging persistence and provider-agnostic "
+            "AI inference with split transactions and in-process turn concurrency guards."
         ),
     ),
     ModuleDescriptor(
@@ -58,10 +59,10 @@ ARCHITECTURAL_MODULES: tuple[ModuleDescriptor, ...] = (
     ),
     ModuleDescriptor(
         name="inference",
-        status="scaffolded",
+        status="active",
         responsibility=(
-            "Provider-agnostic model abstraction and inference routing "
-            "(no external providers yet)."
+            "Provider-agnostic AI inference contracts, typed provider errors, deterministic "
+            "mock provider, and async Google Gemini REST adapter."
         ),
     ),
     ModuleDescriptor(

@@ -17,6 +17,7 @@ _SENSITIVE_KEY_MARKERS: tuple[str, ...] = (
     "passwd",
     "token",
     "api_key",
+    "api-key",
     "apikey",
     "authorization",
     "cookie",
@@ -31,7 +32,8 @@ _URL_CREDENTIALS_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)([^/\s@:]+:[^/\s@
 _AUTH_HEADER_RE = re.compile(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+")
 # Redacts inline key=value or key: value secret assignments in messages/query strings/tracebacks
 _INLINE_SECRET_RE = re.compile(
-    r"(?i)\b(password|passwd|secret|secret_key|api_key|apikey|token|access_token|refresh_token)"
+    r"(?i)\b(password|passwd|secret|secret_key|api_key|api-key|x-goog-api-key|apikey"
+    r"|token|access_token|refresh_token)"
     r"(\s*[=:]\s*)([^\s&'\",;)}\]]+)"
 )
 

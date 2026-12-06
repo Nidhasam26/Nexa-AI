@@ -19,9 +19,12 @@ from nexa_ai.communication import (
     BackgroundTaskManager,
     EventDispatcher,
 )
+from nexa_ai.communication.lifecycle import ShutdownHook
 from nexa_ai.core.config import Settings, get_settings
 from nexa_ai.core.database import create_database_manager
 from nexa_ai.core.logging import configure_logging
+from nexa_ai.inference import create_inference_provider
+from nexa_ai.intelligence import ActiveTurnGuard
 from nexa_ai.monitoring.health import HealthService
 from nexa_ai.security import (
     PasswordService,
@@ -47,16 +50,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     health_service = HealthService(runtime_settings, db_manager=db_manager)
     token_service = TokenService.from_settings(runtime_settings)
     password_service = PasswordService()
+    inference_provider = create_inference_provider(runtime_settings)
+    active_turn_guard = ActiveTurnGuard()
     event_dispatcher = EventDispatcher()
     task_manager = BackgroundTaskManager(
         max_concurrent_tasks=runtime_settings.max_background_tasks,
         shutdown_timeout_seconds=runtime_settings.task_shutdown_timeout_seconds,
+    )
+    shutdown_hooks: tuple[ShutdownHook, ...] = (
+        (("inference_provider", inference_provider.aclose),)
+        if inference_provider is not None
+        else ()
     )
     lifecycle = ApplicationLifecycle(
         settings=runtime_settings,
         db_manager=db_manager,
         event_dispatcher=event_dispatcher,
         task_manager=task_manager,
+        shutdown_hooks=shutdown_hooks,
     )
 
     @asynccontextmanager
@@ -85,6 +96,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.state.health_service = health_service
     application.state.token_service = token_service
     application.state.password_service = password_service
+    application.state.inference_provider = inference_provider
+    application.state.active_turn_guard = active_turn_guard
     application.state.event_dispatcher = event_dispatcher
     application.state.task_manager = task_manager
     application.state.lifecycle = lifecycle

@@ -193,6 +193,52 @@ class Settings(BaseSettings):
         description="Optional Qdrant API key.",
     )
 
+    inference_provider: Literal["none", "mock", "gemini"] = Field(
+        default="none",
+        description="Active AI inference provider ('none', 'mock', or 'gemini').",
+    )
+    inference_default_model: str | None = Field(
+        default=None,
+        max_length=128,
+        description=(
+            "Default model identifier for the configured inference provider. "
+            "Defaults to 'gemini-2.5-flash' for Gemini and 'nexa-mock-v1' for mock."
+        ),
+    )
+    inference_timeout_seconds: float = Field(
+        default=30.0,
+        gt=0.0,
+        le=120.0,
+        description="Maximum timeout in seconds for an external AI inference request.",
+    )
+    inference_max_history_messages: int = Field(
+        default=50,
+        ge=1,
+        le=200,
+        description="Maximum number of recent conversation messages included per inference turn.",
+    )
+    inference_max_output_tokens: int = Field(
+        default=2048,
+        ge=1,
+        le=8192,
+        description="Default and upper cap for model max_output_tokens per inference turn.",
+    )
+    inference_system_prompt: str | None = Field(
+        default=None,
+        max_length=8192,
+        description="Optional default system instruction prepended to inference turns.",
+    )
+    gemini_api_key: SecretStr | None = Field(
+        default=None,
+        description="Google Gemini API key (required when NEXA_INFERENCE_PROVIDER='gemini').",
+    )
+    gemini_base_url: str = Field(
+        default="https://generativelanguage.googleapis.com/v1beta",
+        min_length=8,
+        max_length=256,
+        description="Base URL for Google Gemini Generative Language REST API.",
+    )
+
     @property
     def cors_origin_list(self) -> list[str]:
         """Return parsed, non-empty CORS origins."""
@@ -226,6 +272,20 @@ class Settings(BaseSettings):
     def is_qdrant_configured(self) -> bool:
         """Return True when a non-empty Qdrant URL is provided."""
         return self.qdrant_url is not None and bool(self.qdrant_url.strip())
+
+    @property
+    def is_inference_configured(self) -> bool:
+        """Return True when an AI inference provider is explicitly enabled."""
+        return self.inference_provider != "none"
+
+    @property
+    def resolved_inference_model(self) -> str:
+        """Return the effective server-configured model name for the selected provider."""
+        if self.inference_default_model and self.inference_default_model.strip():
+            return self.inference_default_model.strip()
+        if self.inference_provider == "gemini":
+            return "gemini-2.5-flash"
+        return "nexa-mock-v1"
 
 
 @lru_cache(maxsize=1)

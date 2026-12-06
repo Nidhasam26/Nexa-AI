@@ -19,6 +19,8 @@ from nexa_ai.communication.services import (
     MAX_MESSAGE_CONTENT_LENGTH,
 )
 from nexa_ai.core.repository import Page
+from nexa_ai.inference import TokenUsage
+from nexa_ai.intelligence import TurnResult
 from nexa_ai.security.models import User, UserRole, UserStatus
 from nexa_ai.security.passwords import MAX_PASSWORD_LENGTH, MIN_PASSWORD_LENGTH
 
@@ -187,6 +189,41 @@ class CreateUserMessageRequest(BaseModel):
     metadata: dict[str, Any] | None = None
 
 
+class CreateTurnRequest(BaseModel):
+    """Request payload for executing a non-streaming AI conversation turn.
+
+    Model selection is strictly server-controlled in Phase 2.2 (``extra='forbid'``
+    rejects client-supplied ``model`` or ``role`` overrides with HTTP 422).
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    content: str = Field(min_length=1, max_length=MAX_MESSAGE_CONTENT_LENGTH)
+    metadata: dict[str, Any] | None = None
+    temperature: float | None = Field(default=None, ge=0.0, le=2.0)
+    max_output_tokens: int | None = Field(default=None, ge=1, le=8192)
+    top_p: float | None = Field(default=None, gt=0.0, le=1.0)
+
+
+class TokenUsageResponse(BaseModel):
+    """Normalized token usage counts reported by the backing inference provider."""
+
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+    total_tokens: int | None = None
+
+    @classmethod
+    def from_usage(cls, usage: TokenUsage | None) -> "TokenUsageResponse | None":
+        """Build a ``TokenUsageResponse`` when provider usage data is available."""
+        if usage is None:
+            return None
+        return cls(
+            prompt_tokens=usage.prompt_tokens,
+            completion_tokens=usage.completion_tokens,
+            total_tokens=usage.total_tokens,
+        )
+
+
 class MessageResponse(BaseModel):
     """Public DTO representing an ordered message inside a conversation."""
 
@@ -216,16 +253,46 @@ class MessageResponse(BaseModel):
         )
 
 
+class TurnResponse(BaseModel):
+    """Public DTO representing a completed user -> assistant conversational turn."""
+
+    conversation_id: uuid.UUID
+    user_message: MessageResponse
+    assistant_message: MessageResponse
+    provider: str
+    model: str
+    finish_reason: str | None = None
+    usage: TokenUsageResponse | None = None
+    latency_ms: float | None = None
+
+    @classmethod
+    def from_result(cls, result: TurnResult) -> "TurnResponse":
+        """Build a ``TurnResponse`` from a ``TurnResult`` domain object."""
+        return cls(
+            conversation_id=result.conversation_id,
+            user_message=MessageResponse.from_model(result.user_message),
+            assistant_message=MessageResponse.from_model(result.assistant_message),
+            provider=result.provider,
+            model=result.model,
+            finish_reason=result.finish_reason,
+            usage=TokenUsageResponse.from_usage(result.usage),
+            latency_ms=result.latency_ms,
+        )
+
+
 __all__ = [
     "AuthLoginRequest",
     "AuthRegisterRequest",
     "AuthTokenResponse",
     "ConversationResponse",
     "CreateConversationRequest",
+    "CreateTurnRequest",
     "CreateUserMessageRequest",
     "LogoutResponse",
     "MessageResponse",
     "PageResponse",
+    "TokenUsageResponse",
+    "TurnResponse",
     "UpdateConversationTitleRequest",
     "UpdateUserProfileRequest",
     "UserResponse",
