@@ -1,10 +1,13 @@
-"""FastAPI dependency providers for database sessions, domain services, and actor identity."""
+"""FastAPI dependency providers for database sessions, services, JWT auth, RBAC, and CSRF."""
 
 import asyncio
+import hmac
 import logging
 import uuid
 from collections.abc import Awaitable, Callable, Generator
 from dataclasses import dataclass
+from typing import cast
+from urllib.parse import urlparse
 
 from fastapi import Depends, Request
 from sqlalchemy.exc import SQLAlchemyError
@@ -14,24 +17,26 @@ from nexa_ai.communication import BackgroundTaskManager, ConversationService, Ev
 from nexa_ai.core.config import Settings
 from nexa_ai.core.database import DatabaseManager
 from nexa_ai.core.exceptions import (
+    AuthenticationError,
     ConfigurationError,
     NotFoundError,
     PermissionDeniedError,
     ServiceUnavailableError,
 )
-from nexa_ai.security import UserService
+from nexa_ai.security import AuthService, PasswordService, TokenService, UserRole, UserService
 
 logger = logging.getLogger("nexa_ai.api.dependencies")
 
-ACTOR_HEADER_NAME = "X-Nexa-User-ID"
-_PRODUCTION_ENVS = frozenset({"production", "staging"})
+CSRF_HEADER_NAME = "X-CSRF-Token"
 
 
 @dataclass(frozen=True, slots=True)
 class ActorContext:
-    """Verified acting user identity for the current HTTP request."""
+    """Verified authenticated user identity and live database role for this request."""
 
     user_id: uuid.UUID
+    role: UserRole
+    token_jti: str
 
 
 def get_settings_dep(request: Request) -> Settings:
@@ -58,14 +63,16 @@ def get_task_manager(request: Request) -> BackgroundTaskManager:
     return manager
 
 
-def require_domain_api_allowed(
-    settings: Settings = Depends(get_settings_dep),  # noqa: B008
-) -> None:
-    """Fail closed in production/staging until real authentication is implemented."""
-    if settings.env in _PRODUCTION_ENVS:
-        raise PermissionDeniedError(
-            "Authentication is required for domain endpoints in this environment."
-        )
+def get_token_service(request: Request) -> TokenService:
+    """Return the application's JWT/refresh TokenService instance."""
+    service: TokenService = request.app.state.token_service
+    return service
+
+
+def get_password_service(request: Request) -> PasswordService:
+    """Return the application's Argon2id PasswordService instance."""
+    service: PasswordService = request.app.state.password_service
+    return service
 
 
 def get_user_service(
@@ -76,6 +83,23 @@ def get_user_service(
     if not db_manager.is_configured:
         raise ServiceUnavailableError("Database is not configured.")
     return UserService(db_manager=db_manager, event_publisher=dispatcher)
+
+
+def get_auth_service(
+    db_manager: DatabaseManager = Depends(get_db_manager),  # noqa: B008
+    token_service: TokenService = Depends(get_token_service),  # noqa: B008
+    password_service: PasswordService = Depends(get_password_service),  # noqa: B008
+    dispatcher: EventDispatcher = Depends(get_event_dispatcher),  # noqa: B008
+) -> AuthService:
+    """Provide a request-wired ``AuthService`` backed by DB, Argon2id, and JWT services."""
+    if not db_manager.is_configured:
+        raise ServiceUnavailableError("Database is not configured.")
+    return AuthService(
+        db_manager=db_manager,
+        token_service=token_service,
+        password_service=password_service,
+        event_publisher=dispatcher,
+    )
 
 
 def get_conversation_service(
@@ -122,39 +146,93 @@ async def run_async_db_call[ResultT](coro: Awaitable[ResultT]) -> ResultT:
         raise ServiceUnavailableError("Database is currently unavailable.") from exc
 
 
+def _extract_bearer_token(request: Request) -> str:
+    raw_auth = request.headers.get("authorization")
+    if not raw_auth:
+        raise AuthenticationError("Authentication credentials were not provided.")
+    parts = raw_auth.strip().split(" ", 1)
+    if len(parts) != 2 or parts[0].lower() != "bearer" or not parts[1].strip():
+        raise AuthenticationError("Invalid Authorization header format.")
+    return parts[1].strip()
+
+
 async def get_actor_context(
     request: Request,
-    settings: Settings = Depends(get_settings_dep),  # noqa: B008
+    token_service: TokenService = Depends(get_token_service),  # noqa: B008
     db_manager: DatabaseManager = Depends(get_db_manager),  # noqa: B008
     dispatcher: EventDispatcher = Depends(get_event_dispatcher),  # noqa: B008
 ) -> ActorContext:
-    """Resolve and verify the acting user identity without trusting raw headers.
-
-    - In ``production`` and ``staging``, always fails closed with 403 until real
-      authentication is implemented.
-    - In ``development`` and ``testing``, parses ``X-Nexa-User-ID`` and verifies
-      against the database that the user exists and has ``status == 'active'``.
-    """
-    require_domain_api_allowed(settings)
-
-    raw_header = request.headers.get(ACTOR_HEADER_NAME)
-    if not raw_header or not raw_header.strip():
-        raise PermissionDeniedError(f"Missing required {ACTOR_HEADER_NAME} header.")
-
-    try:
-        user_id = uuid.UUID(raw_header.strip())
-    except ValueError as exc:
-        raise PermissionDeniedError(
-            f"Invalid {ACTOR_HEADER_NAME} header value."
-        ) from exc
+    """Authenticate Bearer JWT and verify live active user & role in all environments."""
+    raw_token = _extract_bearer_token(request)
+    claims = token_service.verify_access_token(raw_token)
 
     user_service = get_user_service(db_manager=db_manager, dispatcher=dispatcher)
     try:
-        active_user = await run_blocking_db_call(user_service.get_active_user, user_id)
+        active_user = await run_blocking_db_call(user_service.get_active_user, claims.user_id)
     except NotFoundError as exc:
-        raise PermissionDeniedError("An active user account is required.") from exc
+        raise AuthenticationError("Authentication credentials are no longer valid.") from exc
 
-    return ActorContext(user_id=active_user.id)
+    return ActorContext(
+        user_id=active_user.id,
+        role=cast(UserRole, active_user.role),
+        token_jti=claims.jti,
+    )
+
+
+async def require_admin(
+    actor: ActorContext = Depends(get_actor_context),  # noqa: B008
+) -> ActorContext:
+    """Enforce administrator role authorization on privileged endpoints."""
+    if actor.role != "admin":
+        raise PermissionDeniedError("Administrator privileges are required.")
+    return actor
+
+
+def _extract_origin_from_referer(referer: str) -> str | None:
+    parsed = urlparse(referer)
+    if not parsed.scheme or not parsed.netloc:
+        return None
+    return f"{parsed.scheme}://{parsed.netloc}".lower()
+
+
+def verify_refresh_csrf(
+    request: Request,
+    settings: Settings = Depends(get_settings_dep),  # noqa: B008
+) -> None:
+    """Defense-in-depth CSRF validation for cookie-authenticated auth endpoints.
+
+    Enforces:
+      1. Fetch Metadata rejection of ``Sec-Fetch-Site: cross-site``.
+      2. ``Origin`` (or ``Referer`` origin fallback) allowlist validation when present.
+      3. Constant-time double-submit validation matching ``X-CSRF-Token`` header
+         against the ``nexa_csrf_token`` cookie.
+    """
+    fetch_site = request.headers.get("sec-fetch-site")
+    if fetch_site and fetch_site.strip().lower() == "cross-site":
+        raise PermissionDeniedError("Cross-site authentication request rejected.")
+
+    origin = request.headers.get("origin")
+    if not origin:
+        referer = request.headers.get("referer")
+        origin = _extract_origin_from_referer(referer) if referer else None
+
+    if origin is not None:
+        normalized_origin = origin.strip().rstrip("/").lower()
+        allowed_origins = {o.rstrip("/").lower() for o in settings.cors_origin_list}
+        host_header = request.headers.get("host")
+        if host_header:
+            allowed_origins.add(f"{request.url.scheme}://{host_header}".lower())
+        if normalized_origin not in allowed_origins:
+            raise PermissionDeniedError("Untrusted request origin.")
+
+    cookie_csrf = request.cookies.get(settings.auth_csrf_cookie_name)
+    header_csrf = request.headers.get(CSRF_HEADER_NAME)
+    if (
+        not cookie_csrf
+        or not header_csrf
+        or not hmac.compare_digest(cookie_csrf.strip(), header_csrf.strip())
+    ):
+        raise PermissionDeniedError("Missing or invalid CSRF token.")
 
 
 def get_db_session(request: Request) -> Generator[Session, None, None]:

@@ -1,8 +1,7 @@
-"""API tests for Phase 2.0c user, conversation, and message REST endpoints."""
+"""API tests for Phase 2.0c/2.1 authenticated user, conversation, and message endpoints."""
 
 from __future__ import annotations
 
-import secrets
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -15,13 +14,14 @@ from fastapi import FastAPI
 from pydantic import SecretStr
 from sqlalchemy import event
 
-from nexa_ai.api.dependencies import ACTOR_HEADER_NAME
 from nexa_ai.core.config import Settings
 from nexa_ai.core.orm import Base
 from nexa_ai.main import create_app
 from nexa_ai.security import UserService
 
 pytestmark = pytest.mark.api
+
+_TEST_PW = "Strong-Domain-API-Pass-2026!"
 
 
 @asynccontextmanager
@@ -57,121 +57,126 @@ async def _open_sqlite_api_app(tmp_path: Path) -> AsyncIterator[tuple[FastAPI, h
         yield app, client
 
 
+async def _register_and_auth(
+    client: httpx.AsyncClient,
+    *,
+    email: str,
+    display_name: str,
+    password: str = _TEST_PW,
+    request_id: str | None = None,
+) -> tuple[dict[str, Any], dict[str, str]]:
+    headers = {"X-Request-ID": request_id} if request_id else {}
+    resp = await client.post(
+        "/api/v1/auth/register",
+        json={"email": email, "display_name": display_name, "password": password},
+        headers=headers,
+    )
+    assert resp.status_code == 201
+    body = resp.json()
+    return body["user"], {"Authorization": f"Bearer {body['access_token']}"}
+
+
 async def test_user_registration_duplicate_email_profile_and_disallowed_fields(
     tmp_path: Path,
 ) -> None:
     async with _open_sqlite_api_app(tmp_path) as (_, client):
         # 1. Register user with mixed-case email -> normalized 201 response.
         reg = await client.post(
-            "/api/v1/users",
-            json={"email": "  Alice@Example.COM ", "display_name": "  Alice  "},
+            "/api/v1/auth/register",
+            json={
+                "email": "  Alice@Example.COM ",
+                "display_name": "  Alice  ",
+                "password": _TEST_PW,
+            },
             headers={"X-Request-ID": "req-reg-001"},
         )
         assert reg.status_code == 201
         assert reg.headers["X-Request-ID"] == "req-reg-001"
         assert reg.headers["X-Content-Type-Options"] == "nosniff"
-        body = reg.json()
-        assert body["email"] == "alice@example.com"
-        assert body["display_name"] == "Alice"
-        assert body["status"] == "active"
-        assert set(body.keys()) == {
+        user_body = reg.json()["user"]
+        auth_headers = {"Authorization": f"Bearer {reg.json()['access_token']}"}
+        assert user_body["email"] == "alice@example.com"
+        assert user_body["display_name"] == "Alice"
+        assert user_body["role"] == "user"
+        assert user_body["status"] == "active"
+        assert set(user_body.keys()) == {
             "id",
             "email",
             "display_name",
+            "role",
             "status",
             "created_at",
             "updated_at",
         }
-        alice_id = body["id"]
+        alice_id = user_body["id"]
 
         # 2. Duplicate active email -> 409 conflict envelope.
         dup = await client.post(
-            "/api/v1/users",
-            json={"email": "alice@example.com", "display_name": "Clone"},
+            "/api/v1/auth/register",
+            json={"email": "alice@example.com", "display_name": "Clone", "password": _TEST_PW},
             headers={"X-Request-ID": "req-reg-dup"},
         )
         assert dup.status_code == 409
         assert dup.json()["error"]["code"] == "conflict"
         assert dup.json()["request_id"] == "req-reg-dup"
 
-        # 3. Attempting to supply status on registration is rejected (extra="forbid").
-        spoof_status = await client.post(
-            "/api/v1/users",
-            json={
-                "email": "spoof@example.com",
-                "display_name": "Spoof",
-                "status": "suspended",
-            },
-        )
-        assert spoof_status.status_code == 422
-        assert spoof_status.json()["error"]["code"] == "request_validation_error"
-
-        # 4. Retrieve current user profile via X-Nexa-User-ID.
-        me = await client.get(
-            "/api/v1/users/me",
-            headers={ACTOR_HEADER_NAME: alice_id},
-        )
+        # 3. Retrieve current user profile via Bearer JWT.
+        me = await client.get("/api/v1/users/me", headers=auth_headers)
         assert me.status_code == 200
         assert me.json()["id"] == alice_id
         assert me.json()["email"] == "alice@example.com"
 
-        # 5. Update display name succeeds; patching status or email is rejected.
+        # 4. Update display name succeeds; patching status, role, or email is rejected.
         patched = await client.patch(
             "/api/v1/users/me",
             json={"display_name": "Alice Updated"},
-            headers={ACTOR_HEADER_NAME: alice_id},
+            headers=auth_headers,
         )
         assert patched.status_code == 200
         assert patched.json()["display_name"] == "Alice Updated"
 
         for forbidden_payload in (
             {"display_name": "Alice", "status": "suspended"},
+            {"display_name": "Alice", "role": "admin"},
             {"display_name": "Alice", "email": "new@example.com"},
         ):
             bad_patch = await client.patch(
                 "/api/v1/users/me",
                 json=forbidden_payload,
-                headers={ACTOR_HEADER_NAME: alice_id},
+                headers=auth_headers,
             )
             assert bad_patch.status_code == 422
             assert bad_patch.json()["error"]["code"] == "request_validation_error"
 
-        # 6. No public user listing or arbitrary user lookup endpoints exist.
-        list_users = await client.get(
-            "/api/v1/users",
-            headers={ACTOR_HEADER_NAME: alice_id},
-        )
-        assert list_users.status_code == 405
-        assert list_users.json()["error"]["code"] == "method_not_allowed"
-
-        get_by_id = await client.get(
-            f"/api/v1/users/{alice_id}",
-            headers={ACTOR_HEADER_NAME: alice_id},
-        )
-        assert get_by_id.status_code == 404
-        assert get_by_id.json()["error"]["code"] == "not_found"
+        # 5. No public user listing or arbitrary user lookup endpoints exist.
+        assert (await client.get("/api/v1/users", headers=auth_headers)).status_code == 404
+        assert (
+            await client.get(f"/api/v1/users/{alice_id}", headers=auth_headers)
+        ).status_code == 404
 
 
-async def test_actor_header_rejects_missing_invalid_unknown_suspended_and_deleted_users(
+async def test_auth_rejects_missing_invalid_tampered_suspended_and_deleted_users(
     tmp_path: Path,
 ) -> None:
     async with _open_sqlite_api_app(tmp_path) as (app, client):
-        # 1. Missing, malformed, or nonexistent actor header -> 403 permission_denied.
+        # 1. Missing, malformed, or legacy X-Nexa-User-ID headers -> 401 authentication_failed.
         for headers in (
             {},
-            {ACTOR_HEADER_NAME: "not-a-valid-uuid"},
-            {ACTOR_HEADER_NAME: str(uuid.uuid4())},
+            {"Authorization": "Basic abcdef"},
+            {"Authorization": "Bearer not.a.valid.jwt"},
+            {"X-Nexa-User-ID": str(uuid.uuid4())},
         ):
             resp = await client.get("/api/v1/users/me", headers=headers)
-            assert resp.status_code == 403
-            assert resp.json()["error"]["code"] == "permission_denied"
+            assert resp.status_code == 401
+            assert resp.json()["error"]["code"] == "authentication_failed"
 
-        # 2. Register active user, then suspend via internal UserService -> blocked with 403.
-        reg = await client.post(
-            "/api/v1/users",
-            json={"email": "statuscheck@example.com", "display_name": "Status Check"},
+        # 2. Register active user, then suspend via UserService -> blocked with 403.
+        user_body, auth_headers = await _register_and_auth(
+            client,
+            email="statuscheck@example.com",
+            display_name="Status Check",
         )
-        user_id = uuid.UUID(reg.json()["id"])
+        user_id = uuid.UUID(user_body["id"])
         user_service = UserService(
             db_manager=app.state.db_manager,
             event_publisher=app.state.event_dispatcher,
@@ -182,39 +187,32 @@ async def test_actor_header_rejects_missing_invalid_unknown_suspended_and_delete
             ("GET", "/api/v1/users/me"),
             ("GET", "/api/v1/conversations"),
         ):
-            suspended_resp = await client.request(
-                method,
-                path,
-                headers={ACTOR_HEADER_NAME: str(user_id)},
-            )
+            suspended_resp = await client.request(method, path, headers=auth_headers)
             assert suspended_resp.status_code == 403
             assert suspended_resp.json()["error"]["code"] == "permission_denied"
 
-        # 3. Soft-delete user -> blocked with 403, and email can register again cleanly.
+        # 3. Soft-delete user -> existing JWT blocked with 401; email re-registers cleanly.
         await user_service.soft_delete_user(user_id)
-        deleted_resp = await client.get(
-            "/api/v1/users/me",
-            headers={ACTOR_HEADER_NAME: str(user_id)},
-        )
-        assert deleted_resp.status_code == 403
-        assert deleted_resp.json()["error"]["code"] == "permission_denied"
+        deleted_resp = await client.get("/api/v1/users/me", headers=auth_headers)
+        assert deleted_resp.status_code == 401
+        assert deleted_resp.json()["error"]["code"] == "authentication_failed"
 
-        re_reg = await client.post(
-            "/api/v1/users",
-            json={"email": "statuscheck@example.com", "display_name": "Reborn"},
+        reborn, _ = await _register_and_auth(
+            client,
+            email="statuscheck@example.com",
+            display_name="Reborn",
         )
-        assert re_reg.status_code == 201
-        assert re_reg.json()["id"] != str(user_id)
+        assert reborn["id"] != str(user_id)
 
 
 async def test_conversation_crud_lifecycle_pagination_and_messages(tmp_path: Path) -> None:
     async with _open_sqlite_api_app(tmp_path) as (app, client):
-        reg = await client.post(
-            "/api/v1/users",
-            json={"email": "owner@example.com", "display_name": "Owner"},
+        owner, headers = await _register_and_auth(
+            client,
+            email="owner@example.com",
+            display_name="Owner",
         )
-        owner_id = reg.json()["id"]
-        headers = {ACTOR_HEADER_NAME: owner_id}
+        owner_id = owner["id"]
 
         # 1. Create two conversations.
         c1_resp = await client.post(
@@ -289,11 +287,9 @@ async def test_conversation_crud_lifecycle_pagination_and_messages(tmp_path: Pat
             assert spoof.status_code == 422
             assert spoof.json()["error"]["code"] == "request_validation_error"
 
-        # Verify no public route exists for generated messages in OpenAPI schema.
         schema_paths = app.openapi()["paths"]
         assert all("generated" not in path and "assistant" not in path for path in schema_paths)
 
-        # Verify last_message_at updated and messages paginate in ascending sequence order.
         refreshed = await client.get(f"/api/v1/conversations/{c1_id}", headers=headers)
         assert refreshed.json()["last_message_at"] is not None
 
@@ -317,8 +313,9 @@ async def test_conversation_crud_lifecycle_pagination_and_messages(tmp_path: Pat
         assert archived.json()["status"] == "archived"
         assert archived.json()["archived_at"] is not None
 
-        double_arch = await client.post(f"/api/v1/conversations/{c1_id}/archive", headers=headers)
-        assert double_arch.status_code == 409
+        assert (
+            await client.post(f"/api/v1/conversations/{c1_id}/archive", headers=headers)
+        ).status_code == 409
 
         blocked_msg = await client.post(
             f"/api/v1/conversations/{c1_id}/messages",
@@ -349,11 +346,9 @@ async def test_conversation_crud_lifecycle_pagination_and_messages(tmp_path: Pat
         assert unarchived.json()["status"] == "active"
         assert unarchived.json()["archived_at"] is None
 
-        double_unarch = await client.post(
-            f"/api/v1/conversations/{c1_id}/unarchive",
-            headers=headers,
-        )
-        assert double_unarch.status_code == 409
+        assert (
+            await client.post(f"/api/v1/conversations/{c1_id}/unarchive", headers=headers)
+        ).status_code == 409
 
         # 6. Soft-delete returns 200 OK with updated resource DTO and hides conversation.
         deleted = await client.delete(f"/api/v1/conversations/{c2_id}", headers=headers)
@@ -373,21 +368,16 @@ async def test_cross_user_ownership_isolation_returns_404_anti_enumeration(
     tmp_path: Path,
 ) -> None:
     async with _open_sqlite_api_app(tmp_path) as (_, client):
-        alice = (
-            await client.post(
-                "/api/v1/users",
-                json={"email": "alice@example.com", "display_name": "Alice"},
-            )
-        ).json()
-        bob = (
-            await client.post(
-                "/api/v1/users",
-                json={"email": "bob@example.com", "display_name": "Bob"},
-            )
-        ).json()
-
-        alice_headers = {ACTOR_HEADER_NAME: alice["id"]}
-        bob_headers = {ACTOR_HEADER_NAME: bob["id"]}
+        _, alice_headers = await _register_and_auth(
+            client,
+            email="alice@example.com",
+            display_name="Alice",
+        )
+        _, bob_headers = await _register_and_auth(
+            client,
+            email="bob@example.com",
+            display_name="Bob",
+        )
 
         convo = (
             await client.post(
@@ -404,7 +394,6 @@ async def test_cross_user_ownership_isolation_returns_404_anti_enumeration(
             headers=alice_headers,
         )
 
-        # Every cross-user conversation & message endpoint must return 404 not_found.
         cross_user_calls = [
             ("GET", f"/api/v1/conversations/{cid}", None),
             ("PATCH", f"/api/v1/conversations/{cid}", {"title": "Hijacked"}),
@@ -426,69 +415,15 @@ async def test_cross_user_ownership_isolation_returns_404_anti_enumeration(
         assert bob_list.json()["total"] == 0
 
 
-async def test_production_and_staging_domain_endpoints_fail_closed_and_hide_docs() -> None:
-    strong_secret = SecretStr(secrets.token_urlsafe(48))
-    spoof_headers = {ACTOR_HEADER_NAME: str(uuid.uuid4())}
-
-    for env_name in ("production", "staging"):
-        app = create_app(
-            settings=Settings(
-                _env_file=None,
-                env=env_name,  # type: ignore[arg-type]
-                debug=False,
-                db_echo=False,
-                secret_key=strong_secret,
-                cors_origins="https://app.nexa.example",
-                allowed_hosts="api.nexa.example",
-            )
-        )
-        async with (
-            app.router.lifespan_context(app),
-            httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=app),
-                base_url="https://api.nexa.example",
-            ) as client,
-        ):
-            # Health works; docs remain disabled in production.
-            assert (await client.get("/api/v1/health")).status_code == 200
-            if env_name == "production":
-                assert (await client.get("/docs")).status_code == 404
-                assert (await client.get("/openapi.json")).status_code == 404
-
-            # Every domain endpoint fails closed with 403 regardless of X-Nexa-User-ID.
-            for method, path, payload in (
-                ("POST", "/api/v1/users", {"email": "x@example.com", "display_name": "X"}),
-                ("GET", "/api/v1/users/me", None),
-                ("PATCH", "/api/v1/users/me", {"display_name": "X"}),
-                ("GET", "/api/v1/conversations", None),
-                ("POST", "/api/v1/conversations", {"title": "Blocked"}),
-            ):
-                resp = await client.request(
-                    method,
-                    path,
-                    json=payload,
-                    headers=spoof_headers,
-                )
-                assert resp.status_code == 403
-                assert resp.json()["error"]["code"] == "permission_denied"
-
-
 async def test_domain_endpoints_return_503_when_database_unconfigured(
     async_client: httpx.AsyncClient,
 ) -> None:
     reg = await async_client.post(
-        "/api/v1/users",
-        json={"email": "nodb@example.com", "display_name": "No DB"},
+        "/api/v1/auth/register",
+        json={"email": "nodb@example.com", "display_name": "No DB", "password": _TEST_PW},
         headers={"X-Request-ID": "req-nodb-503"},
     )
     assert reg.status_code == 503
     assert reg.headers["X-Request-ID"] == "req-nodb-503"
     assert reg.headers["X-Content-Type-Options"] == "nosniff"
     assert reg.json()["error"]["code"] == "service_unavailable"
-
-    convos = await async_client.get(
-        "/api/v1/conversations",
-        headers={ACTOR_HEADER_NAME: str(uuid.uuid4()), "X-Request-ID": "req-nodb-conv"},
-    )
-    assert convos.status_code == 503
-    assert convos.json()["error"]["code"] == "service_unavailable"

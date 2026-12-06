@@ -54,6 +54,13 @@ class ConflictError(NexaError):
     error_code = "conflict"
 
 
+class AuthenticationError(NexaError):
+    """Raised when credentials, tokens, or authentication state are missing or invalid."""
+
+    status_code = 401
+    error_code = "authentication_failed"
+
+
 class PermissionDeniedError(NexaError):
     """Raised when an action violates autonomy or authorization policies."""
 

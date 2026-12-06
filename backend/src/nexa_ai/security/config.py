@@ -19,9 +19,19 @@ def validate_runtime_security(settings: Settings) -> None:
     if not allowed_hosts:
         raise ConfigurationError("NEXA_ALLOWED_HOSTS must include at least one allowed host.")
 
+    if settings.auth_refresh_cookie_samesite == "none" and not settings.is_refresh_cookie_secure:
+        raise ConfigurationError(
+            "NEXA_AUTH_REFRESH_COOKIE_SAMESITE='none' requires Secure cookies."
+        )
+
     is_strict_env = settings.env in {"production", "staging"}
     if not is_strict_env:
         return
+
+    if not settings.is_refresh_cookie_secure:
+        raise ConfigurationError(
+            f"Auth refresh cookies must set Secure=true when NEXA_ENV is '{settings.env}'."
+        )
 
     if settings.debug:
         raise ConfigurationError(

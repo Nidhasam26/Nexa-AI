@@ -19,8 +19,8 @@ from nexa_ai.core.exceptions import (
 from nexa_ai.core.orm import utc_now
 from nexa_ai.core.unit_of_work import create_unit_of_work
 from nexa_ai.security.events import UserCreatedEvent, UserStatusChangedEvent
-from nexa_ai.security.models import User, UserStatus
-from nexa_ai.security.repositories import UserRepository
+from nexa_ai.security.models import User, UserRole, UserStatus
+from nexa_ai.security.repositories import AuthSessionRepository, UserRepository
 
 logger = logging.getLogger("nexa_ai.security.services")
 
@@ -194,7 +194,8 @@ class UserService:
         def _suspend_tx() -> tuple[User, UserStatus]:
             with create_unit_of_work(self._db_manager) as uow:
                 repo = UserRepository(uow.session)
-                user = repo.get_by_id(user_id)
+                # Canonical lock order: lock `users` row first, then revoke sessions.
+                user = repo.get_by_id_for_update(user_id)
                 if user is None:
                     raise NotFoundError("User was not found.", details={"entity": "User"})
                 if user.status == "deleted":
@@ -204,6 +205,10 @@ class UserService:
 
                 previous = cast(UserStatus, user.status)
                 user.status = "suspended"
+                AuthSessionRepository(uow.session).revoke_all_for_user(
+                    user.id,
+                    revoked_at=utc_now(),
+                )
                 uow.flush()
                 uow.commit()
                 return user, previous
@@ -226,7 +231,7 @@ class UserService:
         def _reactivate_tx() -> tuple[User, UserStatus]:
             with create_unit_of_work(self._db_manager) as uow:
                 repo = UserRepository(uow.session)
-                user = repo.get_by_id(user_id)
+                user = repo.get_by_id_for_update(user_id)
                 if user is None:
                     raise NotFoundError("User was not found.", details={"entity": "User"})
                 if user.status == "deleted":
@@ -258,15 +263,21 @@ class UserService:
         def _delete_tx() -> tuple[User, UserStatus]:
             with create_unit_of_work(self._db_manager) as uow:
                 repo = UserRepository(uow.session)
-                user = repo.get_by_id(user_id)
+                # Canonical lock order: lock `users` row first, then revoke sessions.
+                user = repo.get_by_id_for_update(user_id)
                 if user is None:
                     raise NotFoundError("User was not found.", details={"entity": "User"})
                 if user.status == "deleted":
                     raise ConflictError("User account is already deleted.")
 
                 previous = cast(UserStatus, user.status)
+                now = utc_now()
                 user.status = "deleted"
-                user.deleted_at = utc_now()
+                user.deleted_at = now
+                AuthSessionRepository(uow.session).revoke_all_for_user(
+                    user.id,
+                    revoked_at=now,
+                )
                 uow.flush()
                 uow.commit()
                 return user, previous
@@ -282,6 +293,23 @@ class UserService:
             )
         )
         return user
+
+
+    async def set_user_role(self, user_id: uuid.UUID, *, role: UserRole) -> User:
+        """Internal/admin helper to update a non-deleted user's role."""
+
+        def _role_tx() -> User:
+            with create_unit_of_work(self._db_manager) as uow:
+                repo = UserRepository(uow.session)
+                user = repo.get_non_deleted_by_id(user_id)
+                if user is None:
+                    raise NotFoundError("User was not found.", details={"entity": "User"})
+                user.role = role
+                uow.flush()
+                uow.commit()
+                return user
+
+        return await asyncio.to_thread(_role_tx)
 
 
 __all__ = ["UserService", "normalize_display_name", "normalize_email"]

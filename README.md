@@ -2,11 +2,11 @@
 
 Nexa-AI is a modular, intelligent, and autonomous AI agent system designed from the ground up with clean architecture, strict separation of concerns, and user-controlled autonomy.
 
-> **Current Phase: Phase 1.6 — Communication Foundation**
+> **Current Phase: Phase 2.1 — Authentication, Sessions & Authorization**
 >
-> This repository implements the verified Phase 0 foundation, Phase 1.1 PostgreSQL integration, Phase 1.2 SQLAlchemy 2.0 ORM architecture, Phase 1.3 Alembic migration architecture, Phase 1.4 typed repository & Unit-of-Work layer, Phase 1.5 security foundation, and Phase 1.6 communication foundation (typed in-process async event dispatcher, bounded background task supervisor, and deterministic FastAPI lifespan coordination).
+> This repository implements the verified Phase 0–1.7 infrastructure foundations, Phase 2.0 core domain architecture (`users`, `conversations`, `messages` models, repositories, services, domain events, and REST v1 endpoints), and Phase 2.1 authentication & authorization (Argon2id password hashing, short-lived HS256 JWT access tokens, rotating HttpOnly refresh sessions with family-wide reuse detection, double-submit + Fetch Metadata/Origin CSRF protection, and role-based access control).
 >
-> Authentication, user accounts, JWT, RBAC, WebSockets, distributed brokers/workers, domain tables, vector indexing, cognitive capabilities, and external AI providers are **intentionally deferred to upcoming phases**. See [docs/architecture/modules.md](docs/architecture/modules.md) for the exact status of every module.
+> OAuth/SSO, email verification, MFA, AI inference providers, SSE/WebSocket streaming, vector indexing, cognitive pipelines, and distributed brokers/workers are **intentionally deferred to upcoming phases**. See [docs/architecture/modules.md](docs/architecture/modules.md) for the exact status of every module.
 
 ---
 
@@ -48,9 +48,9 @@ NEXA-AI/
 │   │   ├── execution/            # [Scaffolded] Controlled tool & task runtime
 │   │   ├── learning/             # [Scaffolded] User feedback & adaptation
 │   │   ├── reflection/           # [Scaffolded] Self-critique & output verification
-│   │   ├── communication/        # [Scaffolded] Conversation & streaming delivery
+│   │   ├── communication/        # [Active] Events, background tasks, lifecycle, conversations & messages
 │   │   ├── agents/               # [Scaffolded] Multi-agent coordination
-│   │   └── security/             # [Scaffolded] Auth, permissions & autonomy controls
+│   │   └── security/             # [Active] Security controls, identity, Argon2id/JWT auth, sessions & RBAC
 │   └── tests/                    # Unit & API tests (Pytest)
 ├── frontend/
 │   ├── src/
@@ -121,7 +121,10 @@ Available endpoints:
 - `GET /api/v1/health` — liveness check, uptime, and live backing-service health (`healthy` / `unhealthy` / `not_configured`)
 - `GET /api/v1/health/ready` — live PostgreSQL readiness probe (`200` when connected, `503` otherwise)
 - `GET /api/v1/system/modules` — transparent inventory of all 19 architectural modules (`active` vs `scaffolded`)
-- `GET /docs` — interactive OpenAPI documentation
+- `POST /api/v1/auth/register`, `POST /api/v1/auth/login`, `POST /api/v1/auth/refresh`, `POST /api/v1/auth/logout`, `POST /api/v1/auth/logout-all` — Argon2id credential authentication and rotating HttpOnly refresh sessions
+- `GET /api/v1/users/me`, `PATCH /api/v1/users/me`, `POST /api/v1/users/{user_id}/suspend`, `POST /api/v1/users/{user_id}/reactivate` — authenticated self-profile and admin-only lifecycle endpoints
+- `POST/GET /api/v1/conversations`, `GET/PATCH/DELETE /api/v1/conversations/{conversation_id}`, `POST .../archive`, `POST .../unarchive`, `GET/POST /api/v1/conversations/{conversation_id}/messages` — owner-scoped conversations and user messages
+- `GET /docs` — interactive OpenAPI documentation (disabled in `production` by default)
 
 ### 3. Frontend Setup (Next.js + TypeScript)
 

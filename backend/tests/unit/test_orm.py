@@ -57,7 +57,13 @@ def test_production_base_reexports_and_registers_phase2_core_tables() -> None:
     assert datetime in Base.type_annotation_map
     discovered = discover_models()
     assert discovered == ("nexa_ai.communication.models", "nexa_ai.security.models")
-    assert set(Base.metadata.tables.keys()) == {"users", "conversations", "messages"}
+    assert set(Base.metadata.tables.keys()) == {
+        "users",
+        "auth_credentials",
+        "auth_sessions",
+        "conversations",
+        "messages",
+    }
 
 
 def test_metadata_naming_conventions_for_single_and_composite_constraints() -> None:
@@ -237,7 +243,13 @@ def test_discover_models_skips_missing_and_imports_present_modules(
         )
         assert second_found == ("synthetic_domain_pkg.models",)
         assert sys.modules["synthetic_domain_pkg.models"] is first_module_obj
-        assert set(Base.metadata.tables.keys()) == {"users", "conversations", "messages"}
+        assert set(Base.metadata.tables.keys()) == {
+            "users",
+            "auth_credentials",
+            "auth_sessions",
+            "conversations",
+            "messages",
+        }
 
         # Genuine import errors inside an existing models.py must propagate.
         with pytest.raises(ModuleNotFoundError, match="definitely_nonexistent_dependency_xyz"):

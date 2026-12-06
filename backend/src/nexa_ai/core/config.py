@@ -93,6 +93,59 @@ class Settings(BaseSettings):
         default=None,
         description="Application secret key. Must be supplied via environment outside tests.",
     )
+    auth_access_token_ttl_seconds: int = Field(
+        default=900,
+        ge=60,
+        le=3600,
+        description="Lifetime of signed JWT access tokens in seconds (default 15 minutes).",
+    )
+    auth_refresh_token_ttl_seconds: int = Field(
+        default=604_800,
+        ge=300,
+        le=2_592_000,
+        description="Lifetime of rotating refresh sessions in seconds (default 7 days).",
+    )
+    auth_jwt_issuer: str = Field(
+        default="nexa-ai",
+        min_length=1,
+        max_length=128,
+        description="Expected JWT issuer ('iss') claim.",
+    )
+    auth_jwt_audience: str = Field(
+        default="nexa-ai-api",
+        min_length=1,
+        max_length=128,
+        description="Expected JWT audience ('aud') claim.",
+    )
+    auth_refresh_cookie_name: str = Field(
+        default="nexa_refresh_token",
+        min_length=1,
+        max_length=64,
+        description="HttpOnly cookie name carrying the opaque refresh token.",
+    )
+    auth_csrf_cookie_name: str = Field(
+        default="nexa_csrf_token",
+        min_length=1,
+        max_length=64,
+        description="Double-submit CSRF cookie name paired with X-CSRF-Token header.",
+    )
+    auth_refresh_cookie_path: str = Field(
+        default="/api/v1/auth",
+        min_length=1,
+        max_length=128,
+        description="Cookie Path scope for refresh and CSRF auth cookies.",
+    )
+    auth_refresh_cookie_secure: bool | None = Field(
+        default=None,
+        description=(
+            "Force Secure flag on auth cookies. Defaults to True in production/staging "
+            "and False in development/testing."
+        ),
+    )
+    auth_refresh_cookie_samesite: Literal["lax", "strict", "none"] = Field(
+        default="lax",
+        description="SameSite attribute for auth cookies.",
+    )
     database_url: SecretStr | None = Field(
         default=None,
         description="SQLAlchemy PostgreSQL connection URL.",
@@ -156,6 +209,13 @@ class Settings(BaseSettings):
         if self.docs_enabled is not None:
             return self.docs_enabled
         return self.env != "production"
+
+    @property
+    def is_refresh_cookie_secure(self) -> bool:
+        """Return True when auth cookies must carry the Secure attribute."""
+        if self.auth_refresh_cookie_secure is not None:
+            return self.auth_refresh_cookie_secure
+        return self.env in {"production", "staging"}
 
     @property
     def is_database_configured(self) -> bool:

@@ -3,6 +3,7 @@
 import pytest
 
 from nexa_ai.core.exceptions import (
+    AuthenticationError,
     ConfigurationError,
     ConflictError,
     NexaError,
@@ -15,6 +16,8 @@ pytestmark = pytest.mark.unit
 
 
 def test_custom_exception_defaults() -> None:
+    assert AuthenticationError("unauth").status_code == 401
+    assert AuthenticationError("unauth").error_code == "authentication_failed"
     assert ConfigurationError("bad config").status_code == 500
     assert ValidationError("invalid").status_code == 422
     assert NotFoundError("missing").status_code == 404

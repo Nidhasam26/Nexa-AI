@@ -1,4 +1,4 @@
-"""Live PostgreSQL API integration tests for Phase 2.0c domain REST endpoints."""
+"""Live PostgreSQL API integration tests for authenticated domain REST endpoints."""
 
 from __future__ import annotations
 
@@ -10,13 +10,14 @@ from typing import Any
 import pytest
 from sqlalchemy import text
 
-from nexa_ai.api.dependencies import ACTOR_HEADER_NAME
 from nexa_ai.communication.domain_events import MessageCreatedEvent
 from nexa_ai.core.config import Settings
 from nexa_ai.core.database import create_database_manager
 from nexa_ai.security.events import UserCreatedEvent
 
 pytestmark = pytest.mark.integration
+
+_PG_TEST_PW = "Live-Postgres-Domain-Pass-2026!"
 
 
 async def test_domain_api_end_to_end_concurrent_messages_events_and_isolation_on_live_postgres(
@@ -48,32 +49,35 @@ async def test_domain_api_end_to_end_concurrent_messages_events_and_isolation_on
             app.state.event_dispatcher.subscribe(UserCreatedEvent, _on_user_created)
             app.state.event_dispatcher.subscribe(MessageCreatedEvent, _on_message_created)
 
-            # 1. Register Alice and Bob over HTTP -> PostgreSQL + post-commit correlated events.
+            # 1. Register Alice and Bob via credential auth -> PostgreSQL + correlated events.
             alice_resp = await client.post(
-                "/api/v1/users",
+                "/api/v1/auth/register",
                 json={
                     "email": f"  P20C-Alice-{suffix}@example.com  ",
                     "display_name": "Alice PG",
+                    "password": _PG_TEST_PW,
                 },
                 headers={"X-Request-ID": "req-pg-alice"},
             )
             assert alice_resp.status_code == 201
-            alice = alice_resp.json()
+            alice_data = alice_resp.json()
+            alice = alice_data["user"]
             alice_id = uuid.UUID(alice["id"])
             created_user_ids.append(alice_id)
             assert alice["email"] == f"p20c-alice-{suffix}@example.com"
 
             bob_resp = await client.post(
-                "/api/v1/users",
+                "/api/v1/auth/register",
                 json={
                     "email": f"p20c-bob-{suffix}@example.com",
                     "display_name": "Bob PG",
+                    "password": _PG_TEST_PW,
                 },
                 headers={"X-Request-ID": "req-pg-bob"},
             )
             assert bob_resp.status_code == 201
-            bob = bob_resp.json()
-            bob_id = uuid.UUID(bob["id"])
+            bob_data = bob_resp.json()
+            bob_id = uuid.UUID(bob_data["user"]["id"])
             created_user_ids.append(bob_id)
 
             assert observed_user_events == [
@@ -81,8 +85,8 @@ async def test_domain_api_end_to_end_concurrent_messages_events_and_isolation_on
                 (bob_id, "req-pg-bob"),
             ]
 
-            alice_headers = {ACTOR_HEADER_NAME: str(alice_id)}
-            bob_headers = {ACTOR_HEADER_NAME: str(bob_id)}
+            alice_headers = {"Authorization": f"Bearer {alice_data['access_token']}"}
+            bob_headers = {"Authorization": f"Bearer {bob_data['access_token']}"}
 
             # 2. Alice creates a conversation and sends 6 concurrent HTTP message POSTs.
             convo_resp = await client.post(
@@ -98,7 +102,7 @@ async def test_domain_api_end_to_end_concurrent_messages_events_and_isolation_on
                     f"/api/v1/conversations/{convo_id}/messages",
                     json={"content": f"Concurrent HTTP message {idx}"},
                     headers={
-                        ACTOR_HEADER_NAME: str(alice_id),
+                        **alice_headers,
                         "X-Request-ID": f"req-pg-msg-{idx}",
                     },
                 )

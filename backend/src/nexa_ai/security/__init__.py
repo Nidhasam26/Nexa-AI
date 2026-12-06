@@ -1,14 +1,24 @@
-"""Security foundation module for Nexa-AI.
+"""Security, identity, authentication, and authorization module for Nexa-AI."""
 
-Active Phase 1.5 scope: secret strength validation, runtime security policy checks,
-HTTP security headers, request payload size limits, and structured log redaction.
-Deferred to future phases: authentication, JWT, RBAC, and autonomy enforcement gates.
-"""
-
+from nexa_ai.security.auth import AuthResult, AuthService
 from nexa_ai.security.config import validate_runtime_security
 from nexa_ai.security.events import UserCreatedEvent, UserStatusChangedEvent
 from nexa_ai.security.middleware import RequestSizeLimitMiddleware, SecurityHeadersMiddleware
-from nexa_ai.security.models import USER_STATUS_VALUES, User, UserStatus
+from nexa_ai.security.models import (
+    USER_ROLE_VALUES,
+    USER_STATUS_VALUES,
+    AuthCredential,
+    AuthSession,
+    User,
+    UserRole,
+    UserStatus,
+)
+from nexa_ai.security.passwords import (
+    MAX_PASSWORD_LENGTH,
+    MIN_PASSWORD_LENGTH,
+    PasswordService,
+    validate_password_policy,
+)
 from nexa_ai.security.redaction import (
     REDACTED,
     SecretRedactionFilter,
@@ -16,36 +26,64 @@ from nexa_ai.security.redaction import (
     redact_string,
     redact_value,
 )
-from nexa_ai.security.repositories import UserRepository
+from nexa_ai.security.repositories import (
+    AuthCredentialRepository,
+    AuthSessionRepository,
+    UserRepository,
+)
 from nexa_ai.security.secrets import (
     MIN_SECRET_KEY_LENGTH,
     evaluate_secret_strength,
     validate_secret_key,
 )
 from nexa_ai.security.services import UserService, normalize_display_name, normalize_email
+from nexa_ai.security.tokens import (
+    JWT_ALGORITHM,
+    AccessTokenClaims,
+    TokenService,
+    generate_opaque_token,
+    hash_opaque_token,
+)
 
 MODULE_STATUS = "active"
 
 __all__ = [
     "MODULE_STATUS",
+    "JWT_ALGORITHM",
+    "MAX_PASSWORD_LENGTH",
+    "MIN_PASSWORD_LENGTH",
     "MIN_SECRET_KEY_LENGTH",
     "REDACTED",
+    "USER_ROLE_VALUES",
+    "USER_STATUS_VALUES",
+    "AccessTokenClaims",
+    "AuthCredential",
+    "AuthCredentialRepository",
+    "AuthResult",
+    "AuthService",
+    "AuthSession",
+    "AuthSessionRepository",
+    "PasswordService",
     "RequestSizeLimitMiddleware",
     "SecretRedactionFilter",
     "SecurityHeadersMiddleware",
-    "USER_STATUS_VALUES",
+    "TokenService",
     "User",
     "UserCreatedEvent",
     "UserRepository",
+    "UserRole",
     "UserService",
     "UserStatus",
     "UserStatusChangedEvent",
     "evaluate_secret_strength",
+    "generate_opaque_token",
+    "hash_opaque_token",
     "is_sensitive_key",
     "normalize_display_name",
     "normalize_email",
     "redact_string",
     "redact_value",
+    "validate_password_policy",
     "validate_runtime_security",
     "validate_secret_key",
 ]

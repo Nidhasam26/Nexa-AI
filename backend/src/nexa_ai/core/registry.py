@@ -116,8 +116,9 @@ ARCHITECTURAL_MODULES: tuple[ModuleDescriptor, ...] = (
         name="communication",
         status="active",
         responsibility=(
-            "Internal async event dispatcher, bounded background task manager, and "
-            "application lifecycle coordination; streaming and chat sessions planned later."
+            "Internal async event dispatcher, bounded background task manager, application "
+            "lifecycle coordination, and owner-scoped conversations and messages; streaming "
+            "delivery planned later."
         ),
     ),
     ModuleDescriptor(
@@ -131,8 +132,9 @@ ARCHITECTURAL_MODULES: tuple[ModuleDescriptor, ...] = (
         name="security",
         status="active",
         responsibility=(
-            "Security foundation (secret validation, HTTP security headers, trusted hosts, "
-            "payload limits, log redaction); auth and RBAC planned for later phases."
+            "Security foundation (secret validation, HTTP headers, trusted hosts, payload "
+            "limits, log redaction), user identity, Argon2id/JWT auth, rotating sessions, "
+            "CSRF protection, and RBAC."
         ),
     ),
     ModuleDescriptor(

@@ -14,6 +14,7 @@ from nexa_ai.core.events import (
     Subscription,
 )
 from nexa_ai.core.exceptions import (
+    AuthenticationError,
     ConfigurationError,
     ConflictError,
     NexaError,
@@ -52,6 +53,7 @@ __all__ = [
     "HandlerFailure",
     "Subscription",
     "NexaError",
+    "AuthenticationError",
     "ConfigurationError",
     "ConflictError",
     "ValidationError",

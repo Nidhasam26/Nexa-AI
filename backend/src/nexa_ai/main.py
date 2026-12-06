@@ -24,9 +24,11 @@ from nexa_ai.core.database import create_database_manager
 from nexa_ai.core.logging import configure_logging
 from nexa_ai.monitoring.health import HealthService
 from nexa_ai.security import (
+    PasswordService,
     RequestSizeLimitMiddleware,
     SecretRedactionFilter,
     SecurityHeadersMiddleware,
+    TokenService,
     validate_runtime_security,
 )
 
@@ -43,6 +45,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     db_manager = create_database_manager(runtime_settings)
     health_service = HealthService(runtime_settings, db_manager=db_manager)
+    token_service = TokenService.from_settings(runtime_settings)
+    password_service = PasswordService()
     event_dispatcher = EventDispatcher()
     task_manager = BackgroundTaskManager(
         max_concurrent_tasks=runtime_settings.max_background_tasks,
@@ -79,6 +83,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.state.settings = runtime_settings
     application.state.db_manager = db_manager
     application.state.health_service = health_service
+    application.state.token_service = token_service
+    application.state.password_service = password_service
     application.state.event_dispatcher = event_dispatcher
     application.state.task_manager = task_manager
     application.state.lifecycle = lifecycle
@@ -95,16 +101,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         UnhandledExceptionMiddleware,
         debug=runtime_settings.debug,
     )
-    cors_allow_headers = ["Accept", "Authorization", "Content-Type", "X-Request-ID"]
-    if runtime_settings.env in {"development", "testing"}:
-        cors_allow_headers.append("X-Nexa-User-ID")
-
     application.add_middleware(
         CORSMiddleware,
         allow_origins=runtime_settings.cors_origin_list,
         allow_credentials=True,
         allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-        allow_headers=cors_allow_headers,
+        allow_headers=[
+            "Accept",
+            "Authorization",
+            "Content-Type",
+            "X-CSRF-Token",
+            "X-Request-ID",
+        ],
         expose_headers=["X-Request-ID"],
     )
     application.add_middleware(

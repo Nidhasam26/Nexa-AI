@@ -1,9 +1,9 @@
-"""Shared Pydantic v2 request/response DTOs for Nexa-AI API v1 domain endpoints."""
+"""Shared Pydantic v2 request/response DTOs for Nexa-AI API v1 domain & auth endpoints."""
 
 import uuid
 from collections.abc import Callable
 from datetime import datetime
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -19,7 +19,8 @@ from nexa_ai.communication.services import (
     MAX_MESSAGE_CONTENT_LENGTH,
 )
 from nexa_ai.core.repository import Page
-from nexa_ai.security.models import User, UserStatus
+from nexa_ai.security.models import User, UserRole, UserStatus
+from nexa_ai.security.passwords import MAX_PASSWORD_LENGTH, MIN_PASSWORD_LENGTH
 
 
 class PageResponse[ItemT](BaseModel):
@@ -48,17 +49,27 @@ class PageResponse[ItemT](BaseModel):
 
 
 # ------------------------------------------------------------------------------
-# User DTOs
+# Auth & User DTOs
 # ------------------------------------------------------------------------------
 
 
-class RegisterUserRequest(BaseModel):
-    """Request payload for registering a new active user."""
+class AuthRegisterRequest(BaseModel):
+    """Credential-based user registration payload (role is always server-assigned 'user')."""
 
     model_config = ConfigDict(extra="forbid")
 
     email: str = Field(min_length=3, max_length=320)
     display_name: str = Field(min_length=1, max_length=120)
+    password: str = Field(min_length=MIN_PASSWORD_LENGTH, max_length=MAX_PASSWORD_LENGTH)
+
+
+class AuthLoginRequest(BaseModel):
+    """Email + password login payload."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    email: str = Field(min_length=1, max_length=320)
+    password: str = Field(min_length=1, max_length=MAX_PASSWORD_LENGTH)
 
 
 class UpdateUserProfileRequest(BaseModel):
@@ -70,11 +81,12 @@ class UpdateUserProfileRequest(BaseModel):
 
 
 class UserResponse(BaseModel):
-    """Public profile DTO for a user (excludes internal or sensitive fields)."""
+    """Public profile DTO for a user (excludes credentials and internal DB fields)."""
 
     id: uuid.UUID
     email: str
     display_name: str
+    role: UserRole
     status: UserStatus
     created_at: datetime
     updated_at: datetime
@@ -86,10 +98,27 @@ class UserResponse(BaseModel):
             id=user.id,
             email=user.email,
             display_name=user.display_name,
+            role=cast(UserRole, user.role),
             status=cast(UserStatus, user.status),
             created_at=user.created_at,
             updated_at=user.updated_at,
         )
+
+
+class AuthTokenResponse(BaseModel):
+    """Response payload carrying a short-lived Bearer JWT access token and user profile."""
+
+    access_token: str
+    token_type: Literal["bearer"] = "bearer"
+    expires_in: int
+    user: UserResponse
+
+
+class LogoutResponse(BaseModel):
+    """Response payload confirming session revocation."""
+
+    status: Literal["logged_out"] = "logged_out"
+    revoked_sessions: int
 
 
 # ------------------------------------------------------------------------------
@@ -188,12 +217,15 @@ class MessageResponse(BaseModel):
 
 
 __all__ = [
+    "AuthLoginRequest",
+    "AuthRegisterRequest",
+    "AuthTokenResponse",
     "ConversationResponse",
     "CreateConversationRequest",
     "CreateUserMessageRequest",
+    "LogoutResponse",
     "MessageResponse",
     "PageResponse",
-    "RegisterUserRequest",
     "UpdateConversationTitleRequest",
     "UpdateUserProfileRequest",
     "UserResponse",

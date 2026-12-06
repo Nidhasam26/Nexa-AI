@@ -147,6 +147,30 @@ def test_production_and_staging_security_invariants() -> None:
             )
         )
 
+    # Disabling Secure auth cookies is forbidden in production/staging
+    with pytest.raises(ConfigurationError, match="Secure=true"):
+        validate_runtime_security(
+            Settings(
+                _env_file=None,
+                env="production",
+                secret_key=strong,
+                cors_origins="https://app.nexa.example",
+                allowed_hosts="api.nexa.example",
+                auth_refresh_cookie_secure=False,
+            )
+        )
+
+    # SameSite='none' requires Secure cookies in all environments
+    with pytest.raises(ConfigurationError, match="requires Secure cookies"):
+        validate_runtime_security(
+            Settings(
+                _env_file=None,
+                env="development",
+                auth_refresh_cookie_samesite="none",
+                auth_refresh_cookie_secure=False,
+            )
+        )
+
 
 def test_development_remains_convenient_without_secret_key() -> None:
     dev = Settings(_env_file=None, env="development", secret_key=None)
