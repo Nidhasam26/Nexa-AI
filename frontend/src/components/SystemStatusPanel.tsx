@@ -5,7 +5,7 @@ import {
   ApiHttpError,
   fetchHealthReport,
   fetchSystemModules,
-  getApiBaseUrl,
+  getApiDisplayEndpoint,
 } from "@/lib/api";
 import type { HealthReport, SystemModulesReport } from "@/types/system";
 
@@ -57,7 +57,7 @@ export function SystemStatusPanel() {
           <p className="text-sm text-slate-400">
             API Endpoint:{" "}
             <code className="rounded bg-slate-800 px-1.5 py-0.5 text-slate-200">
-              {getApiBaseUrl()}
+              {getApiDisplayEndpoint()}
             </code>
           </p>
         </div>

@@ -133,7 +133,13 @@ class Settings(BaseSettings):
         default="/api/v1/auth",
         min_length=1,
         max_length=128,
-        description="Cookie Path scope for refresh and CSRF auth cookies.",
+        description="Cookie Path scope for the HttpOnly refresh token cookie.",
+    )
+    auth_csrf_cookie_path: str = Field(
+        default="/",
+        min_length=1,
+        max_length=128,
+        description="Cookie Path scope for the readable double-submit CSRF cookie.",
     )
     auth_refresh_cookie_secure: bool | None = Field(
         default=None,

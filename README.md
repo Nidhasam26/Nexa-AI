@@ -2,13 +2,13 @@
 
 Nexa-AI is a modular, intelligent, and autonomous AI agent system designed from the ground up with clean architecture, strict separation of concerns, and user-controlled autonomy.
 
-> **Current Phase: Phase 2.3 — SSE Streaming & Cancellation**
+> **Current Phase: Phase 2.4 — Frontend Chat Workspace & Streaming Integration**
 >
-> This repository implements the verified Phase 0–1.7 infrastructure foundations, Phase 2.0 core domain architecture (`users`, `conversations`, `messages` models, repositories, services, domain events, and REST v1 endpoints), Phase 2.1 authentication & authorization (Argon2id password hashing, short-lived HS256 JWT access tokens, rotating HttpOnly refresh sessions with family-wide reuse detection, CSRF protection, and RBAC), Phase 2.2 provider-agnostic AI inference & turn orchestration (`inference` contracts, error hierarchy, deterministic mock provider, async HTTPX Google Gemini adapter, and `intelligence` split-transaction `TurnOrchestrator`), and Phase 2.3 SSE streaming & cancellation (`POST .../turns/stream`, `POST .../turns/cancel`, Gemini `:streamGenerateContent?alt=sse`, keep-alive heartbeats, disconnect/shutdown cancellation, and safe draft discard).
+> This repository implements the verified Phase 0–1.7 infrastructure foundations, Phase 2.0 core domain architecture (`users`, `conversations`, `messages` models, repositories, services, domain events, and REST v1 endpoints), Phase 2.1 authentication & authorization (Argon2id password hashing, short-lived HS256 JWT access tokens, rotating HttpOnly refresh sessions with family-wide reuse detection, CSRF protection, and RBAC), Phase 2.2 provider-agnostic AI inference & turn orchestration (`inference` contracts, error hierarchy, deterministic mock provider, async HTTPX Google Gemini adapter, and `intelligence` split-transaction `TurnOrchestrator`), Phase 2.3 SSE streaming & cancellation (`POST .../turns/stream`, `POST .../turns/cancel`, Gemini `:streamGenerateContent?alt=sse`, keep-alive heartbeats, disconnect/shutdown cancellation, and safe draft discard), and Phase 2.4 frontend chat workspace & streaming integration (same-origin Next.js `/api/v1/[...path]` streaming proxy, in-memory JWT + single-flight refresh auth flow, responsive conversation sidebar, live SSE delta streaming, stop/cancellation controls, and Playwright E2E coverage).
 >
 > Note: The in-process per-conversation active-turn guard and `/turns/cancel` operate within a single worker process and do not provide cross-worker serialization or cross-worker cancellation; PostgreSQL `FOR UPDATE` row locking and unique message sequencing preserve database consistency across workers.
 >
-> Frontend chat workspace (Phase 2.4), OAuth/SSO, email verification, MFA, vector indexing, tool execution, and distributed brokers/workers are **intentionally deferred to upcoming phases**. See [docs/architecture/modules.md](docs/architecture/modules.md) for the exact status of every module.
+> OAuth/SSO, email verification, MFA, vector indexing, tool execution, and distributed brokers/workers are **intentionally deferred to upcoming phases**. See [docs/architecture/modules.md](docs/architecture/modules.md) for the exact status of every module.
 
 ---
 
@@ -56,11 +56,14 @@ NEXA-AI/
 │   └── tests/                    # Unit & API tests (Pytest)
 ├── frontend/
 │   ├── src/
-│   │   ├── app/                  # Next.js App Router pages (/, /chat, /admin)
-│   │   ├── components/           # Reusable UI components
-│   │   ├── lib/                  # Typed API client utilities
-│   │   └── types/                # Shared TypeScript contracts
-│   ├── tests/e2e/                # Playwright end-to-end tests
+│   │   ├── app/                  # Next.js App Router pages (/, /login, /chat, /admin) & /api/v1 proxy
+│   │   ├── components/           # Reusable UI, auth, and responsive chat workspace components
+│   │   ├── context/              # In-memory AuthProvider with single-flight silent refresh
+│   │   ├── lib/                  # Typed API client, auth/chat wrappers, and incremental SSE parser
+│   │   └── types/                # Shared TypeScript contracts (API, auth, chat, SSE, system)
+│   ├── tests/
+│   │   ├── unit/                 # Node built-in unit tests for SSE parser & single-flight refresh
+│   │   └── e2e/                  # Playwright end-to-end tests
 │   ├── package.json
 │   └── playwright.config.ts
 ├── infrastructure/
@@ -161,8 +164,9 @@ backend\.venv\Scripts\mypy.exe --config-file backend/pyproject.toml
 Set-Location frontend
 npm run typecheck
 npm run lint
+npm run test:unit
 npm run build
-# Run Playwright E2E tests (requires a running frontend server & Playwright browsers installed)
+# Run Playwright E2E tests (requires running FastAPI + PostgreSQL + Next.js servers)
 npm run test:e2e
 ```
 

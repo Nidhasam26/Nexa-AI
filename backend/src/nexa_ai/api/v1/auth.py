@@ -38,7 +38,8 @@ def _set_auth_cookies(
 ) -> None:
     secure = settings.is_refresh_cookie_secure
     samesite = settings.auth_refresh_cookie_samesite
-    cookie_path = settings.auth_refresh_cookie_path
+    refresh_cookie_path = settings.auth_refresh_cookie_path
+    csrf_cookie_path = settings.auth_csrf_cookie_path
     max_age = settings.auth_refresh_token_ttl_seconds
 
     response.set_cookie(
@@ -47,7 +48,7 @@ def _set_auth_cookies(
         httponly=True,
         secure=secure,
         samesite=samesite,
-        path=cookie_path,
+        path=refresh_cookie_path,
         max_age=max_age,
     )
     response.set_cookie(
@@ -56,7 +57,7 @@ def _set_auth_cookies(
         httponly=False,
         secure=secure,
         samesite=samesite,
-        path=cookie_path,
+        path=csrf_cookie_path,
         max_age=max_age,
     )
 
@@ -64,17 +65,18 @@ def _set_auth_cookies(
 def _clear_auth_cookies(response: Response, *, settings: Settings) -> None:
     secure = settings.is_refresh_cookie_secure
     samesite = settings.auth_refresh_cookie_samesite
-    cookie_path = settings.auth_refresh_cookie_path
+    refresh_cookie_path = settings.auth_refresh_cookie_path
+    csrf_cookie_path = settings.auth_csrf_cookie_path
 
     response.delete_cookie(
         key=settings.auth_refresh_cookie_name,
-        path=cookie_path,
+        path=refresh_cookie_path,
         secure=secure,
         samesite=samesite,
     )
     response.delete_cookie(
         key=settings.auth_csrf_cookie_name,
-        path=cookie_path,
+        path=csrf_cookie_path,
         secure=secure,
         samesite=samesite,
     )

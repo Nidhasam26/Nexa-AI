@@ -113,9 +113,16 @@ async def test_auth_register_login_refresh_reuse_logout_and_passwordless_removed
         refresh_cookie_header = next(
             h for h in set_cookie_headers if h.startswith("nexa_refresh_token=")
         )
+        csrf_cookie_header = next(
+            h for h in set_cookie_headers if h.startswith("nexa_csrf_token=")
+        )
         assert "HttpOnly" in refresh_cookie_header
         assert "Path=/api/v1/auth" in refresh_cookie_header
         assert "samesite=lax" in refresh_cookie_header.lower()
+        assert "HttpOnly" not in csrf_cookie_header
+        assert "Path=/" in csrf_cookie_header
+        assert "Path=/api/v1/auth" not in csrf_cookie_header
+        assert "samesite=lax" in csrf_cookie_header.lower()
 
         token_1 = reg_body["access_token"]
         refresh_1 = client.cookies.get("nexa_refresh_token")
@@ -174,6 +181,11 @@ async def test_auth_register_login_refresh_reuse_logout_and_passwordless_removed
         )
         assert logout_resp.status_code == 200
         assert logout_resp.json() == {"status": "logged_out", "revoked_sessions": 1}
+        logout_cookies = logout_resp.headers.get_list("set-cookie")
+        cleared_refresh = next(h for h in logout_cookies if h.startswith("nexa_refresh_token="))
+        cleared_csrf = next(h for h in logout_cookies if h.startswith("nexa_csrf_token="))
+        assert "Path=/api/v1/auth" in cleared_refresh
+        assert "Path=/" in cleared_csrf and "Path=/api/v1/auth" not in cleared_csrf
 
         # Two logins -> logout-all revokes both.
         l1 = await client.post(
@@ -389,8 +401,13 @@ async def test_production_authentication_enforcement_and_secure_cookies(
         assert reg.status_code == 201
         set_cookies = reg.headers.get_list("set-cookie")
         refresh_hdr = next(h for h in set_cookies if h.startswith("nexa_refresh_token="))
+        csrf_hdr = next(h for h in set_cookies if h.startswith("nexa_csrf_token="))
         assert "Secure" in refresh_hdr
         assert "HttpOnly" in refresh_hdr
+        assert "Path=/api/v1/auth" in refresh_hdr
+        assert "Secure" in csrf_hdr
+        assert "HttpOnly" not in csrf_hdr
+        assert "Path=/" in csrf_hdr and "Path=/api/v1/auth" not in csrf_hdr
 
         token = reg.json()["access_token"]
         convo = await client.post(
