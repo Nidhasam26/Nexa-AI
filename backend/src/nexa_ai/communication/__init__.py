@@ -7,6 +7,13 @@ Deferred to future phases: conversational session state, WebSockets, and
 real-time streaming delivery.
 """
 
+from nexa_ai.communication.domain_events import (
+    ConversationArchivedEvent,
+    ConversationCreatedEvent,
+    ConversationDeletedEvent,
+    ConversationUnarchivedEvent,
+    MessageCreatedEvent,
+)
 from nexa_ai.communication.events import (
     BaseEvent,
     DispatchResult,
@@ -25,6 +32,8 @@ from nexa_ai.communication.models import (
     Message,
     MessageRole,
 )
+from nexa_ai.communication.repositories import ConversationRepository, MessageRepository
+from nexa_ai.communication.services import ConversationService, InternalMessageRole
 from nexa_ai.communication.tasks import (
     BackgroundTaskManager,
     ManagedTask,
@@ -46,16 +55,25 @@ __all__ = [
     "BackgroundTaskManager",
     "BaseEvent",
     "Conversation",
+    "ConversationArchivedEvent",
+    "ConversationCreatedEvent",
+    "ConversationDeletedEvent",
+    "ConversationRepository",
+    "ConversationService",
     "ConversationStatus",
+    "ConversationUnarchivedEvent",
     "DispatchResult",
     "EventDispatcher",
     "EventHandler",
     "EventPublisher",
     "HandlerFailure",
+    "InternalMessageRole",
     "LifecycleState",
     "ManagedTask",
     "Message",
+    "MessageCreatedEvent",
     "MessageRole",
+    "MessageRepository",
     "Subscription",
     "TaskFailureRecord",
     "TaskLimitExceededError",
