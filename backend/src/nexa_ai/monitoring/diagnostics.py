@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from datetime import UTC, datetime
 from typing import Literal
 
@@ -23,7 +24,7 @@ from nexa_ai import __version__
 from nexa_ai.communication.lifecycle import ApplicationLifecycle, LifecycleState
 from nexa_ai.communication.tasks import BackgroundTaskManager, TaskManagerState
 from nexa_ai.core.config import Settings
-from nexa_ai.core.database import DatabaseHealthState, DatabaseManager
+from nexa_ai.core.database import DatabaseHealth, DatabaseHealthState, DatabaseManager
 from nexa_ai.core.exceptions import ConfigurationError
 from nexa_ai.core.orm import utc_now
 from nexa_ai.core.unit_of_work import create_unit_of_work
@@ -173,8 +174,25 @@ class AdminDiagnosticsService:
         now = datetime.now(tz=UTC)
         uptime = max(0.0, round((now - self._started_at).total_seconds(), 3))
 
-        # 1. Live DB connectivity probe strictly off the event loop.
-        db_health = await asyncio.to_thread(self._db_manager.check_connection)
+        # 1. Live DB connectivity probe strictly off the event loop within configured budget.
+        probe_started = time.perf_counter()
+        probe_timeout = self._settings.db_health_check_timeout_seconds
+        try:
+            db_health = await asyncio.wait_for(
+                asyncio.to_thread(self._db_manager.check_connection),
+                timeout=probe_timeout,
+            )
+        except TimeoutError:
+            probe_latency_ms = round((time.perf_counter() - probe_started) * 1000.0, 2)
+            logger.warning(
+                "Admin diagnostics DB probe exceeded timeout budget",
+                extra={"timeout_seconds": probe_timeout, "latency_ms": probe_latency_ms},
+            )
+            db_health = DatabaseHealth(
+                state="unhealthy",
+                detail="Database connectivity check timed out.",
+                latency_ms=probe_latency_ms,
+            )
         pool_status = self._db_manager.get_pool_status()
         database_diag = DatabaseDiagnostics(
             state=db_health.state,

@@ -759,3 +759,67 @@ async def test_turn_orchestrator_streaming_single_outcome_and_terminal_yield_can
         assert snap6.streams_cancelled == 2
     finally:
         db_manager.dispose()
+
+
+async def test_health_readiness_and_diagnostics_enforce_probe_timeout_and_preserve_cancelled() -> (
+    None
+):
+    release_probe = threading.Event()
+
+    class _HangingProbeDatabaseManager(DatabaseManager):
+        def check_connection(self) -> DatabaseHealth:
+            release_probe.wait(timeout=3.0)
+            return DatabaseHealth(state="healthy", detail="late", latency_ms=1.0)
+
+    settings = Settings(
+        _env_file=None,
+        env="testing",
+        database_url="sqlite+pysqlite:///:memory:",  # type: ignore[arg-type]
+        db_health_check_timeout_seconds=0.5,
+    )
+    db_manager = _HangingProbeDatabaseManager("sqlite+pysqlite:///:memory:")
+    health_service = HealthService(settings=settings, db_manager=db_manager)
+    dispatcher = EventDispatcher()
+    task_manager = BackgroundTaskManager(max_concurrent_tasks=2)
+    lifecycle = ApplicationLifecycle(
+        settings=settings,
+        db_manager=db_manager,
+        event_dispatcher=dispatcher,
+        task_manager=task_manager,
+    )
+    diagnostics_service = AdminDiagnosticsService(
+        settings=settings,
+        db_manager=db_manager,
+        lifecycle=lifecycle,
+        task_manager=task_manager,
+        active_turn_guard=ActiveTurnGuard(),
+        rate_limiter=InMemoryRateLimiter(),
+        metrics=OperationalMetrics(),
+    )
+
+    try:
+        health = await health_service.get_health_async()
+        assert health.status == "degraded"
+        pg = next(c for c in health.components if c.name == "postgresql")
+        assert pg.state == "unhealthy"
+        assert "timed out" in pg.detail.lower()
+
+        ready = await health_service.get_readiness_async()
+        assert ready.status == "not_ready"
+        assert ready.database.state == "unhealthy"
+        assert "timed out" in ready.database.detail.lower()
+
+        diag = await diagnostics_service.get_diagnostics_async()
+        assert diag.status == "degraded"
+        assert diag.database.state == "unhealthy"
+        assert diag.sessions.available is False
+
+        # External asyncio.CancelledError must propagate untouched (never swallowed).
+        health_task = asyncio.create_task(health_service.get_health_async())
+        await asyncio.sleep(0.05)
+        health_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await health_task
+    finally:
+        release_probe.set()
+        db_manager.dispose()

@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import threading
+import uuid
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
@@ -18,12 +21,14 @@ from nexa_ai.core.exceptions import (
     NotFoundError,
     PermissionDeniedError,
     RateLimitError,
+    ServiceUnavailableError,
     ValidationError,
 )
 from nexa_ai.core.orm import Base
 from nexa_ai.inference import (
     InferenceRateLimitError,
     InferenceRequest,
+    InferenceResponse,
     InferenceResponseError,
     InferenceStreamDelta,
     InferenceTimeoutError,
@@ -32,6 +37,7 @@ from nexa_ai.inference import (
 )
 from nexa_ai.intelligence import (
     ActiveTurnGuard,
+    ActiveTurnHandle,
     MessageDeltaEvent,
     TurnCancelledEvent,
     TurnCompletedEvent,
@@ -39,6 +45,7 @@ from nexa_ai.intelligence import (
     TurnOrchestrator,
     TurnStartedEvent,
 )
+from nexa_ai.monitoring import OperationalMetrics
 from nexa_ai.security import UserService
 
 pytestmark = pytest.mark.unit
@@ -518,6 +525,7 @@ async def test_streaming_turn_cancellation_disconnect_shutdown_and_tx_b_revalida
         assert collected2[-1].reason == "server_shutdown"
         assert guard.active_count == 0
         assert convo_service.list_messages(conversation_id=c2.id, owner_id=user.id).total == 1
+        guard.allow_turns()
 
         # 3. Client disconnect (CancelledError) cancels upstream and releases guard cleanly.
         provider4 = _GatedStreamProvider()
@@ -659,4 +667,460 @@ async def test_active_turn_guard_enforces_per_user_and_global_caps_without_leaks
         assert guard.active_count == 0
         assert guard.active_count_for_user(u1.id) == 0
     finally:
+        db_manager.dispose()
+
+
+async def test_execute_turn_shutdown_cancellation_preserves_user_msg_and_skips_assistant(
+    tmp_path: Path,
+) -> None:
+    db_manager = _make_sqlite_db(tmp_path)
+    user_service = UserService(db_manager=db_manager)
+    convo_service = ConversationService(db_manager=db_manager)
+    started = asyncio.Event()
+
+    class _SlowProvider:
+        provider_name = "slow-test"
+        default_model = "slow-v1"
+
+        async def generate(self, request: InferenceRequest) -> InferenceResponse:
+            _ = request
+            started.set()
+            await asyncio.sleep(10.0)
+            return InferenceResponse(
+                content="Should never persist",
+                provider=self.provider_name,
+                model=self.default_model,
+            )
+
+        async def aclose(self) -> None:
+            return None
+
+    guard = ActiveTurnGuard()
+    metrics = OperationalMetrics()
+    orch = TurnOrchestrator(
+        conversation_service=convo_service,
+        inference_provider=_SlowProvider(),  # type: ignore[arg-type]
+        active_turn_guard=guard,
+        on_turn_outcome=lambda kind, outcome: metrics.record_turn_outcome(
+            kind=kind, outcome=outcome
+        ),
+    )
+
+    try:
+        user = await user_service.create_user(
+            email="nonstream-cancel@example.com",
+            display_name="NonStream Cancel",
+        )
+        conv = await convo_service.create_conversation(owner_id=user.id, title="Cancel Turn")
+
+        turn_task = asyncio.create_task(
+            orch.execute_turn(
+                conversation_id=conv.id,
+                owner_id=user.id,
+                content="User question preserved",
+            )
+        )
+        await asyncio.wait_for(started.wait(), timeout=2.0)
+
+        cancelled = await guard.cancel_all_for_shutdown(timeout_seconds=2.0)
+        assert cancelled == 1
+
+        with pytest.raises(ServiceUnavailableError) as exc_info:
+            await turn_task
+        assert exc_info.value.status_code == 503
+        assert "user_message_id" in exc_info.value.details
+        assert exc_info.value.details["reason"] == "server_shutdown"
+
+        messages = convo_service.list_messages(conversation_id=conv.id, owner_id=user.id).items
+        assert len(messages) == 1
+        assert messages[0].role == "user"
+        assert messages[0].content == "User question preserved"
+
+        snap = metrics.snapshot()
+        assert snap.turns_completed == 0
+        assert snap.turns_failed == 0
+        assert snap.turns_cancelled == 1
+        assert guard.active_count == 0
+
+        # New turns are rejected once guard entered shutdown.
+        with pytest.raises(ServiceUnavailableError, match="shutting down"):
+            guard.acquire(user.id, conv.id)
+    finally:
+        db_manager.dispose()
+
+
+async def test_execute_turn_late_response_cannot_persist_and_outer_cancelled_propagates(
+    tmp_path: Path,
+) -> None:
+    db_manager = _make_sqlite_db(tmp_path)
+    user_service = UserService(db_manager=db_manager)
+    convo_service = ConversationService(db_manager=db_manager)
+
+    class _SuppressingProvider:
+        provider_name = "suppress-test"
+        default_model = "suppress-v1"
+
+        def __init__(self) -> None:
+            self.entered = asyncio.Event()
+            self.mode = "suppress"
+
+        async def generate(self, request: InferenceRequest) -> InferenceResponse:
+            _ = request
+            self.entered.set()
+            if self.mode == "suppress":
+                try:
+                    await asyncio.sleep(10.0)
+                except asyncio.CancelledError:
+                    # Deliberately suppress cancellation and return a late draft.
+                    return InferenceResponse(
+                        content="Late draft must never persist",
+                        provider=self.provider_name,
+                        model=self.default_model,
+                    )
+            await asyncio.sleep(10.0)
+            return InferenceResponse(
+                content="Never reached",
+                provider=self.provider_name,
+                model=self.default_model,
+            )
+
+        async def aclose(self) -> None:
+            return None
+
+    provider = _SuppressingProvider()
+    guard = ActiveTurnGuard()
+    metrics = OperationalMetrics()
+    orch = TurnOrchestrator(
+        conversation_service=convo_service,
+        inference_provider=provider,  # type: ignore[arg-type]
+        active_turn_guard=guard,
+        on_turn_outcome=lambda kind, outcome: metrics.record_turn_outcome(
+            kind=kind, outcome=outcome
+        ),
+    )
+
+    try:
+        user = await user_service.create_user(
+            email="late-draft@example.com",
+            display_name="Late Draft",
+        )
+        conv = await convo_service.create_conversation(owner_id=user.id, title="Late Draft")
+
+        # 1. Cancellation-suppressing provider returns late response -> try_begin_persisting
+        #    blocks Tx B so zero assistant message is persisted.
+        t1 = asyncio.create_task(
+            orch.execute_turn(conversation_id=conv.id, owner_id=user.id, content="msg1")
+        )
+        await asyncio.wait_for(provider.entered.wait(), timeout=2.0)
+        assert guard.request_cancel(user.id, conv.id, reason="user_cancelled") is not None
+        with pytest.raises(ServiceUnavailableError):
+            await t1
+
+        msgs = convo_service.list_messages(conversation_id=conv.id, owner_id=user.id).items
+        assert [m.role for m in msgs] == ["user"]
+        assert metrics.snapshot().turns_cancelled == 1
+        assert metrics.snapshot().turns_completed == 0
+
+        # 2. Outer asyncio.CancelledError injected into execute_turn propagates untouched.
+        provider.mode = "normal"
+        provider.entered.clear()
+        t2 = asyncio.create_task(
+            orch.execute_turn(conversation_id=conv.id, owner_id=user.id, content="msg2")
+        )
+        await asyncio.wait_for(provider.entered.wait(), timeout=2.0)
+        t2.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t2
+        assert metrics.snapshot().turns_cancelled == 2
+        assert guard.active_count == 0
+    finally:
+        db_manager.dispose()
+
+
+async def test_stream_race_cancel_during_disconnect_check_and_persistence_wins(
+    tmp_path: Path,
+) -> None:
+    db_manager = _make_sqlite_db(tmp_path)
+    user_service = UserService(db_manager=db_manager)
+    convo_service = ConversationService(db_manager=db_manager)
+
+    class _FastStreamProvider:
+        provider_name = "fast-stream"
+        default_model = "fast-stream-v1"
+
+        async def generate(self, request: InferenceRequest) -> InferenceResponse:
+            _ = request
+            return InferenceResponse(
+                content="unused",
+                provider=self.provider_name,
+                model=self.default_model,
+            )
+
+        async def aclose(self) -> None:
+            return None
+
+        async def stream(self, request: InferenceRequest) -> AsyncIterator[InferenceStreamDelta]:
+            _ = request
+            yield InferenceStreamDelta(text="streamed reply", finish_reason="stop")
+
+    guard = ActiveTurnGuard()
+    metrics = OperationalMetrics()
+    orch = TurnOrchestrator(
+        conversation_service=convo_service,
+        inference_provider=_FastStreamProvider(),  # type: ignore[arg-type]
+        active_turn_guard=guard,
+        on_turn_outcome=lambda kind, outcome: metrics.record_turn_outcome(
+            kind=kind, outcome=outcome
+        ),
+    )
+
+    try:
+        user = await user_service.create_user(
+            email="stream-race@example.com",
+            display_name="Stream Race",
+        )
+        conv = await convo_service.create_conversation(owner_id=user.id, title="Stream Race")
+
+        # 1. Cancellation arrives DURING `await _check_disconnected()` (which returns False):
+        #    atomic try_begin_persisting() must block Tx B so zero assistant message persists.
+        prepared = await orch.prepare_streaming_turn(
+            conversation_id=conv.id,
+            owner_id=user.id,
+            content="race disconnect",
+        )
+        check_calls = 0
+
+        async def _cancel_during_disconnect_check() -> bool:
+            nonlocal check_calls
+            check_calls += 1
+            if check_calls == 1:
+                prepared.handle.request_cancel("server_shutdown")
+            return False
+
+        events = [
+            ev
+            async for ev in orch.stream_prepared_turn(
+                prepared,
+                is_disconnected=_cancel_during_disconnect_check,
+            )
+        ]
+        assert any(isinstance(ev, TurnCancelledEvent) for ev in events)
+        assert not any(isinstance(ev, TurnCompletedEvent) for ev in events)
+        msgs = convo_service.list_messages(conversation_id=conv.id, owner_id=user.id).items
+        assert [m.role for m in msgs] == ["user"]
+        assert metrics.snapshot().streams_cancelled == 1
+        assert metrics.snapshot().streams_completed == 0
+
+        # 2. Persistence wins before request_cancel -> request_cancel returns False and
+        #    assistant reply commits cleanly.
+        orig_append = convo_service.append_generated_message
+        cancel_results: list[bool] = []
+
+        async def _append_with_late_cancel(*args: Any, **kwargs: Any) -> Any:
+            cancel_results.append(
+                guard.request_cancel(user.id, conv.id, reason="server_shutdown") is not None
+            )
+            return await orig_append(*args, **kwargs)
+
+        convo_service.append_generated_message = _append_with_late_cancel  # type: ignore[method-assign]
+        try:
+            prepared2 = await orch.prepare_streaming_turn(
+                conversation_id=conv.id,
+                owner_id=user.id,
+                content="persistence wins",
+            )
+            events2 = [ev async for ev in orch.stream_prepared_turn(prepared2)]
+        finally:
+            convo_service.append_generated_message = orig_append  # type: ignore[method-assign]
+
+        assert cancel_results == [False]
+        assert any(isinstance(ev, TurnCompletedEvent) for ev in events2)
+        msgs2 = convo_service.list_messages(conversation_id=conv.id, owner_id=user.id).items
+        assert any(m.role == "assistant" and m.content == "streamed reply" for m in msgs2)
+        assert metrics.snapshot().streams_completed == 1
+        assert metrics.snapshot().streams_cancelled == 1
+    finally:
+        db_manager.dispose()
+
+
+async def test_active_turn_handle_cross_thread_cancel_late_attach_closed_loop_and_xor() -> None:
+    owner_id = uuid.uuid4()
+    conv_id = uuid.uuid4()
+
+    # 1. Foreign-thread request_cancel dispatches cancel_event.set() & task.cancel() on owning loop.
+    handle = ActiveTurnHandle(owner_id=owner_id, conversation_id=conv_id)
+    running_started = asyncio.Event()
+
+    async def _worker() -> None:
+        running_started.set()
+        await asyncio.sleep(10.0)
+
+    worker_task = asyncio.create_task(_worker())
+    await running_started.wait()
+    handle.attach_provider_task(worker_task)
+
+    cancel_return: list[bool] = []
+    foreign = threading.Thread(
+        target=lambda: cancel_return.append(handle.request_cancel("user_cancelled"))
+    )
+    foreign.start()
+    foreign.join(timeout=5.0)
+    assert cancel_return == [True]
+    assert handle.is_cancelled is True
+    await asyncio.wait_for(handle.cancel_event.wait(), timeout=2.0)
+    with pytest.raises(asyncio.CancelledError):
+        await worker_task
+
+    # 2. attach_provider_task() called AFTER foreign-thread cancellation immediately cancels task.
+    handle2 = ActiveTurnHandle(owner_id=owner_id, conversation_id=conv_id)
+    foreign2 = threading.Thread(target=lambda: handle2.request_cancel("server_shutdown"))
+    foreign2.start()
+    foreign2.join(timeout=5.0)
+    late_task = asyncio.create_task(asyncio.sleep(10.0))
+    handle2.attach_provider_task(late_task)
+    with pytest.raises(asyncio.CancelledError):
+        await late_task
+
+    # 3. Closed event loop: request_cancel (foreign + same thread) and attach_provider_task
+    #    must never raise RuntimeError("Event loop is closed").
+    created_holder: list[tuple[ActiveTurnHandle, asyncio.Task[Any]]] = []
+
+    def _build_and_close_loop() -> None:
+        temp_loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(temp_loop)
+
+        async def _create_on_temp_loop() -> None:
+            h = ActiveTurnHandle(owner_id=owner_id, conversation_id=conv_id)
+            t = asyncio.create_task(asyncio.sleep(10.0))
+            created_holder.append((h, t))
+
+        try:
+            temp_loop.run_until_complete(_create_on_temp_loop())
+            _h, orphan = created_holder[0]
+            orphan.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                temp_loop.run_until_complete(orphan)
+        finally:
+            temp_loop.close()
+            asyncio.set_event_loop(None)
+
+    builder_thread = threading.Thread(target=_build_and_close_loop)
+    builder_thread.start()
+    builder_thread.join(timeout=5.0)
+    closed_handle, orphan_task = created_holder[0]
+
+    closed_res: list[bool] = []
+    foreign3 = threading.Thread(
+        target=lambda: closed_res.append(closed_handle.request_cancel("server_shutdown"))
+    )
+    foreign3.start()
+    foreign3.join(timeout=5.0)
+    assert closed_res == [True]
+    assert closed_handle.is_cancelled is True
+    assert closed_handle.try_begin_persisting() is False
+    with pytest.raises(RuntimeError, match="cancelled"):
+        closed_handle.mark_persisting()
+    assert closed_handle.is_persisting is False
+    closed_handle.attach_provider_task(orphan_task)
+
+    # 4. Cross-thread mutual-exclusion stress test: request_cancel vs try_begin_persisting (XOR).
+    for _ in range(150):
+        race_handle = ActiveTurnHandle(owner_id=owner_id, conversation_id=conv_id)
+        barrier = threading.Barrier(2)
+        outcomes: dict[str, bool] = {}
+
+        def _do_cancel(
+            h: ActiveTurnHandle = race_handle,
+            b: threading.Barrier = barrier,
+            out: dict[str, bool] = outcomes,
+        ) -> None:
+            b.wait(timeout=5.0)
+            out["cancel"] = h.request_cancel("server_shutdown")
+
+        def _do_persist(
+            h: ActiveTurnHandle = race_handle,
+            b: threading.Barrier = barrier,
+            out: dict[str, bool] = outcomes,
+        ) -> None:
+            b.wait(timeout=5.0)
+            out["persist"] = h.try_begin_persisting()
+
+        t_a = threading.Thread(target=_do_cancel)
+        t_b = threading.Thread(target=_do_persist)
+        t_a.start()
+        t_b.start()
+        t_a.join(timeout=5.0)
+        t_b.join(timeout=5.0)
+        assert outcomes["cancel"] ^ outcomes["persist"] is True
+
+
+async def test_execute_turn_bounds_stubborn_provider_cleanup_and_preserves_outer_cancelled(
+    tmp_path: Path,
+) -> None:
+    db_manager = _make_sqlite_db(tmp_path)
+    user_service = UserService(db_manager=db_manager)
+    convo_service = ConversationService(db_manager=db_manager)
+    entered = asyncio.Event()
+    release_stubborn = asyncio.Event()
+
+    class _StubbornHangProvider:
+        provider_name = "stubborn-hang"
+        default_model = "stubborn-v1"
+
+        async def generate(self, request: InferenceRequest) -> InferenceResponse:
+            _ = request
+            entered.set()
+            try:
+                await release_stubborn.wait()
+            except asyncio.CancelledError:
+                # Deliberately suppress cancellation and hang until released.
+                await release_stubborn.wait()
+            raise RuntimeError("late abandoned provider failure")
+
+        async def aclose(self) -> None:
+            return None
+
+    guard = ActiveTurnGuard()
+    metrics = OperationalMetrics()
+    orch = TurnOrchestrator(
+        conversation_service=convo_service,
+        inference_provider=_StubbornHangProvider(),  # type: ignore[arg-type]
+        active_turn_guard=guard,
+        provider_cancel_grace_seconds=0.1,
+        on_turn_outcome=lambda kind, outcome: metrics.record_turn_outcome(
+            kind=kind, outcome=outcome
+        ),
+    )
+
+    try:
+        user = await user_service.create_user(
+            email="stubborn-cleanup@example.com",
+            display_name="Stubborn Cleanup",
+        )
+        conv = await convo_service.create_conversation(owner_id=user.id, title="Stubborn")
+
+        turn_task = asyncio.create_task(
+            orch.execute_turn(
+                conversation_id=conv.id,
+                owner_id=user.id,
+                content="Should unwind within grace",
+            )
+        )
+        await asyncio.wait_for(entered.wait(), timeout=2.0)
+
+        turn_task.cancel()
+        # Must finish within bounded grace (<< 1.5s) and re-raise outer CancelledError.
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(turn_task, timeout=1.5)
+
+        assert guard.active_count == 0
+        assert metrics.snapshot().turns_cancelled == 1
+        assert metrics.snapshot().turns_completed == 0
+        assert convo_service.list_messages(conversation_id=conv.id, owner_id=user.id).total == 1
+
+        # Release the abandoned provider task so it raises and verify done callback retrieves it.
+        release_stubborn.set()
+        await asyncio.sleep(0.05)
+    finally:
+        release_stubborn.set()
         db_manager.dispose()

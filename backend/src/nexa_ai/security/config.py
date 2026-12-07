@@ -120,6 +120,20 @@ def validate_runtime_security(settings: Settings) -> None:
             f"NEXA_ALLOWED_HOSTS must not contain wildcard '*' when NEXA_ENV is '{settings.env}'."
         )
 
+    if settings.db_health_check_timeout_seconds > float(settings.db_pool_timeout):
+        raise ConfigurationError(
+            f"NEXA_DB_HEALTH_CHECK_TIMEOUT_SECONDS ({settings.db_health_check_timeout_seconds}s) "
+            f"must not exceed NEXA_DB_POOL_TIMEOUT ({settings.db_pool_timeout}s) when NEXA_ENV is "
+            f"'{settings.env}'."
+        )
+
+    max_lifespan_budget = settings.max_lifespan_shutdown_budget_seconds
+    if max_lifespan_budget > 60.0:
+        raise ConfigurationError(
+            f"Configured lifespan shutdown waiting budget ({max_lifespan_budget:.1f}s) exceeds "
+            f"the 60.0s maximum permitted when NEXA_ENV is '{settings.env}'."
+        )
+
     if settings.env == "production":
         if not settings.security_hsts_enabled:
             raise ConfigurationError(

@@ -21,7 +21,11 @@ from nexa_ai.communication import (
     EventDispatcher,
 )
 from nexa_ai.communication.lifecycle import ShutdownHook
-from nexa_ai.core.config import Settings, get_settings
+from nexa_ai.core.config import (
+    ACTIVE_TURN_HOOK_OUTER_MARGIN_SECONDS,
+    Settings,
+    get_settings,
+)
 from nexa_ai.core.database import create_database_manager
 from nexa_ai.core.logging import (
     ConsoleLogFormatter,
@@ -91,20 +95,37 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         shutdown_timeout_seconds=runtime_settings.task_shutdown_timeout_seconds,
     )
     async def _cancel_active_turns() -> None:
-        await active_turn_guard.cancel_all_for_shutdown()
+        await active_turn_guard.cancel_all_for_shutdown(
+            timeout_seconds=runtime_settings.active_turn_shutdown_timeout_seconds,
+        )
 
-    shutdown_hooks_list: list[ShutdownHook] = [
-        ("active_turns", _cancel_active_turns),
+    pre_shutdown_hooks_list: list[ShutdownHook] = [
+        (
+            "active_turns",
+            _cancel_active_turns,
+            runtime_settings.active_turn_shutdown_timeout_seconds
+            + ACTIVE_TURN_HOOK_OUTER_MARGIN_SECONDS,
+        ),
     ]
+    shutdown_hooks_list: list[ShutdownHook] = []
     if inference_provider is not None:
-        shutdown_hooks_list.append(("inference_provider", inference_provider.aclose))
+        shutdown_hooks_list.append(
+            (
+                "inference_provider",
+                inference_provider.aclose,
+                runtime_settings.provider_shutdown_timeout_seconds,
+            )
+        )
 
     lifecycle = ApplicationLifecycle(
         settings=runtime_settings,
         db_manager=db_manager,
         event_dispatcher=event_dispatcher,
         task_manager=task_manager,
+        pre_shutdown_hooks=tuple(pre_shutdown_hooks_list),
         shutdown_hooks=tuple(shutdown_hooks_list),
+        startup_reset_callbacks=(active_turn_guard.allow_turns,),
+        unfinished_persisting_turns_provider=lambda: active_turn_guard.persisting_count,
     )
     diagnostics_service = AdminDiagnosticsService(
         settings=runtime_settings,

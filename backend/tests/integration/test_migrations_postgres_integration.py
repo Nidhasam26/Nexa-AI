@@ -255,3 +255,90 @@ def test_alembic_autogenerate_upgrade_and_downgrade_on_live_postgres(
             ).scalar_one()
         manager.dispose()
         assert schema_exists == 0
+
+
+def test_alembic_online_connection_applies_migration_timeouts_isolated_from_runtime(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    live_settings = _load_live_postgres_settings()
+    assert live_settings.database_url is not None
+    raw_url = live_settings.database_url.get_secret_value()
+
+    # Configure distinct runtime vs migration timeouts via environment variables.
+    monkeypatch.setenv("NEXA_DB_STATEMENT_TIMEOUT_MS", "12000")
+    monkeypatch.setenv("NEXA_DB_LOCK_TIMEOUT_MS", "3000")
+    monkeypatch.setenv("NEXA_DB_MIGRATION_LOCK_TIMEOUT_MS", "2500")
+    monkeypatch.setenv("NEXA_DB_MIGRATION_STATEMENT_TIMEOUT_MS", "45000")
+
+    runtime_manager = create_database_manager(Settings())
+    observed_alembic_gucs: dict[str, str] = {}
+
+    # Run Alembic's online connection path in an isolated temporary schema with a probe migration.
+    test_schema = f"nexa_p25c_mig_to_{uuid.uuid4().hex[:8]}"
+    versions_dir = tmp_path / "timeout_versions"
+    versions_dir.mkdir()
+    rev_id = uuid.uuid4().hex[:12]
+    revision_file = versions_dir / f"20261207_0001_{rev_id}_probe_timeouts.py"
+    revision_file.write_text(
+        f'''"""Probe Alembic PostgreSQL timeouts."""
+from alembic import op
+from sqlalchemy import text
+
+revision = "{rev_id}"
+down_revision = None
+branch_labels = None
+depends_on = None
+
+def upgrade() -> None:
+    conn = op.get_bind()
+    lock_to = str(conn.execute(text("SHOW lock_timeout")).scalar_one())
+    stmt_to = str(conn.execute(text("SHOW statement_timeout")).scalar_one())
+    conn.execute(
+        text(
+            "CREATE TABLE {test_schema}.timeout_probe "
+            "(lock_to TEXT NOT NULL, stmt_to TEXT NOT NULL)"
+        )
+    )
+    conn.execute(
+        text("INSERT INTO {test_schema}.timeout_probe (lock_to, stmt_to) VALUES (:l, :s)"),
+        {{"l": lock_to, "s": stmt_to}},
+    )
+
+def downgrade() -> None:
+    op.execute(text("DROP TABLE IF EXISTS {test_schema}.timeout_probe"))
+''',
+        encoding="utf-8",
+    )
+
+    try:
+        with runtime_manager.get_engine().begin() as conn:
+            conn.execute(text(f"CREATE SCHEMA IF NOT EXISTS {test_schema}"))
+
+        cfg = build_alembic_config(
+            database_url=raw_url,
+            version_locations=str(versions_dir),
+            version_table_schema=test_schema,
+        )
+        command.upgrade(cfg, "head")
+
+        with runtime_manager.get_engine().connect() as conn:
+            row = conn.execute(
+                text(f"SELECT lock_to, stmt_to FROM {test_schema}.timeout_probe")
+            ).one()
+            observed_alembic_gucs["lock_timeout"] = str(row[0])
+            observed_alembic_gucs["statement_timeout"] = str(row[1])
+            runtime_lock = str(conn.execute(text("SHOW lock_timeout")).scalar_one())
+            runtime_stmt = str(conn.execute(text("SHOW statement_timeout")).scalar_one())
+
+        assert observed_alembic_gucs == {
+            "lock_timeout": "2500ms",
+            "statement_timeout": "45s",
+        }
+        # Runtime pool retains its own independent timeout settings.
+        assert runtime_lock == "3s"
+        assert runtime_stmt == "12s"
+    finally:
+        with runtime_manager.get_engine().begin() as conn:
+            conn.execute(text(f"DROP SCHEMA IF EXISTS {test_schema} CASCADE"))
+        runtime_manager.dispose()

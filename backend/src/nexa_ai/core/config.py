@@ -2,14 +2,19 @@
 
 from functools import lru_cache
 from pathlib import Path
-from typing import Literal
+from typing import Literal, Self
 
-from pydantic import Field, SecretStr
+from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # Resolve repository root `.env` if present, without requiring it to exist.
 _REPO_ROOT = Path(__file__).resolve().parents[4]
 _DEFAULT_ENV_FILE = _REPO_ROOT / ".env"
+
+HOOK_CANCEL_GRACE_MAX_SECONDS: float = 1.0
+ACTIVE_TURN_HOOK_OUTER_MARGIN_SECONDS: float = 0.5
+DB_PROBE_SETTLE_MAX_SECONDS: float = 2.0
+FINAL_CLEANUP_ALLOWANCE_SECONDS: float = 1.0
 
 
 class Settings(BaseSettings):
@@ -194,6 +199,18 @@ class Settings(BaseSettings):
         le=60.0,
         description="Graceful drain timeout in seconds before cancelling pending tasks.",
     )
+    active_turn_shutdown_timeout_seconds: float = Field(
+        default=3.0,
+        ge=0.5,
+        le=30.0,
+        description="Maximum seconds to wait for active inference turns during shutdown.",
+    )
+    provider_shutdown_timeout_seconds: float = Field(
+        default=3.0,
+        ge=0.5,
+        le=15.0,
+        description="Maximum seconds to wait for inference provider cleanup during shutdown.",
+    )
 
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = Field(
         default="INFO",
@@ -316,6 +333,42 @@ class Settings(BaseSettings):
         le=30,
         description="PostgreSQL TCP connection timeout in seconds.",
     )
+    db_statement_timeout_ms: int = Field(
+        default=15_000,
+        ge=1_000,
+        le=120_000,
+        description="PostgreSQL runtime statement_timeout in milliseconds.",
+    )
+    db_lock_timeout_ms: int = Field(
+        default=5_000,
+        ge=500,
+        le=60_000,
+        description="PostgreSQL runtime lock_timeout in milliseconds.",
+    )
+    db_idle_in_transaction_timeout_ms: int = Field(
+        default=30_000,
+        ge=5_000,
+        le=300_000,
+        description="PostgreSQL idle_in_transaction_session_timeout in milliseconds.",
+    )
+    db_health_check_timeout_seconds: float = Field(
+        default=3.0,
+        ge=0.5,
+        le=30.0,
+        description="Maximum wall-clock and query timeout in seconds for DB health probes.",
+    )
+    db_migration_lock_timeout_ms: int = Field(
+        default=5_000,
+        ge=1_000,
+        le=60_000,
+        description="PostgreSQL lock_timeout in milliseconds for Alembic DDL migrations.",
+    )
+    db_migration_statement_timeout_ms: int = Field(
+        default=60_000,
+        ge=5_000,
+        le=600_000,
+        description="PostgreSQL statement_timeout in milliseconds for Alembic migrations.",
+    )
     db_echo: bool = Field(
         default=False,
         description="Enable SQLAlchemy SQL statement logging.",
@@ -404,6 +457,43 @@ class Settings(BaseSettings):
         max_length=256,
         description="Base URL for Google Gemini Generative Language REST API.",
     )
+
+    @model_validator(mode="after")
+    def _validate_timeout_relationships(self) -> Self:
+        if self.db_lock_timeout_ms > self.db_statement_timeout_ms:
+            raise ValueError(
+                "NEXA_DB_LOCK_TIMEOUT_MS must be less than or equal to "
+                "NEXA_DB_STATEMENT_TIMEOUT_MS."
+            )
+        if self.db_idle_in_transaction_timeout_ms < self.db_statement_timeout_ms:
+            raise ValueError(
+                "NEXA_DB_IDLE_IN_TRANSACTION_TIMEOUT_MS must be greater than or equal to "
+                "NEXA_DB_STATEMENT_TIMEOUT_MS."
+            )
+        if self.db_migration_lock_timeout_ms > self.db_migration_statement_timeout_ms:
+            raise ValueError(
+                "NEXA_DB_MIGRATION_LOCK_TIMEOUT_MS must be less than or equal to "
+                "NEXA_DB_MIGRATION_STATEMENT_TIMEOUT_MS."
+            )
+        return self
+
+    @property
+    def max_lifespan_shutdown_budget_seconds(self) -> float:
+        """Maximum waiting budget in seconds for lifespan shutdown stages (not guaranteed exit)."""
+        turn_outer = (
+            self.active_turn_shutdown_timeout_seconds + ACTIVE_TURN_HOOK_OUTER_MARGIN_SECONDS
+        )
+        turn_wait = turn_outer + min(HOOK_CANCEL_GRACE_MAX_SECONDS, turn_outer)
+        task_wait = 2.0 * self.task_shutdown_timeout_seconds
+        provider_wait = self.provider_shutdown_timeout_seconds + min(
+            HOOK_CANCEL_GRACE_MAX_SECONDS,
+            self.provider_shutdown_timeout_seconds,
+        )
+        db_wait = (
+            min(self.db_health_check_timeout_seconds, DB_PROBE_SETTLE_MAX_SECONDS)
+            + FINAL_CLEANUP_ALLOWANCE_SECONDS
+        )
+        return round(turn_wait + task_wait + provider_wait + db_wait, 3)
 
     @property
     def cors_origin_list(self) -> list[str]:

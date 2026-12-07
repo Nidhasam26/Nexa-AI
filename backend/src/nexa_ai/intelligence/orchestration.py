@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import logging
+import threading
 import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
@@ -44,7 +45,7 @@ DisconnectChecker = Callable[[], Awaitable[bool]]
 
 
 class ActiveTurnHandle:
-    """In-process runtime control handle for one active conversational turn."""
+    """Thread-safe in-process runtime control handle for one active conversational turn."""
 
     def __init__(
         self,
@@ -58,53 +59,114 @@ class ActiveTurnHandle:
         self.conversation_id = conversation_id
         self.cancel_event = asyncio.Event()
         self.finished_event = asyncio.Event()
+        self._state_lock = threading.Lock()
+        self._cancelled = False
         self._cancel_reason: CancelReason | None = None
         self._persisting = False
         self._provider_task: asyncio.Task[Any] | None = None
+        try:
+            self._loop: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
+            self._loop_thread_id: int | None = threading.get_ident()
+        except RuntimeError:
+            self._loop = None
+            self._loop_thread_id = None
 
     @property
     def cancel_reason(self) -> CancelReason | None:
         """Return the reason cancellation was requested, if any."""
-        return self._cancel_reason
+        with self._state_lock:
+            return self._cancel_reason
 
     @property
     def is_cancelled(self) -> bool:
         """Return True if cancellation has been requested for this turn."""
-        return self.cancel_event.is_set()
+        with self._state_lock:
+            return self._cancelled
 
     @property
     def is_persisting(self) -> bool:
         """Return True once generation succeeded and Transaction B has begun."""
-        return self._persisting
+        with self._state_lock:
+            return self._persisting
+
+    def _dispatch_cancel_on_owning_loop(
+        self,
+        task_to_cancel: asyncio.Task[Any] | None,
+    ) -> None:
+        """Signal ``cancel_event`` and cancel ``task_to_cancel`` safely on the owning loop."""
+
+        def _apply() -> None:
+            self.cancel_event.set()
+            if task_to_cancel is not None and not task_to_cancel.done():
+                task_to_cancel.cancel()
+
+        loop = self._loop
+        if loop is None:
+            _apply()
+            return
+        if loop.is_closed():
+            return
+        if threading.get_ident() == self._loop_thread_id:
+            _apply()
+            return
+        with contextlib.suppress(RuntimeError):
+            loop.call_soon_threadsafe(_apply)
+
+    def try_begin_persisting(self) -> bool:
+        """Atomically enter Phase 3 persistence if cancellation has not already won.
+
+        Returns False if cancellation was requested first, guaranteeing a cancelled
+        turn can never persist an assistant reply.
+        """
+        with self._state_lock:
+            if self._cancelled:
+                return False
+            self._persisting = True
+            return True
 
     def mark_persisting(self) -> None:
-        """Mark the atomic point of no return before Transaction B persists the reply."""
-        self._persisting = True
+        """Mark the atomic point of no return before Transaction B persists the reply.
+
+        Raises ``RuntimeError`` if cancellation has already won the race so the
+        ``_cancelled`` / ``_persisting`` mutual-exclusion invariant can never be broken.
+        """
+        if not self.try_begin_persisting():
+            raise RuntimeError("Cannot mark a cancelled turn handle as persisting.")
 
     def attach_provider_task(self, task: asyncio.Task[Any]) -> None:
         """Bind the upstream provider task so cancellation propagates immediately."""
-        self._provider_task = task
-        if self.cancel_event.is_set() and not task.done():
-            task.cancel()
+        with self._state_lock:
+            self._provider_task = task
+            already_cancelled = self._cancelled
+        if already_cancelled and not task.done():
+            self._dispatch_cancel_on_owning_loop(task)
 
     def request_cancel(self, reason: CancelReason = "user_cancelled") -> bool:
-        """Request cancellation of this active turn if not yet persisting.
+        """Atomically request cancellation of this active turn if not yet persisting.
 
         Returns False if generation already completed and Transaction B has begun
-        committing (preventing DB/client split-brain).
+        committing (preventing DB/client split-brain). Safe to invoke from any thread.
         """
-        if self._persisting:
-            return False
-        if self._cancel_reason is None:
-            self._cancel_reason = reason
-        self.cancel_event.set()
-        if self._provider_task is not None and not self._provider_task.done():
-            self._provider_task.cancel()
+        with self._state_lock:
+            if self._persisting:
+                return False
+            self._cancelled = True
+            if self._cancel_reason is None:
+                self._cancel_reason = reason
+            task = self._provider_task
+        self._dispatch_cancel_on_owning_loop(task)
         return True
 
     def mark_finished(self) -> None:
         """Signal that this turn has completed cleanup and released its guard."""
-        self.finished_event.set()
+        loop = self._loop
+        if loop is None or threading.get_ident() == self._loop_thread_id:
+            if loop is None or not loop.is_closed():
+                self.finished_event.set()
+            return
+        if not loop.is_closed():
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(self.finished_event.set)
 
 
 class ActiveTurnGuard:
@@ -137,12 +199,36 @@ class ActiveTurnGuard:
             raise ValueError("max_concurrent_turns_global must be >= 1.")
         self._max_per_user = max_concurrent_turns_per_user
         self._max_global = max_concurrent_turns_global
+        self._guard_lock = threading.Lock()
+        self._shutting_down = False
         self._active: dict[tuple[uuid.UUID, uuid.UUID], ActiveTurnHandle] = {}
 
     @property
     def active_count(self) -> int:
         """Return the number of currently active in-process turns."""
-        return len(self._active)
+        with self._guard_lock:
+            return len(self._active)
+
+    @property
+    def is_shutting_down(self) -> bool:
+        """Return True once shutdown has closed turn admission."""
+        with self._guard_lock:
+            return self._shutting_down
+
+    @property
+    def persisting_count(self) -> int:
+        """Return the count of active turns currently executing Phase 3 persistence."""
+        with self._guard_lock:
+            return sum(
+                1
+                for handle in self._active.values()
+                if handle.is_persisting and not handle.finished_event.is_set()
+            )
+
+    def allow_turns(self) -> None:
+        """Re-open turn admission (used on lifecycle startup/retry)."""
+        with self._guard_lock:
+            self._shutting_down = False
 
     @property
     def max_concurrent_turns_per_user(self) -> int:
@@ -156,7 +242,8 @@ class ActiveTurnGuard:
 
     def active_count_for_user(self, owner_id: uuid.UUID) -> int:
         """Return the number of active in-process turns currently held by ``owner_id``."""
-        return sum(1 for (uid, _) in self._active if uid == owner_id)
+        with self._guard_lock:
+            return sum(1 for (uid, _) in self._active if uid == owner_id)
 
     def is_active(
         self,
@@ -165,38 +252,43 @@ class ActiveTurnGuard:
         owner_id: uuid.UUID | None = None,
     ) -> bool:
         """Return True if a turn is currently in flight for ``conversation_id``."""
-        if owner_id is not None:
-            return (owner_id, conversation_id) in self._active
-        return any(cid == conversation_id for (_, cid) in self._active)
+        with self._guard_lock:
+            if owner_id is not None:
+                return (owner_id, conversation_id) in self._active
+            return any(cid == conversation_id for (_, cid) in self._active)
 
     def acquire(
         self,
         owner_id: uuid.UUID,
         conversation_id: uuid.UUID,
     ) -> ActiveTurnHandle:
-        """Mark ``(owner_id, conversation_id)`` active or raise 409/429."""
+        """Mark ``(owner_id, conversation_id)`` active or raise 409/429/503."""
         key = (owner_id, conversation_id)
-        if key in self._active:
-            raise ConflictError(
-                "A turn is already in progress for this conversation.",
-                details={"conversation_id": str(conversation_id)},
-            )
-        if self.active_count_for_user(owner_id) >= self._max_per_user:
-            raise RateLimitError(
-                "Maximum concurrent active turns reached for your account.",
-                error_code="concurrent_turn_limit_exceeded",
-                retry_after_seconds=5,
-                details={"max_concurrent_turns_per_user": self._max_per_user},
-            )
-        if len(self._active) >= self._max_global:
-            raise RateLimitError(
-                "AI turn capacity is temporarily saturated. Please retry shortly.",
-                error_code="global_turn_capacity_exceeded",
-                retry_after_seconds=5,
-            )
-        handle = ActiveTurnHandle(owner_id=owner_id, conversation_id=conversation_id)
-        self._active[key] = handle
-        return handle
+        with self._guard_lock:
+            if self._shutting_down:
+                raise ServiceUnavailableError("Server is shutting down.")
+            if key in self._active:
+                raise ConflictError(
+                    "A turn is already in progress for this conversation.",
+                    details={"conversation_id": str(conversation_id)},
+                )
+            user_count = sum(1 for (uid, _) in self._active if uid == owner_id)
+            if user_count >= self._max_per_user:
+                raise RateLimitError(
+                    "Maximum concurrent active turns reached for your account.",
+                    error_code="concurrent_turn_limit_exceeded",
+                    retry_after_seconds=5,
+                    details={"max_concurrent_turns_per_user": self._max_per_user},
+                )
+            if len(self._active) >= self._max_global:
+                raise RateLimitError(
+                    "AI turn capacity is temporarily saturated. Please retry shortly.",
+                    error_code="global_turn_capacity_exceeded",
+                    retry_after_seconds=5,
+                )
+            handle = ActiveTurnHandle(owner_id=owner_id, conversation_id=conversation_id)
+            self._active[key] = handle
+            return handle
 
     def release(
         self,
@@ -207,12 +299,13 @@ class ActiveTurnGuard:
     ) -> None:
         """Release ``(owner_id, conversation_id)`` safely (idempotent & turn-scoped)."""
         key = (owner_id, conversation_id)
-        current = self._active.get(key)
-        if current is None:
-            return
-        if turn_id is not None and current.turn_id != turn_id:
-            return
-        self._active.pop(key, None)
+        with self._guard_lock:
+            current = self._active.get(key)
+            if current is None:
+                return
+            if turn_id is not None and current.turn_id != turn_id:
+                return
+            self._active.pop(key, None)
         current.mark_finished()
 
     def request_cancel(
@@ -223,16 +316,23 @@ class ActiveTurnGuard:
         reason: CancelReason = "user_cancelled",
     ) -> ActiveTurnHandle | None:
         """Request cancellation for an active turn owned by ``owner_id``."""
-        handle = self._active.get((owner_id, conversation_id))
+        with self._guard_lock:
+            handle = self._active.get((owner_id, conversation_id))
         if handle is None:
             return None
         if not handle.request_cancel(reason):
             return None
         return handle
 
-    async def cancel_all_for_shutdown(self, *, timeout_seconds: float = 2.0) -> int:
-        """Cancel all active in-process turns during shutdown and await bounded cleanup."""
-        handles = tuple(self._active.values())
+    async def cancel_all_for_shutdown(self, *, timeout_seconds: float = 3.0) -> int:
+        """Stop admitting turns, cancel non-persisting turns, and await bounded finish.
+
+        Unfinished handles are retained in ``_active`` so lifecycle quiescence checks
+        accurately observe any persisting Tx B or unresponsive turn.
+        """
+        with self._guard_lock:
+            self._shutting_down = True
+            handles = tuple(self._active.values())
         if not handles:
             return 0
 
@@ -249,17 +349,25 @@ class ActiveTurnGuard:
             if pending:
                 await asyncio.gather(*pending, return_exceptions=True)
             del done
-        finally:
-            for handle in handles:
-                self.release(
-                    handle.owner_id,
-                    handle.conversation_id,
-                    turn_id=handle.turn_id,
-                )
+        except asyncio.CancelledError:
+            for task in wait_tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*wait_tasks, return_exceptions=True)
+            raise
 
+        unfinished = sum(1 for h in handles if not h.finished_event.is_set())
+        unfinished_persisting = sum(
+            1 for h in handles if h.is_persisting and not h.finished_event.is_set()
+        )
         logger.info(
             "Shutdown cancelled active inference turns",
-            extra={"cancelled_turns": cancelled, "total_tracked": len(handles)},
+            extra={
+                "cancelled_turns": cancelled,
+                "total_tracked": len(handles),
+                "unfinished_turns": unfinished,
+                "unfinished_persisting_turns": unfinished_persisting,
+            },
         )
         return cancelled
 
@@ -446,6 +554,7 @@ class TurnOrchestrator:
         stream_idle_timeout_seconds: float = 30.0,
         stream_max_duration_seconds: float = 180.0,
         default_system_prompt: str | None = None,
+        provider_cancel_grace_seconds: float = 2.0,
         on_turn_outcome: (
             Callable[[Literal["turn", "stream"], Literal["completed", "failed", "cancelled"]], None]
             | None
@@ -460,6 +569,7 @@ class TurnOrchestrator:
         self._stream_heartbeat_seconds = stream_heartbeat_seconds
         self._stream_idle_timeout_seconds = stream_idle_timeout_seconds
         self._stream_max_duration_seconds = stream_max_duration_seconds
+        self._provider_cancel_grace_seconds = max(0.05, float(provider_cancel_grace_seconds))
         self._default_system_prompt = (
             default_system_prompt.strip()
             if default_system_prompt and default_system_prompt.strip()
@@ -552,6 +662,8 @@ class TurnOrchestrator:
 
         handle = self._active_turn_guard.acquire(owner_id, conversation_id)
         outcome_recorded = False
+        gen_task: asyncio.Task[Any] | None = None
+        gen_task_cleanup_attempted = False
 
         def _record_turn_outcome(outcome: Literal["completed", "failed", "cancelled"]) -> None:
             nonlocal outcome_recorded
@@ -559,6 +671,44 @@ class TurnOrchestrator:
                 return
             outcome_recorded = True
             self._record_outcome("turn", outcome)
+
+        def _consume_abandoned_gen_task(done_task: asyncio.Task[Any]) -> None:
+            if done_task.cancelled():
+                return
+            with contextlib.suppress(Exception):
+                exc = done_task.exception()
+                if exc is not None:
+                    logger.warning(
+                        "Abandoned non-streaming provider task terminated with error",
+                        extra={
+                            "turn_id": str(handle.turn_id),
+                            "error_type": type(exc).__name__,
+                        },
+                    )
+
+        async def _cancel_and_settle_gen_task() -> None:
+            nonlocal gen_task_cleanup_attempted
+            if gen_task_cleanup_attempted or gen_task is None:
+                return
+            gen_task_cleanup_attempted = True
+            if gen_task.done():
+                _consume_abandoned_gen_task(gen_task)
+                return
+            gen_task.cancel()
+            gen_task.add_done_callback(_consume_abandoned_gen_task)
+            _done, pending = await asyncio.wait(
+                (gen_task,),
+                timeout=self._provider_cancel_grace_seconds,
+            )
+            if pending:
+                logger.warning(
+                    "Non-streaming provider task did not terminate within cancellation grace",
+                    extra={
+                        "turn_id": str(handle.turn_id),
+                        "conversation_id": str(conversation_id),
+                        "grace_seconds": self._provider_cancel_grace_seconds,
+                    },
+                )
 
         try:
             # Phase 1 (Short DB Tx A): Validate owner & conversation, persist user
@@ -573,6 +723,26 @@ class TurnOrchestrator:
                 )
             )
 
+            if handle.is_cancelled:
+                cancel_reason = handle.cancel_reason or "server_shutdown"
+                _record_turn_outcome("cancelled")
+                logger.info(
+                    "Non-streaming turn cancelled before inference started",
+                    extra={
+                        "turn_id": str(handle.turn_id),
+                        "conversation_id": str(conversation_id),
+                        "user_message_id": str(user_message.id),
+                        "reason": cancel_reason,
+                    },
+                )
+                raise ServiceUnavailableError(
+                    "AI turn was cancelled before completion.",
+                    details={
+                        "user_message_id": str(user_message.id),
+                        "reason": cancel_reason,
+                    },
+                )
+
             inference_messages = build_inference_messages(
                 history,
                 conversation_id=conversation_id,
@@ -586,8 +756,50 @@ class TurnOrchestrator:
 
             try:
                 # Phase 2 (External Inference — ZERO database connections held).
+                gen_task = asyncio.create_task(
+                    self._inference_provider.generate(inference_request),
+                    name=f"nexa-turn:{handle.turn_id.hex[:8]}",
+                )
+                handle.attach_provider_task(gen_task)
+                cancel_wait_task: asyncio.Task[bool] = asyncio.create_task(
+                    handle.cancel_event.wait(),
+                    name=f"nexa-turn-cancel:{handle.turn_id.hex[:8]}",
+                )
                 try:
-                    response = await self._inference_provider.generate(inference_request)
+                    try:
+                        done, _pending = await asyncio.wait(
+                            (gen_task, cancel_wait_task),
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                    finally:
+                        if not cancel_wait_task.done():
+                            cancel_wait_task.cancel()
+                        with contextlib.suppress(asyncio.CancelledError):
+                            await cancel_wait_task
+
+                    if gen_task not in done or handle.is_cancelled:
+                        await _cancel_and_settle_gen_task()
+                        _record_turn_outcome("cancelled")
+                        cancel_reason = handle.cancel_reason or "server_shutdown"
+                        logger.info(
+                            "Non-streaming turn cancelled during inference; draft discarded",
+                            extra={
+                                "turn_id": str(handle.turn_id),
+                                "conversation_id": str(conversation_id),
+                                "user_message_id": str(user_message.id),
+                                "reason": cancel_reason,
+                            },
+                        )
+                        raise ServiceUnavailableError(
+                            "AI turn was cancelled before completion.",
+                            details={
+                                "user_message_id": str(user_message.id),
+                                "reason": cancel_reason,
+                            },
+                        )
+
+                    gen_task_cleanup_attempted = True
+                    response = gen_task.result()
                     if not response.content or not response.content.strip():
                         raise InferenceResponseError(
                             provider=self._inference_provider.provider_name,
@@ -598,6 +810,32 @@ class TurnOrchestrator:
                             provider=self._inference_provider.provider_name,
                             reason="output_too_large",
                         )
+                except asyncio.CancelledError:
+                    current_task = asyncio.current_task()
+                    outer_cancelled = (
+                        current_task is not None and current_task.cancelling() > 0
+                    ) or not handle.is_cancelled
+                    _record_turn_outcome("cancelled")
+                    await _cancel_and_settle_gen_task()
+                    if outer_cancelled:
+                        raise
+                    cancel_reason = handle.cancel_reason or "server_shutdown"
+                    logger.info(
+                        "Non-streaming turn cancelled during inference; draft discarded",
+                        extra={
+                            "turn_id": str(handle.turn_id),
+                            "conversation_id": str(conversation_id),
+                            "user_message_id": str(user_message.id),
+                            "reason": cancel_reason,
+                        },
+                    )
+                    raise ServiceUnavailableError(
+                        "AI turn was cancelled before completion.",
+                        details={
+                            "user_message_id": str(user_message.id),
+                            "reason": cancel_reason,
+                        },
+                    ) from None
                 except InferenceError as exc:
                     _record_turn_outcome("failed")
                     exc.details["user_message_id"] = str(user_message.id)
@@ -613,9 +851,29 @@ class TurnOrchestrator:
                     )
                     raise
 
-                # Phase 3 (Short DB Tx B): Revalidate user status, ownership, and active
-                # conversation status under FOR UPDATE before persisting assistant reply.
-                handle.mark_persisting()
+                # Phase 3 (Short DB Tx B): Atomic persistence barrier — if cancellation
+                # won before this point, discard the draft and skip assistant persistence.
+                if not handle.try_begin_persisting():
+                    cancel_reason = handle.cancel_reason or "server_shutdown"
+                    _record_turn_outcome("cancelled")
+                    logger.info(
+                        "Non-streaming turn cancelled before assistant persistence; "
+                        "draft discarded",
+                        extra={
+                            "turn_id": str(handle.turn_id),
+                            "conversation_id": str(conversation_id),
+                            "user_message_id": str(user_message.id),
+                            "reason": cancel_reason,
+                        },
+                    )
+                    raise ServiceUnavailableError(
+                        "AI turn was cancelled before completion.",
+                        details={
+                            "user_message_id": str(user_message.id),
+                            "reason": cancel_reason,
+                        },
+                    )
+
                 assistant_metadata = self._build_assistant_metadata(
                     provider=response.provider,
                     model=response.model,
@@ -664,11 +922,14 @@ class TurnOrchestrator:
                 _record_turn_outcome("failed")
                 raise
         finally:
-            self._active_turn_guard.release(
-                owner_id,
-                conversation_id,
-                turn_id=handle.turn_id,
-            )
+            try:
+                await _cancel_and_settle_gen_task()
+            finally:
+                self._active_turn_guard.release(
+                    owner_id,
+                    conversation_id,
+                    turn_id=handle.turn_id,
+                )
 
     async def prepare_streaming_turn(
         self,
@@ -1053,9 +1314,20 @@ class TurnOrchestrator:
                 )
                 return
 
-            # Phase 3 (Short DB Tx B): Mark point of no return and revalidate user status,
-            # conversation ownership, and active conversation status before persistence.
-            handle.mark_persisting()
+            # Phase 3 (Short DB Tx B): Atomic persistence barrier — if cancellation won
+            # (including during `await _check_disconnected()`), discard draft cleanly.
+            if not handle.try_begin_persisting():
+                reason = handle.cancel_reason or "user_cancelled"
+                _record_stream_outcome("cancelled")
+                if reason != "client_disconnected" and not await _check_disconnected():
+                    yield TurnCancelledEvent(
+                        turn_id=handle.turn_id,
+                        conversation_id=prepared.conversation_id,
+                        user_message_id=prepared.user_message.id,
+                        reason=reason,
+                        request_id=prepared.request_id,
+                    )
+                return
             latency_ms = round((time.perf_counter() - prepared.started_at) * 1000.0, 2)
             assistant_metadata = self._build_assistant_metadata(
                 provider=provider.provider_name,

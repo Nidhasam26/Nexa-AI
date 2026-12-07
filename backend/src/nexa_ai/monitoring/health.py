@@ -1,6 +1,8 @@
 """Application health and readiness reporting service."""
 
 import asyncio
+import logging
+import time
 from datetime import UTC, datetime
 from typing import Literal
 
@@ -9,6 +11,8 @@ from pydantic import BaseModel
 from nexa_ai import __version__
 from nexa_ai.core.config import Settings
 from nexa_ai.core.database import DatabaseHealthState, DatabaseManager
+
+logger = logging.getLogger("nexa_ai.monitoring.health")
 
 DependencyState = Literal["not_configured", "configured_unverified", "healthy", "unhealthy"]
 
@@ -84,12 +88,9 @@ class HealthService:
         """Return UTC startup timestamp used for uptime calculations."""
         return self._started_at
 
-    def get_health(self) -> HealthReport:
-        """Build a live health report reflecting actual runtime connectivity."""
+    def _build_health_report(self, postgres_component: ComponentStatus) -> HealthReport:
         now = datetime.now(tz=UTC)
         uptime = max(0.0, round((now - self._started_at).total_seconds(), 3))
-
-        postgres_component = self._get_postgres_status()
         qdrant_component = ComponentStatus(
             name="qdrant",
             state="configured_unverified"
@@ -101,12 +102,10 @@ class HealthService:
                 else "Vector store is not configured."
             ),
         )
-
         components = [postgres_component, qdrant_component]
         overall_status: Literal["ok", "degraded"] = (
             "degraded" if any(comp.state == "unhealthy" for comp in components) else "ok"
         )
-
         return HealthReport(
             status=overall_status,
             service=self._settings.app_name,
@@ -116,6 +115,10 @@ class HealthService:
             uptime_seconds=uptime,
             components=components,
         )
+
+    def get_health(self) -> HealthReport:
+        """Build a live health report reflecting actual runtime connectivity."""
+        return self._build_health_report(self._get_postgres_status())
 
     def get_readiness(self) -> ReadinessReport:
         """Verify live PostgreSQL connectivity for readiness probes."""
@@ -133,9 +136,47 @@ class HealthService:
         )
 
     async def get_health_async(self) -> HealthReport:
-        """Run the live health report off the asyncio event loop via ``asyncio.to_thread``."""
-        return await asyncio.to_thread(self.get_health)
+        """Run the live health report off the event loop within the configured probe budget."""
+        started = time.perf_counter()
+        timeout = self._settings.db_health_check_timeout_seconds
+        try:
+            return await asyncio.wait_for(asyncio.to_thread(self.get_health), timeout=timeout)
+        except TimeoutError:
+            latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
+            logger.warning(
+                "Async health probe exceeded timeout budget",
+                extra={"timeout_seconds": timeout, "latency_ms": latency_ms},
+            )
+            return self._build_health_report(
+                ComponentStatus(
+                    name="postgresql",
+                    state="unhealthy",
+                    detail="Database connectivity check timed out.",
+                    latency_ms=latency_ms,
+                )
+            )
 
     async def get_readiness_async(self) -> ReadinessReport:
-        """Run the live readiness probe off the asyncio event loop via ``asyncio.to_thread``."""
-        return await asyncio.to_thread(self.get_readiness)
+        """Run the live readiness probe off the event loop within the configured probe budget."""
+        started = time.perf_counter()
+        timeout = self._settings.db_health_check_timeout_seconds
+        try:
+            return await asyncio.wait_for(asyncio.to_thread(self.get_readiness), timeout=timeout)
+        except TimeoutError:
+            latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
+            logger.warning(
+                "Async readiness probe exceeded timeout budget",
+                extra={"timeout_seconds": timeout, "latency_ms": latency_ms},
+            )
+            return ReadinessReport(
+                status="not_ready",
+                service=self._settings.app_name,
+                version=__version__,
+                timestamp=datetime.now(tz=UTC),
+                database=ComponentStatus(
+                    name="postgresql",
+                    state="unhealthy",
+                    detail="Database connectivity check timed out.",
+                    latency_ms=latency_ms,
+                ),
+            )

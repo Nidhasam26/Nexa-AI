@@ -3,6 +3,7 @@
 import asyncio
 import hmac
 import logging
+import socket
 import uuid
 from collections.abc import Awaitable, Callable, Generator
 from dataclasses import dataclass
@@ -50,6 +51,7 @@ from nexa_ai.security.rate_limit import IPNetwork
 logger = logging.getLogger("nexa_ai.api.dependencies")
 
 CSRF_HEADER_NAME = "X-CSRF-Token"
+_DB_NETWORK_OS_ERRORS = (ConnectionError, TimeoutError, socket.gaierror)
 
 
 @dataclass(frozen=True, slots=True)
@@ -223,7 +225,7 @@ async def run_blocking_db_call[ResultT](
     except ConfigurationError as exc:
         logger.warning("Database configuration error during domain request")
         raise ServiceUnavailableError("Database configuration is invalid.") from exc
-    except SQLAlchemyError as exc:
+    except (SQLAlchemyError, *_DB_NETWORK_OS_ERRORS) as exc:
         logger.warning(
             "Database error during domain request",
             extra={"error_type": type(exc).__name__},
@@ -238,7 +240,7 @@ async def run_async_db_call[ResultT](coro: Awaitable[ResultT]) -> ResultT:
     except ConfigurationError as exc:
         logger.warning("Database configuration error during domain request")
         raise ServiceUnavailableError("Database configuration is invalid.") from exc
-    except SQLAlchemyError as exc:
+    except (SQLAlchemyError, *_DB_NETWORK_OS_ERRORS) as exc:
         logger.warning(
             "Database error during domain request",
             extra={"error_type": type(exc).__name__},
@@ -482,7 +484,7 @@ def get_db_session(request: Request) -> Generator[Session, None, None]:
     except ConfigurationError as exc:
         logger.warning("Database configuration error during request")
         raise ServiceUnavailableError("Database configuration is invalid.") from exc
-    except SQLAlchemyError as exc:
+    except (SQLAlchemyError, *_DB_NETWORK_OS_ERRORS) as exc:
         logger.warning(
             "Database error during request",
             extra={"error_type": type(exc).__name__},

@@ -1,10 +1,14 @@
 """Real PostgreSQL database integration tests for Phase 1.1."""
 
+import threading
+import uuid
+
 import httpx
 import pytest
 from fastapi import Depends
 from pydantic import SecretStr
 from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from nexa_ai.api.dependencies import get_db_session
@@ -168,3 +172,78 @@ async def test_fastapi_health_and_readiness_when_postgres_unreachable() -> None:
         assert ready_body["error"]["code"] == "service_unavailable"
         assert ready_body["error"]["details"]["database_state"] == "unhealthy"
         assert sentinel_secret not in ready_resp.text
+
+
+async def test_postgres_timeouts_enforced_on_pooled_connections_and_off_loop_dispose() -> None:
+    live_settings = _load_live_postgres_settings()
+    assert live_settings.database_url is not None
+    raw_url = live_settings.database_url.get_secret_value()
+
+    dispose_threads: list[int] = []
+    loop_thread_id = threading.get_ident()
+
+    class _TrackingPgManager(DatabaseManager):
+        def dispose(self) -> None:
+            dispose_threads.append(threading.get_ident())
+            super().dispose()
+
+    manager = _TrackingPgManager(
+        database_url=raw_url,
+        pool_size=2,
+        max_overflow=1,
+        statement_timeout_ms=1_000,
+        lock_timeout_ms=500,
+        idle_in_transaction_timeout_ms=5_000,
+        health_check_timeout_seconds=2.0,
+    )
+    lock_table = f"nexa_p25c_lock_test_{uuid.uuid4().hex[:8]}"
+
+    try:
+        # 1. Verify PostgreSQL session GUCs across pooled connections.
+        with manager.get_engine().connect() as conn:
+            stmt_to = str(conn.execute(text("SHOW statement_timeout")).scalar_one())
+            lock_to = str(conn.execute(text("SHOW lock_timeout")).scalar_one())
+            idle_to = str(
+                conn.execute(text("SHOW idle_in_transaction_session_timeout")).scalar_one()
+            )
+        assert stmt_to == "1s"
+        assert lock_to == "500ms"
+        assert idle_to == "5s"
+
+        # 2. Health check uses SET LOCAL without mutating pooled statement_timeout.
+        health = manager.check_connection()
+        assert health.state == "healthy"
+        with manager.get_engine().connect() as conn:
+            assert str(conn.execute(text("SHOW statement_timeout")).scalar_one()) == "1s"
+
+        # 3. Real statement_timeout cancels pg_sleep(1.5) and pool stays healthy afterward.
+        with pytest.raises(SQLAlchemyError), manager.get_engine().connect() as conn:
+            conn.execute(text("SELECT pg_sleep(1.5)"))
+        with manager.get_engine().connect() as conn:
+            assert int(conn.execute(text("SELECT 1")).scalar_one()) == 1
+
+        # 4. Real FOR UPDATE row-lock contention fails fast under lock_timeout=500ms.
+        with manager.get_engine().begin() as conn:
+            conn.execute(text(f"CREATE TABLE {lock_table} (id INT PRIMARY KEY)"))
+            conn.execute(text(f"INSERT INTO {lock_table} (id) VALUES (1)"))
+        try:
+            with manager.get_engine().begin() as holder_conn:
+                holder_conn.execute(
+                    text(f"SELECT id FROM {lock_table} WHERE id = 1 FOR UPDATE")
+                ).scalar_one()
+                with pytest.raises(SQLAlchemyError), manager.get_engine().begin() as waiter_conn:
+                    waiter_conn.execute(
+                        text(f"SELECT id FROM {lock_table} WHERE id = 1 FOR UPDATE")
+                    )
+        finally:
+            with manager.get_engine().begin() as conn:
+                conn.execute(text(f"DROP TABLE IF EXISTS {lock_table}"))
+
+        # 5. Live PostgreSQL dispose_async() executes on a worker thread.
+        await manager.dispose_async()
+        assert len(dispose_threads) == 1
+        assert dispose_threads[0] != loop_thread_id
+        assert manager.is_initialized is False
+    finally:
+        if manager.is_initialized:
+            manager.dispose()
