@@ -73,3 +73,29 @@ class ServiceUnavailableError(NexaError):
 
     status_code = 503
     error_code = "service_unavailable"
+
+
+class RateLimitError(NexaError):
+    """Raised when an application-level rate or concurrency limit is exceeded."""
+
+    status_code = 429
+    error_code = "rate_limited"
+
+    def __init__(
+        self,
+        message: str = "Rate limit exceeded. Please retry shortly.",
+        *,
+        error_code: str | None = None,
+        retry_after_seconds: int | None = None,
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        merged_details = dict(details or {})
+        if retry_after_seconds is not None:
+            merged_details.setdefault("retry_after_seconds", retry_after_seconds)
+        super().__init__(
+            message,
+            error_code=error_code,
+            status_code=429,
+            details=merged_details,
+        )
+        self.retry_after_seconds = retry_after_seconds

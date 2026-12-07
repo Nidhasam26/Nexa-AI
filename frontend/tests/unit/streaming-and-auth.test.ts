@@ -6,6 +6,17 @@ import {
   readBoundedRequestBody,
 } from "../../src/lib/proxyBody.ts";
 import {
+  buildFrontendHstsHeader,
+  classifyProxyRoute,
+  computeProxyDeadlines,
+  computeRemainingDeadlineMs,
+  createProxyPassThroughStream,
+  isAllowedApiNamespace,
+  resolveProxyForwardedFor,
+  resolveProxyRequestId,
+  shouldEmitFrontendHsts,
+} from "../../src/lib/proxyHelpers.ts";
+import {
   createSingleFlightRunner,
   readCookieValue,
   readCsrfToken,
@@ -287,5 +298,243 @@ describe("Next.js proxy bounded request body reader (M3)", () => {
     // Must stop on the 3rd chunk (1536 > 1024) rather than buffering all 10 chunks.
     assert.ok(chunksPulled <= 4, `expected early abort, got ${chunksPulled} pulls`);
     assert.equal(cancelled, true);
+  });
+});
+
+describe("Phase 2.5a proxy hardening, HSTS policy & absolute deadlines", () => {
+  it("enforces /api/v1 namespace allowlist, safe X-Request-ID, and opt-in X-Forwarded-For", () => {
+    for (const allowed of ["auth", "users", "conversations", "health", "system"]) {
+      assert.equal(isAllowedApiNamespace(allowed), true);
+    }
+    for (const blocked of ["unknown", "internal", "docs", "admin", "", undefined]) {
+      assert.equal(isAllowedApiNamespace(blocked), false);
+    }
+
+    assert.equal(resolveProxyRequestId("req-valid_123.abc"), "req-valid_123.abc");
+    const generated = resolveProxyRequestId("bad header\r\nInjected: 1");
+    assert.match(generated, /^[0-9a-f-]{36}$/i);
+    assert.match(resolveProxyRequestId(null), /^[0-9a-f-]{36}$/i);
+
+    assert.equal(resolveProxyForwardedFor("203.0.113.10", false), null);
+    assert.equal(resolveProxyForwardedFor("203.0.113.10, 10.0.0.1", true), "203.0.113.10, 10.0.0.1");
+    assert.equal(resolveProxyForwardedFor("   ", true), null);
+  });
+
+  it("evaluates runtime HTTPS-conditional HSTS strictly", () => {
+    assert.equal(
+      shouldEmitFrontendHsts({
+        enabled: false,
+        protocol: "https:",
+        trustProxyProto: true,
+        forwardedProto: "https",
+      }),
+      false
+    );
+    assert.equal(
+      shouldEmitFrontendHsts({
+        enabled: true,
+        protocol: "http:",
+        trustProxyProto: false,
+        forwardedProto: "https",
+      }),
+      false
+    );
+    assert.equal(
+      shouldEmitFrontendHsts({
+        enabled: true,
+        protocol: "https:",
+        trustProxyProto: false,
+        forwardedProto: null,
+      }),
+      true
+    );
+    assert.equal(
+      shouldEmitFrontendHsts({
+        enabled: true,
+        protocol: "http:",
+        trustProxyProto: true,
+        forwardedProto: "https, http",
+      }),
+      true
+    );
+    assert.equal(
+      shouldEmitFrontendHsts({
+        enabled: true,
+        protocol: "http:",
+        trustProxyProto: true,
+        forwardedProto: "http",
+      }),
+      false
+    );
+    assert.equal(
+      buildFrontendHstsHeader(31_536_000),
+      "max-age=31536000; includeSubDomains"
+    );
+  });
+
+  it("classifies routes and computes single absolute non-restarting deadlines", () => {
+    const config = {
+      connectTimeoutMs: 15_000,
+      apiTimeoutMs: 30_000,
+      turnTimeoutMs: 125_000,
+    };
+    assert.equal(classifyProxyRoute("GET", ["conversations"]), "ordinary");
+    assert.equal(
+      classifyProxyRoute("POST", ["conversations", "c1", "turns"]),
+      "turn"
+    );
+    assert.equal(
+      classifyProxyRoute("POST", ["conversations", "c1", "turns", "stream"]),
+      "sse"
+    );
+
+    const ordinaryPlan = computeProxyDeadlines("ordinary", 1_000, config);
+    assert.equal(ordinaryPlan.headerWaitMs, 15_000);
+    assert.equal(ordinaryPlan.nonSseDeadlineAt, 31_000);
+    // If headers took 10s, remaining body budget is 20s (never restarted to 30s).
+    assert.equal(computeRemainingDeadlineMs(ordinaryPlan.nonSseDeadlineAt, 11_000), 20_000);
+
+    const turnPlan = computeProxyDeadlines("turn", 1_000, config);
+    assert.equal(turnPlan.headerWaitMs, 125_000);
+    assert.equal(turnPlan.nonSseDeadlineAt, 126_000);
+    assert.equal(computeRemainingDeadlineMs(turnPlan.nonSseDeadlineAt, 101_000), 25_000);
+
+    const ssePlan = computeProxyDeadlines("sse", 1_000, config);
+    assert.equal(ssePlan.headerWaitMs, 15_000);
+    assert.equal(ssePlan.nonSseDeadlineAt, 31_000);
+  });
+
+  it("aborts stalled non-SSE response bodies (ordinary & turn) at remaining deadline and errors downstream JSON parsing", async () => {
+    const encoder = new TextEncoder();
+    const upstreamController = new AbortController();
+    let timeoutLoggedElapsed: number | null = null;
+    let cleanupCount = 0;
+
+    // Upstream sends partial JSON chunk then stalls indefinitely.
+    const stalledUpstream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode('{"partial":'));
+      },
+    });
+
+    const startedAt = Date.now() - 10;
+    const passThrough = createProxyPassThroughStream({
+      upstreamBody: stalledUpstream,
+      upstreamController,
+      bodyRemainingMs: 40,
+      startedAt,
+      onCleanup: () => {
+        cleanupCount += 1;
+      },
+      onBodyTimeout: (elapsedMs) => {
+        timeoutLoggedElapsed = elapsedMs;
+      },
+    });
+
+    const response = new Response(passThrough, {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+
+    await assert.rejects(() => response.json(), /Upstream response body timed out/);
+    assert.equal(upstreamController.signal.aborted, true);
+    assert.equal(cleanupCount, 1);
+    assert.ok(timeoutLoggedElapsed !== null && timeoutLoggedElapsed >= 40);
+  });
+
+  it("completes fast non-SSE bodies cleanly and clears body timer without firing timeout", async () => {
+    const encoder = new TextEncoder();
+    const upstreamController = new AbortController();
+    let timedOut = false;
+    let cleanupCount = 0;
+
+    const fastUpstream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode('{"ok":true}'));
+        controller.close();
+      },
+    });
+
+    const passThrough = createProxyPassThroughStream({
+      upstreamBody: fastUpstream,
+      upstreamController,
+      bodyRemainingMs: 200,
+      startedAt: Date.now(),
+      onCleanup: () => {
+        cleanupCount += 1;
+      },
+      onBodyTimeout: () => {
+        timedOut = true;
+      },
+    });
+
+    const payload = await new Response(passThrough, {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    }).json();
+
+    assert.deepEqual(payload, { ok: true });
+    assert.equal(timedOut, false);
+    assert.equal(cleanupCount, 1);
+    assert.equal(upstreamController.signal.aborted, false);
+  });
+
+  it("exempts SSE pass-through streams from body timeout and propagates downstream cancel to upstream", async () => {
+    const encoder = new TextEncoder();
+    const upstreamController = new AbortController();
+    let timedOut = false;
+    let cleanupCount = 0;
+    let upstreamCancelled = false;
+
+    const sseUpstream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode(": heartbeat\n\n"));
+        setTimeout(() => {
+          if (!upstreamController.signal.aborted) {
+            try {
+              controller.enqueue(encoder.encode("event: message.delta\ndata: {}\n\n"));
+            } catch {
+              // Ignore if cancelled.
+            }
+          }
+        }, 60);
+      },
+      cancel() {
+        upstreamCancelled = true;
+      },
+    });
+
+    const passThrough = createProxyPassThroughStream({
+      upstreamBody: sseUpstream,
+      upstreamController,
+      bodyRemainingMs: null,
+      startedAt: Date.now(),
+      onCleanup: () => {
+        cleanupCount += 1;
+      },
+      onBodyTimeout: () => {
+        timedOut = true;
+      },
+    });
+
+    const reader = passThrough.getReader();
+    const first = await reader.read();
+    assert.equal(first.done, false);
+    assert.equal(new TextDecoder().decode(first.value), ": heartbeat\n\n");
+
+    // Wait past 60ms (longer than a short 40ms ordinary budget) and verify second chunk arrives.
+    const second = await reader.read();
+    assert.equal(second.done, false);
+    assert.equal(
+      new TextDecoder().decode(second.value),
+      "event: message.delta\ndata: {}\n\n"
+    );
+
+    // Downstream cancel aborts upstream controller, cancels upstream reader, and runs cleanup.
+    await reader.cancel();
+    assert.equal(upstreamController.signal.aborted, true);
+    assert.equal(upstreamCancelled, true);
+    assert.equal(timedOut, false);
+    assert.equal(cleanupCount, 1);
   });
 });

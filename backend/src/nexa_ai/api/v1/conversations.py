@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, Query, Request, status
 
 from nexa_ai.api.dependencies import (
     ActorContext,
+    enforce_turn_rate_limit,
     get_active_turn_guard,
     get_actor_context,
     get_conversation_service,
@@ -236,6 +237,7 @@ async def create_user_message(
     response_model=TurnResponse,
     status_code=status.HTTP_201_CREATED,
     summary="Execute a non-streaming AI turn in an owned active conversation",
+    dependencies=[Depends(enforce_turn_rate_limit)],
 )
 async def create_conversation_turn(
     conversation_id: uuid.UUID,
@@ -261,6 +263,7 @@ async def create_conversation_turn(
 @router.post(
     "/{conversation_id}/turns/stream",
     summary="Stream an AI turn over Server-Sent Events (SSE) in an owned active conversation",
+    dependencies=[Depends(enforce_turn_rate_limit)],
 )
 async def stream_conversation_turn(
     conversation_id: uuid.UUID,

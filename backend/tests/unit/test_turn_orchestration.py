@@ -17,6 +17,7 @@ from nexa_ai.core.exceptions import (
     ConflictError,
     NotFoundError,
     PermissionDeniedError,
+    RateLimitError,
     ValidationError,
 )
 from nexa_ai.core.orm import Base
@@ -26,6 +27,7 @@ from nexa_ai.inference import (
     InferenceResponseError,
     InferenceStreamDelta,
     InferenceTimeoutError,
+    InferenceUnavailableError,
     MockInferenceProvider,
 )
 from nexa_ai.intelligence import (
@@ -575,5 +577,86 @@ async def test_streaming_turn_cancellation_disconnect_shutdown_and_tx_b_revalida
         h.mark_persisting()
         assert guard.request_cancel(user.id, c1.id) is None
         guard.release(user.id, c1.id, turn_id=h.turn_id)
+    finally:
+        db_manager.dispose()
+
+
+async def test_active_turn_guard_enforces_per_user_and_global_caps_without_leaks(
+    tmp_path: Path,
+) -> None:
+    db_manager = _make_sqlite_db(tmp_path)
+    user_service = UserService(db_manager=db_manager)
+    convo_service = ConversationService(db_manager=db_manager)
+
+    try:
+        u1 = await user_service.create_user(email="cap1@example.com", display_name="Cap 1")
+        u2 = await user_service.create_user(email="cap2@example.com", display_name="Cap 2")
+        c1 = await convo_service.create_conversation(owner_id=u1.id, title="U1 C1")
+        c2 = await convo_service.create_conversation(owner_id=u1.id, title="U1 C2")
+        c3 = await convo_service.create_conversation(owner_id=u1.id, title="U1 C3")
+        c4 = await convo_service.create_conversation(owner_id=u2.id, title="U2 C1")
+        c5 = await convo_service.create_conversation(owner_id=u2.id, title="U2 C2")
+
+        guard = ActiveTurnGuard(
+            max_concurrent_turns_per_user=2,
+            max_concurrent_turns_global=3,
+        )
+
+        # User 1 can acquire 2 distinct conversations.
+        h1 = guard.acquire(u1.id, c1.id)
+        h2 = guard.acquire(u1.id, c2.id)
+        assert guard.active_count == 2
+        assert guard.active_count_for_user(u1.id) == 2
+
+        # Same conversation overlap still raises 409 ConflictError (NOT 429).
+        with pytest.raises(ConflictError):
+            guard.acquire(u1.id, c1.id)
+
+        # 3rd concurrent conversation for user 1 hits per-user cap -> 429 RateLimitError.
+        with pytest.raises(RateLimitError) as user_cap_err:
+            guard.acquire(u1.id, c3.id)
+        assert user_cap_err.value.status_code == 429
+        assert user_cap_err.value.retry_after_seconds == 5
+
+        # User 2 acquires 1st slot -> hits global cap of 3.
+        h3 = guard.acquire(u2.id, c4.id)
+        assert guard.active_count == 3
+
+        # User 2's 2nd slot hits global cap -> 429 RateLimitError.
+        with pytest.raises(RateLimitError) as global_cap_err:
+            guard.acquire(u2.id, c5.id)
+        assert global_cap_err.value.status_code == 429
+        assert global_cap_err.value.retry_after_seconds == 5
+
+        # Releasing permits frees both per-user and global slots cleanly.
+        guard.release(u1.id, c1.id, turn_id=h1.turn_id)
+        assert guard.active_count == 2
+        assert guard.active_count_for_user(u1.id) == 1
+
+        h4 = guard.acquire(u2.id, c5.id)
+        assert guard.active_count == 3
+        guard.release(u1.id, c2.id, turn_id=h2.turn_id)
+        guard.release(u2.id, c4.id, turn_id=h3.turn_id)
+        guard.release(u2.id, c5.id, turn_id=h4.turn_id)
+        assert guard.active_count == 0
+        assert guard.active_count_for_user(u1.id) == 0
+        assert guard.active_count_for_user(u2.id) == 0
+
+        # Provider error inside TurnOrchestrator releases per-user & global slots cleanly.
+        failing_provider = MockInferenceProvider()
+        failing_provider.set_failure_mode("unavailable")
+        orch = TurnOrchestrator(
+            conversation_service=convo_service,
+            inference_provider=failing_provider,
+            active_turn_guard=guard,
+        )
+        with pytest.raises(InferenceUnavailableError):
+            await orch.execute_turn(
+                conversation_id=c1.id,
+                owner_id=u1.id,
+                content="Should fail and release guard",
+            )
+        assert guard.active_count == 0
+        assert guard.active_count_for_user(u1.id) == 0
     finally:
         db_manager.dispose()

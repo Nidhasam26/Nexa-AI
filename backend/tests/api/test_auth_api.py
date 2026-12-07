@@ -17,6 +17,7 @@ from sqlalchemy import event
 
 from nexa_ai.api.dependencies import CSRF_HEADER_NAME
 from nexa_ai.core.config import Settings
+from nexa_ai.core.exceptions import ConfigurationError
 from nexa_ai.core.orm import Base
 from nexa_ai.main import create_app
 from nexa_ai.security import UserService
@@ -33,6 +34,7 @@ async def _open_auth_app(
     allowed_hosts: str = "testserver",
     cors_origins: str = "http://localhost:3000",
     secret_key: SecretStr | None = None,
+    **settings_overrides: Any,
 ) -> AsyncIterator[tuple[FastAPI, httpx.AsyncClient]]:
     db_file = tmp_path / f"phase21_api_{uuid.uuid4().hex[:8]}.db"
     settings = Settings(
@@ -45,6 +47,7 @@ async def _open_auth_app(
         database_url=SecretStr(f"sqlite+pysqlite:///{db_file.as_posix()}"),
         cors_origins=cors_origins,
         allowed_hosts=allowed_hosts,
+        **settings_overrides,
     )
     app = create_app(settings=settings)
     engine = app.state.db_manager.get_engine()
@@ -369,19 +372,40 @@ async def test_production_authentication_enforcement_and_secure_cookies(
     tmp_path: Path,
 ) -> None:
     strong_secret = SecretStr(secrets.token_urlsafe(48))
+
+    # Production strictly refuses SQLite at startup (full production auth is verified on live PG).
+    db_file = tmp_path / "rejected_prod.db"
+    with pytest.raises(ConfigurationError, match="sqlite"):
+        create_app(
+            settings=Settings(
+                _env_file=None,
+                env="production",
+                debug=False,
+                db_echo=False,
+                secret_key=strong_secret,
+                database_url=SecretStr(f"sqlite+pysqlite:///{db_file.as_posix()}"),
+                cors_origins="https://app.nexa.example",
+                allowed_hosts="api.nexa.example",
+                security_hsts_enabled=True,
+            )
+        )
+
     async with _open_auth_app(
         tmp_path,
-        env="production",
+        env="testing",
         base_url="https://api.nexa.example",
         allowed_hosts="api.nexa.example",
         cors_origins="https://app.nexa.example",
         secret_key=strong_secret,
+        docs_enabled=False,
+        auth_refresh_cookie_secure=True,
+        security_hsts_enabled=True,
     ) as (_, client):
-        # Docs remain disabled in production.
+        # Docs remain disabled when configured off.
         assert (await client.get("/docs")).status_code == 404
         assert (await client.get("/openapi.json")).status_code == 404
 
-        # Unauthenticated requests and legacy X-Nexa-User-ID header fail with 401 in production.
+        # Unauthenticated requests and legacy X-Nexa-User-ID header fail with 401.
         unauth = await client.get(
             "/api/v1/users/me",
             headers={"X-Nexa-User-ID": str(uuid.uuid4())},
@@ -389,7 +413,7 @@ async def test_production_authentication_enforcement_and_secure_cookies(
         assert unauth.status_code == 401
         assert unauth.json()["error"]["code"] == "authentication_failed"
 
-        # Real credential registration works in production and sets Secure + HttpOnly cookies.
+        # Real credential registration sets Secure + HttpOnly cookies and HSTS over HTTPS.
         reg = await client.post(
             "/api/v1/auth/register",
             json={
@@ -399,6 +423,7 @@ async def test_production_authentication_enforcement_and_secure_cookies(
             },
         )
         assert reg.status_code == 201
+        assert "max-age=31536000" in reg.headers["Strict-Transport-Security"]
         set_cookies = reg.headers.get_list("set-cookie")
         refresh_hdr = next(h for h in set_cookies if h.startswith("nexa_refresh_token="))
         csrf_hdr = next(h for h in set_cookies if h.startswith("nexa_csrf_token="))
@@ -417,3 +442,208 @@ async def test_production_authentication_enforcement_and_secure_cookies(
         )
         assert convo.status_code == 201
         assert convo.json()["title"] == "Production Authenticated Chat"
+
+
+async def test_auth_rate_limiting_login_register_and_shared_bff_mode(tmp_path: Path) -> None:
+    # 1. Dual-key login rate limit: account cap blocks repeated attempts without burning IP quota.
+    async with _open_auth_app(
+        tmp_path,
+        rate_limit_login_ip_requests=3,
+        rate_limit_login_account_requests=2,
+        rate_limit_register_ip_requests=10,
+    ) as (_, client):
+        pw = "RateLimit-Login-Pass-2026!"
+        for email in ("rl-a@example.com", "rl-b@example.com"):
+            reg = await client.post(
+                "/api/v1/auth/register",
+                json={"email": email, "display_name": "RL", "password": pw},
+            )
+            assert reg.status_code == 201
+
+        # 2 login attempts on account A succeed (2/2 account, 2/3 IP).
+        for _ in range(2):
+            resp = await client.post(
+                "/api/v1/auth/login",
+                json={"email": "rl-a@example.com", "password": "Wrong-Password-2026!"},
+            )
+            assert resp.status_code == 401
+
+        # 3rd login attempt on account A fails with 429 + Retry-After (atomic: IP stays at 2/3!).
+        blocked_a = await client.post(
+            "/api/v1/auth/login",
+            json={"email": "rl-a@example.com", "password": pw},
+        )
+        assert blocked_a.status_code == 429
+        assert int(blocked_a.headers["Retry-After"]) >= 1
+        assert blocked_a.json()["error"]["code"] == "rate_limited"
+
+        # Account B can still log in using the 3rd IP slot because blocked_a was atomic!
+        ok_b = await client.post(
+            "/api/v1/auth/login",
+            json={"email": "rl-b@example.com", "password": pw},
+        )
+        assert ok_b.status_code == 200
+
+        # Next attempt from same IP hits IP limit (3/3).
+        blocked_ip = await client.post(
+            "/api/v1/auth/login",
+            json={"email": "rl-b@example.com", "password": pw},
+        )
+        assert blocked_ip.status_code == 429
+
+    # 2. Shared-BFF mode: single-browser register IP limit (2) does NOT lock out distinct users
+    # behind the shared BFF, while aggregate shared-BFF ceiling (4) and per-account cap (2) apply.
+    async with _open_auth_app(
+        tmp_path,
+        security_shared_bff_proxies="127.0.0.1",
+        rate_limit_register_ip_requests=2,
+        rate_limit_register_account_requests=2,
+        rate_limit_shared_bff_register_requests=4,
+    ) as (_, client):
+        pw = "SharedBFF-Register-2026!"
+        for i in range(4):
+            resp = await client.post(
+                "/api/v1/auth/register",
+                json={
+                    "email": f"bff-user-{i}@example.com",
+                    "display_name": f"U{i}",
+                    "password": pw,
+                },
+            )
+            assert resp.status_code == 201
+
+        # 5th registration hits aggregate shared-BFF ceiling (4).
+        capped = await client.post(
+            "/api/v1/auth/register",
+            json={"email": "bff-user-4@example.com", "display_name": "U4", "password": pw},
+        )
+        assert capped.status_code == 429
+        assert int(capped.headers["Retry-After"]) >= 1
+
+
+async def test_auth_session_cap_revokes_oldest_active_session(tmp_path: Path) -> None:
+    async with _open_auth_app(
+        tmp_path,
+        auth_max_active_sessions_per_user=3,
+        rate_limit_login_ip_requests=50,
+        rate_limit_login_account_requests=50,
+    ) as (_, client):
+        pw = "SessionCap-Strong-Pass-2026!"
+        reg = await client.post(
+            "/api/v1/auth/register",
+            json={"email": "cap-sessions@example.com", "display_name": "Cap", "password": pw},
+        )
+        assert reg.status_code == 201
+
+        sessions: list[tuple[str, str]] = [
+            (
+                client.cookies.get("nexa_refresh_token") or "",
+                client.cookies.get("nexa_csrf_token") or "",
+            )
+        ]
+        # 3 more logins -> 4 total created; oldest session (#0) must be revoked to stay at cap=3.
+        for _ in range(3):
+            login = await client.post(
+                "/api/v1/auth/login",
+                json={"email": "cap-sessions@example.com", "password": pw},
+            )
+            assert login.status_code == 200
+            sessions.append(
+                (
+                    client.cookies.get("nexa_refresh_token") or "",
+                    client.cookies.get("nexa_csrf_token") or "",
+                )
+            )
+
+        # Oldest session (#0) was revoked by the cap.
+        oldest_refresh, oldest_csrf = sessions[0]
+        stale = await client.post(
+            "/api/v1/auth/refresh",
+            headers={
+                CSRF_HEADER_NAME: oldest_csrf,
+                "Cookie": f"nexa_refresh_token={oldest_refresh}; nexa_csrf_token={oldest_csrf}",
+            },
+        )
+        assert stale.status_code == 401
+
+        # Newest 3 sessions (#1, #2, #3) remain valid.
+        for tok, csrf in sessions[1:]:
+            ok = await client.post(
+                "/api/v1/auth/refresh",
+                headers={
+                    CSRF_HEADER_NAME: csrf,
+                    "Cookie": f"nexa_refresh_token={tok}; nexa_csrf_token={csrf}",
+                },
+            )
+            assert ok.status_code == 200
+
+
+async def test_auth_refresh_family_rate_limit_and_reuse_precedence(tmp_path: Path) -> None:
+    async with _open_auth_app(
+        tmp_path,
+        rate_limit_refresh_ip_requests=50,
+        rate_limit_refresh_family_requests=3,
+    ) as (app, client):
+        reg = await client.post(
+            "/api/v1/auth/register",
+            json={
+                "email": "family-rl@example.com",
+                "display_name": "Family RL",
+                "password": "Family-Refresh-RL-2026!",
+            },
+        )
+        assert reg.status_code == 201
+        first_refresh = client.cookies.get("nexa_refresh_token") or ""
+        first_csrf = client.cookies.get("nexa_csrf_token") or ""
+
+        # 3 consecutive rotations succeed (consuming all 3 family slots even though tokens rotate).
+        current_refresh = first_refresh
+        current_csrf = first_csrf
+        for _ in range(3):
+            resp = await client.post(
+                "/api/v1/auth/refresh",
+                headers={
+                    CSRF_HEADER_NAME: current_csrf,
+                    "Cookie": (
+                        f"nexa_refresh_token={current_refresh}; nexa_csrf_token={current_csrf}"
+                    ),
+                },
+            )
+            assert resp.status_code == 200
+            current_refresh = client.cookies.get("nexa_refresh_token") or ""
+            current_csrf = client.cookies.get("nexa_csrf_token") or ""
+
+        # 4th refresh with valid current token hits family limit -> 429 (token NOT rotated).
+        limited = await client.post(
+            "/api/v1/auth/refresh",
+            headers={
+                CSRF_HEADER_NAME: current_csrf,
+                "Cookie": f"nexa_refresh_token={current_refresh}; nexa_csrf_token={current_csrf}",
+            },
+        )
+        assert limited.status_code == 429
+        assert int(limited.headers["Retry-After"]) >= 1
+        assert limited.json()["error"]["code"] == "rate_limited"
+
+        # Replaying rotated token #1 MUST still trigger reuse detection (401, NOT 429)
+        # and revoke the active current_refresh token!
+        reuse = await client.post(
+            "/api/v1/auth/refresh",
+            headers={
+                CSRF_HEADER_NAME: first_csrf,
+                "Cookie": f"nexa_refresh_token={first_refresh}; nexa_csrf_token={first_csrf}",
+            },
+        )
+        assert reuse.status_code == 401
+        assert reuse.json()["error"]["code"] == "authentication_failed"
+
+        # Even after resetting rate limits, current_refresh remains permanently revoked.
+        app.state.rate_limiter.reset()
+        after_reuse = await client.post(
+            "/api/v1/auth/refresh",
+            headers={
+                CSRF_HEADER_NAME: current_csrf,
+                "Cookie": f"nexa_refresh_token={current_refresh}; nexa_csrf_token={current_csrf}",
+            },
+        )
+        assert after_reuse.status_code == 401

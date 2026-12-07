@@ -1,7 +1,10 @@
 """Centralized runtime security policy validation."""
 
+from sqlalchemy.engine import make_url
+
 from nexa_ai.core.config import Settings
 from nexa_ai.core.exceptions import ConfigurationError
+from nexa_ai.security.rate_limit import parse_ip_networks
 from nexa_ai.security.secrets import validate_secret_key
 
 _PLACEHOLDER_API_KEY_MARKERS: tuple[str, ...] = (
@@ -46,6 +49,21 @@ def validate_runtime_security(settings: Settings) -> None:
             "NEXA_AUTH_REFRESH_COOKIE_SAMESITE='none' requires Secure cookies."
         )
 
+    if not settings.auth_refresh_cookie_path.startswith("/"):
+        raise ConfigurationError("NEXA_AUTH_REFRESH_COOKIE_PATH must start with '/'.")
+
+    if not settings.auth_csrf_cookie_path.startswith("/"):
+        raise ConfigurationError("NEXA_AUTH_CSRF_COOKIE_PATH must start with '/'.")
+
+    parse_ip_networks(
+        settings.trusted_proxy_list,
+        setting_name="NEXA_SECURITY_TRUSTED_PROXIES",
+    )
+    parse_ip_networks(
+        settings.shared_bff_proxy_list,
+        setting_name="NEXA_SECURITY_SHARED_BFF_PROXIES",
+    )
+
     if settings.inference_provider == "gemini":
         if settings.gemini_api_key is None:
             raise ConfigurationError(
@@ -63,6 +81,23 @@ def validate_runtime_security(settings: Settings) -> None:
     if settings.inference_provider == "mock":
         raise ConfigurationError(
             f"NEXA_INFERENCE_PROVIDER='mock' is forbidden when NEXA_ENV is '{settings.env}'."
+        )
+
+    if not settings.is_database_configured or settings.database_url is None:
+        raise ConfigurationError(
+            f"NEXA_DATABASE_URL must be configured with PostgreSQL when NEXA_ENV is "
+            f"'{settings.env}'."
+        )
+    try:
+        db_backend = make_url(settings.database_url.get_secret_value().strip()).get_backend_name()
+    except Exception as exc:
+        raise ConfigurationError(
+            f"NEXA_DATABASE_URL is malformed when NEXA_ENV is '{settings.env}'."
+        ) from exc
+    if db_backend != "postgresql":
+        raise ConfigurationError(
+            f"PostgreSQL is required when NEXA_ENV is '{settings.env}'; "
+            f"'{db_backend}' is not permitted."
         )
 
     if not settings.is_refresh_cookie_secure:
@@ -86,6 +121,14 @@ def validate_runtime_security(settings: Settings) -> None:
         )
 
     if settings.env == "production":
+        if not settings.security_hsts_enabled:
+            raise ConfigurationError(
+                "NEXA_SECURITY_HSTS_ENABLED must be true when NEXA_ENV is 'production'."
+            )
+        if settings.security_hsts_max_age <= 0:
+            raise ConfigurationError(
+                "NEXA_SECURITY_HSTS_MAX_AGE must be greater than 0 when NEXA_ENV is 'production'."
+            )
         for origin in settings.cors_origin_list:
             if not origin.startswith("https://"):
                 raise ConfigurationError(

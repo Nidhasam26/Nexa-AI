@@ -22,6 +22,7 @@ from nexa_ai.core.unit_of_work import create_unit_of_work
 from nexa_ai.security.events import UserCreatedEvent
 from nexa_ai.security.models import AuthCredential, AuthSession, User, UserRole, UserStatus
 from nexa_ai.security.passwords import PasswordService
+from nexa_ai.security.rate_limit import InMemoryRateLimiter, RateLimitPolicy
 from nexa_ai.security.repositories import (
     AuthCredentialRepository,
     AuthSessionRepository,
@@ -72,11 +73,22 @@ class AuthService:
         token_service: TokenService,
         password_service: PasswordService,
         event_publisher: EventPublisher | None = None,
+        max_active_sessions_per_user: int = 10,
+        session_prune_retention_seconds: int = 86_400,
+        rate_limiter: InMemoryRateLimiter | None = None,
+        refresh_family_rate_limit: RateLimitPolicy | None = None,
     ) -> None:
         self._db_manager = db_manager
         self._token_service = token_service
         self._password_service = password_service
         self._event_publisher = event_publisher
+        self._max_active_sessions_per_user = max(1, max_active_sessions_per_user)
+        self._session_prune_retention_seconds = max(0, session_prune_retention_seconds)
+        self._rate_limiter = rate_limiter
+        self._refresh_family_rate_limit = refresh_family_rate_limit or RateLimitPolicy(
+            max_requests=30,
+            window_seconds=60.0,
+        )
 
     async def _publish_after_commit(self, event: BaseEvent) -> None:
         if self._event_publisher is None:
@@ -221,8 +233,15 @@ class AuthService:
                 ):
                     raise AuthenticationError("Invalid email or password.")
 
+                # Lock the owning user row AFTER password verification (canonical lock
+                # order: `users` -> `auth_sessions`) so concurrent logins, refreshes,
+                # revocations, and session-cap enforcement never deadlock.
+                locked_user = user_repo.get_by_id_for_update(user.id)
+                if locked_user is None or locked_user.status == "deleted":
+                    raise AuthenticationError("Invalid email or password.")
+
                 # Only reveal suspension after credentials have been verified.
-                if user.status != "active":
+                if locked_user.status != "active":
                     raise PermissionDeniedError("User account is suspended.")
 
                 now = utc_now()
@@ -230,13 +249,34 @@ class AuthService:
                     credential.password_hash = self._password_service.hash_password(password)
                     credential.password_updated_at = now
 
+                session_repo = AuthSessionRepository(uow.session)
+                active_sessions = session_repo.list_active_for_user_oldest_first(
+                    locked_user.id,
+                    now=now,
+                )
+                overflow = len(active_sessions) - self._max_active_sessions_per_user + 1
+                if overflow > 0:
+                    for stale_session in active_sessions[:overflow]:
+                        stale_session.revoked_at = now
+                    uow.flush()
+
+                prune_cutoff = now - timedelta(
+                    seconds=self._session_prune_retention_seconds
+                )
+                session_repo.prune_stale_sessions(
+                    now=now,
+                    cutoff=prune_cutoff,
+                    batch_size=50,
+                    user_id=locked_user.id,
+                )
+
                 raw_refresh, refresh_hash = self._token_service.issue_refresh_token()
                 expires_at = now + timedelta(
                     seconds=self._token_service.refresh_token_ttl_seconds
                 )
-                session_row = AuthSessionRepository(uow.session).add(
+                session_row = session_repo.add(
                     AuthSession(
-                        user_id=user.id,
+                        user_id=locked_user.id,
                         family_id=uuid.uuid4(),
                         token_hash=refresh_hash,
                         expires_at=expires_at,
@@ -246,7 +286,7 @@ class AuthService:
                     flush=True,
                 )
                 uow.commit()
-                return user, raw_refresh, session_row.id
+                return locked_user, raw_refresh, session_row.id
 
         user, raw_refresh, session_id = await asyncio.to_thread(_login_tx)
         access_token, _ = self._token_service.create_access_token(
@@ -332,6 +372,15 @@ class AuthService:
                     uow.commit()
                     raise PermissionDeniedError("User account is suspended.")
 
+                # Per-family refresh rate limit runs AFTER reuse/expiry/user validation
+                # so replay detection is never bypassed, and BEFORE rotation so a 429
+                # leaves `current` unrotated and intact for retry after Retry-After.
+                if self._rate_limiter is not None:
+                    self._rate_limiter.check(
+                        f"refresh:family:{current.family_id}",
+                        self._refresh_family_rate_limit,
+                    )
+
                 new_raw_refresh, new_hash = self._token_service.issue_refresh_token()
                 new_expires_at = now + timedelta(
                     seconds=self._token_service.refresh_token_ttl_seconds
@@ -413,10 +462,47 @@ class AuthService:
                     user_id,
                     revoked_at=now,
                 )
+                prune_cutoff = now - timedelta(
+                    seconds=self._session_prune_retention_seconds
+                )
+                AuthSessionRepository(uow.session).prune_stale_sessions(
+                    now=now,
+                    cutoff=prune_cutoff,
+                    batch_size=50,
+                    user_id=user_id,
+                )
                 uow.commit()
                 return revoked
 
         return await asyncio.to_thread(_logout_all_tx)
+
+    async def prune_expired_sessions(
+        self,
+        *,
+        batch_size: int = 500,
+        retention_seconds: int | None = None,
+        now: datetime | None = None,
+    ) -> int:
+        """Delete bounded expired/revoked sessions whose families have no active sessions."""
+        effective_retention = (
+            self._session_prune_retention_seconds
+            if retention_seconds is None
+            else max(0, retention_seconds)
+        )
+        effective_now = now or utc_now()
+        cutoff = effective_now - timedelta(seconds=effective_retention)
+
+        def _prune_tx() -> int:
+            with create_unit_of_work(self._db_manager) as uow:
+                deleted = AuthSessionRepository(uow.session).prune_stale_sessions(
+                    now=effective_now,
+                    cutoff=cutoff,
+                    batch_size=batch_size,
+                )
+                uow.commit()
+                return deleted
+
+        return await asyncio.to_thread(_prune_tx)
 
 
 __all__ = ["AuthResult", "AuthService"]

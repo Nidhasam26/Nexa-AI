@@ -4,6 +4,19 @@ import {
   PayloadTooLargeError,
   readBoundedRequestBody,
 } from "@/lib/proxyBody";
+import {
+  DEFAULT_PROXY_API_TIMEOUT_MS,
+  DEFAULT_PROXY_CONNECT_TIMEOUT_MS,
+  DEFAULT_PROXY_TURN_TIMEOUT_MS,
+  classifyProxyRoute,
+  computeProxyDeadlines,
+  computeRemainingDeadlineMs,
+  createProxyPassThroughStream,
+  isAllowedApiNamespace,
+  parsePositiveIntEnv,
+  resolveProxyForwardedFor,
+  resolveProxyRequestId,
+} from "@/lib/proxyHelpers";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -20,7 +33,6 @@ const FORWARDED_REQUEST_HEADERS = [
   "sec-fetch-site",
   "user-agent",
   "x-csrf-token",
-  "x-request-id",
 ] as const;
 
 const FORWARDED_RESPONSE_HEADERS = [
@@ -40,6 +52,29 @@ function resolveUpstreamBaseUrl(): string {
     process.env.NEXT_PUBLIC_API_BASE_URL ||
     DEFAULT_UPSTREAM_API_BASE_URL;
   return raw.replace(/\/+$/, "");
+}
+
+function resolveTimeoutConfig() {
+  return {
+    connectTimeoutMs: parsePositiveIntEnv(
+      process.env.NEXA_PROXY_UPSTREAM_CONNECT_TIMEOUT_MS,
+      DEFAULT_PROXY_CONNECT_TIMEOUT_MS,
+      1_000,
+      120_000
+    ),
+    apiTimeoutMs: parsePositiveIntEnv(
+      process.env.NEXA_PROXY_API_TIMEOUT_MS,
+      DEFAULT_PROXY_API_TIMEOUT_MS,
+      1_000,
+      180_000
+    ),
+    turnTimeoutMs: parsePositiveIntEnv(
+      process.env.NEXA_PROXY_TURN_TIMEOUT_MS,
+      DEFAULT_PROXY_TURN_TIMEOUT_MS,
+      5_000,
+      300_000
+    ),
+  };
 }
 
 function validatePathSegments(segments: string[]): string[] | null {
@@ -63,16 +98,14 @@ function buildErrorResponse(
   status: number,
   code: string,
   message: string,
-  requestId: string | null,
+  requestId: string,
   details: Record<string, unknown> = {}
 ): Response {
   const headers = new Headers({
     "content-type": "application/json; charset=utf-8",
     "cache-control": "no-store",
+    "x-request-id": requestId,
   });
-  if (requestId) {
-    headers.set("x-request-id", requestId);
-  }
   return new Response(
     JSON.stringify({
       error: {
@@ -96,13 +129,22 @@ async function proxyRequest(
 ): Promise<Response> {
   const resolvedParams = await context.params;
   const segments = validatePathSegments(resolvedParams.path ?? []);
-  const requestId = request.headers.get("x-request-id");
+  const requestId = resolveProxyRequestId(request.headers.get("x-request-id"));
 
   if (!segments) {
     return buildErrorResponse(
       400,
       "invalid_api_path",
       "Requested API path is invalid.",
+      requestId
+    );
+  }
+
+  if (!isAllowedApiNamespace(segments[0])) {
+    return buildErrorResponse(
+      404,
+      "not_found",
+      "Requested API endpoint was not found.",
       requestId
     );
   }
@@ -118,6 +160,19 @@ async function proxyRequest(
     if (value !== null) {
       upstreamHeaders.set(headerName, value);
     }
+  }
+  upstreamHeaders.set("x-request-id", requestId);
+
+  // Only forward X-Forwarded-For when an outer trusted reverse proxy directly
+  // overwrites/constructs the chain from the real client TCP socket.
+  const trustIncomingXff =
+    process.env.NEXA_PROXY_TRUST_INCOMING_FORWARDED_FOR === "true";
+  const forwardedFor = resolveProxyForwardedFor(
+    request.headers.get("x-forwarded-for"),
+    trustIncomingXff
+  );
+  if (forwardedFor !== null) {
+    upstreamHeaders.set("x-forwarded-for", forwardedFor);
   }
 
   const method = request.method.toUpperCase();
@@ -157,6 +212,40 @@ async function proxyRequest(
     }
   }
 
+  const startedAt = Date.now();
+  const routeKind = classifyProxyRoute(method, segments);
+  const deadlinePlan = computeProxyDeadlines(
+    routeKind,
+    startedAt,
+    resolveTimeoutConfig()
+  );
+
+  const upstreamController = new AbortController();
+  let headerTimedOut = false;
+
+  const onClientAbort = () => {
+    if (!upstreamController.signal.aborted) {
+      upstreamController.abort();
+    }
+  };
+  if (request.signal.aborted) {
+    upstreamController.abort();
+  } else {
+    request.signal.addEventListener("abort", onClientAbort, { once: true });
+  }
+
+  const detachClientAbort = () => {
+    request.signal.removeEventListener("abort", onClientAbort);
+  };
+
+  // Stage A: Single header/connect timer started before upstream fetch.
+  const headerTimer = setTimeout(() => {
+    headerTimedOut = true;
+    if (!upstreamController.signal.aborted) {
+      upstreamController.abort();
+    }
+  }, deadlinePlan.headerWaitMs);
+
   let upstreamResponse: Response;
   try {
     upstreamResponse = await fetch(upstreamUrl, {
@@ -165,9 +254,19 @@ async function proxyRequest(
       body,
       redirect: "manual",
       cache: "no-store",
-      signal: request.signal,
+      signal: upstreamController.signal,
     });
   } catch (error) {
+    clearTimeout(headerTimer);
+    detachClientAbort();
+    if (headerTimedOut) {
+      return buildErrorResponse(
+        504,
+        "upstream_timeout",
+        "Backend API timed out before responding.",
+        requestId
+      );
+    }
     if (
       error instanceof Error &&
       (error.name === "AbortError" || request.signal.aborted)
@@ -181,6 +280,32 @@ async function proxyRequest(
       requestId
     );
   }
+  clearTimeout(headerTimer);
+
+  const contentType = upstreamResponse.headers.get("content-type") ?? "";
+  const isSseResponse = contentType.includes("text/event-stream");
+
+  // Stage A (edge): If non-SSE absolute deadline expired right at header arrival,
+  // still return HTTP 504 cleanly before sending downstream headers.
+  let bodyRemainingMs: number | null = null;
+  if (!isSseResponse) {
+    bodyRemainingMs = computeRemainingDeadlineMs(deadlinePlan.nonSseDeadlineAt);
+    if (bodyRemainingMs <= 0) {
+      if (!upstreamController.signal.aborted) {
+        upstreamController.abort();
+      }
+      if (upstreamResponse.body) {
+        void upstreamResponse.body.cancel().catch(() => undefined);
+      }
+      detachClientAbort();
+      return buildErrorResponse(
+        504,
+        "upstream_timeout",
+        "Backend API timed out before responding.",
+        requestId
+      );
+    }
+  }
 
   const responseHeaders = new Headers();
   for (const headerName of FORWARDED_RESPONSE_HEADERS) {
@@ -189,9 +314,11 @@ async function proxyRequest(
       responseHeaders.set(headerName, value);
     }
   }
+  if (!responseHeaders.has("x-request-id")) {
+    responseHeaders.set("x-request-id", requestId);
+  }
 
-  const contentType = upstreamResponse.headers.get("content-type") ?? "";
-  if (contentType.includes("text/event-stream")) {
+  if (isSseResponse) {
     responseHeaders.set("cache-control", "no-cache, no-store, no-transform");
     responseHeaders.set("x-accel-buffering", "no");
   }
@@ -204,14 +331,43 @@ async function proxyRequest(
     responseHeaders.append("set-cookie", cookieHeader);
   }
 
-  if (upstreamResponse.status === 204 || upstreamResponse.status === 304) {
+  if (
+    upstreamResponse.status === 204 ||
+    upstreamResponse.status === 304 ||
+    !upstreamResponse.body
+  ) {
+    detachClientAbort();
     return new Response(null, {
       status: upstreamResponse.status,
       headers: responseHeaders,
     });
   }
 
-  return new Response(upstreamResponse.body, {
+  // Stage B: Unbuffered pass-through stream.
+  // - SSE (`bodyRemainingMs === null`): no body timer; full abort/cancel propagation.
+  // - Ordinary API & non-streaming turns: remaining absolute deadline only; on expiry
+  //   aborts upstream, errors downstream stream, cleans resources, and logs sanitized event.
+  const namespace = segments[0];
+  const passThroughBody = createProxyPassThroughStream({
+    upstreamBody: upstreamResponse.body,
+    upstreamController,
+    bodyRemainingMs,
+    startedAt,
+    onCleanup: detachClientAbort,
+    onBodyTimeout: (elapsedMs) => {
+      console.warn(
+        JSON.stringify({
+          event: "proxy_response_body_timeout",
+          method,
+          namespace,
+          request_id: requestId,
+          elapsed_ms: elapsedMs,
+        })
+      );
+    },
+  });
+
+  return new Response(passThroughBody, {
     status: upstreamResponse.status,
     headers: responseHeaders,
   });
@@ -225,13 +381,6 @@ export async function GET(
 }
 
 export async function POST(
-  request: NextRequest,
-  context: RouteContext
-): Promise<Response> {
-  return proxyRequest(request, context);
-}
-
-export async function PUT(
   request: NextRequest,
   context: RouteContext
 ): Promise<Response> {

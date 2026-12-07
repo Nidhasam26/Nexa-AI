@@ -16,11 +16,13 @@ _SENSITIVE_KEY_MARKERS: tuple[str, ...] = (
     "password",
     "passwd",
     "token",
+    "csrf",
     "api_key",
     "api-key",
     "apikey",
     "authorization",
     "cookie",
+    "set-cookie",
     "credential",
     "private_key",
     "database_url",
@@ -30,10 +32,19 @@ _SENSITIVE_KEY_MARKERS: tuple[str, ...] = (
 _URL_CREDENTIALS_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)([^/\s@:]+:[^/\s@]+)@")
 # Redacts Bearer / Basic tokens in free-form strings
 _AUTH_HEADER_RE = re.compile(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+")
+# Redacts bare JWT tokens (header.payload.signature) even without a Bearer prefix
+_BARE_JWT_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])"
+    r"eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"
+    r"(?![A-Za-z0-9_-])"
+)
+# Redacts full Cookie / Set-Cookie header lines
+_COOKIE_HEADER_RE = re.compile(r"(?i)\b((?:Set-)?Cookie)(\s*:\s*)([^\r\n]+)")
 # Redacts inline key=value or key: value secret assignments in messages/query strings/tracebacks
 _INLINE_SECRET_RE = re.compile(
     r"(?i)\b(password|passwd|secret|secret_key|api_key|api-key|x-goog-api-key|apikey"
-    r"|token|access_token|refresh_token)"
+    r"|token|access_token|refresh_token|csrf_token|x-csrf-token"
+    r"|nexa_refresh_token|nexa_csrf_token)"
     r"(\s*[=:]\s*)([^\s&'\",;)}\]]+)"
 )
 
@@ -45,9 +56,11 @@ def is_sensitive_key(key: str) -> bool:
 
 
 def redact_string(text: str) -> str:
-    """Scrub embedded URL credentials, authorization tokens, and inline secrets from text."""
+    """Scrub embedded URL credentials, JWTs, cookies, auth headers, and inline secrets."""
     scrubbed = _URL_CREDENTIALS_RE.sub(rf"\1{REDACTED}@", text)
     scrubbed = _AUTH_HEADER_RE.sub(rf"\1 {REDACTED}", scrubbed)
+    scrubbed = _BARE_JWT_RE.sub(REDACTED, scrubbed)
+    scrubbed = _COOKIE_HEADER_RE.sub(rf"\1\2{REDACTED}", scrubbed)
     return _INLINE_SECRET_RE.sub(rf"\1\2{REDACTED}", scrubbed)
 
 

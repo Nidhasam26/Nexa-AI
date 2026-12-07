@@ -88,13 +88,55 @@ class ConsoleLogFormatter(logging.Formatter):
         return base
 
 
+UVICORN_LOGGER_NAMES: tuple[str, ...] = (
+    "uvicorn",
+    "uvicorn.error",
+    "uvicorn.access",
+)
+
+
+def _add_filter_once(target: logging.Filterer, log_filter: logging.Filter) -> None:
+    """Attach ``log_filter`` to ``target`` unless an equivalent filter is already attached."""
+    for existing in target.filters:
+        if existing is log_filter or type(existing) is type(log_filter):
+            return
+    target.addFilter(log_filter)
+
+
+def attach_filters_to_uvicorn_loggers(
+    filters: Sequence[logging.Filter],
+    *,
+    formatter: logging.Formatter | None = None,
+) -> None:
+    """Attach filters directly onto all emitting Uvicorn handlers so secrets are redacted.
+
+    Python's ``logging`` does not invoke parent-logger filters on child records,
+    and Uvicorn commonly attaches its own ``StreamHandler`` instances with
+    ``propagate=False``. Attaching ``filters`` directly to every emitting handler
+    on ``uvicorn``, ``uvicorn.error``, and ``uvicorn.access`` guarantees redaction
+    on every emitted Uvicorn log line.
+    """
+    for logger_name in UVICORN_LOGGER_NAMES:
+        uv_logger = logging.getLogger(logger_name)
+        if uv_logger.handlers:
+            for uv_handler in uv_logger.handlers:
+                for log_filter in filters:
+                    _add_filter_once(uv_handler, log_filter)
+                if formatter is not None:
+                    uv_handler.setFormatter(formatter)
+        else:
+            uv_logger.propagate = True
+            for log_filter in filters:
+                _add_filter_once(uv_logger, log_filter)
+
+
 def configure_logging(
     *,
     level: str = "INFO",
     log_format: str = "json",
     filters: Sequence[logging.Filter] = (),
 ) -> None:
-    """Configure root application logging handlers, formatters, and optional filters."""
+    """Configure root and Uvicorn logging handlers, formatters, and optional filters."""
     root_logger = logging.getLogger()
     root_logger.setLevel(level.upper())
 
@@ -108,3 +150,6 @@ def configure_logging(
 
     root_logger.handlers.clear()
     root_logger.addHandler(handler)
+
+    if filters:
+        attach_filters_to_uvicorn_loggers(filters, formatter=formatter)

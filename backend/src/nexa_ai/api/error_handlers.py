@@ -10,7 +10,7 @@ from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from nexa_ai.core.exceptions import NexaError
+from nexa_ai.core.exceptions import NexaError, RateLimitError
 
 logger = logging.getLogger("nexa_ai.api.errors")
 
@@ -57,7 +57,11 @@ def register_exception_handlers(app: FastAPI) -> None:
                 "path": request.url.path,
             },
         )
-        headers = {"WWW-Authenticate": "Bearer"} if exc.status_code == 401 else None
+        headers: dict[str, str] | None = None
+        if exc.status_code == 401:
+            headers = {"WWW-Authenticate": "Bearer"}
+        elif isinstance(exc, RateLimitError) and exc.retry_after_seconds is not None:
+            headers = {"Retry-After": str(max(1, exc.retry_after_seconds))}
         return JSONResponse(
             status_code=exc.status_code,
             headers=headers,

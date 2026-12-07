@@ -19,6 +19,7 @@ from nexa_ai.communication.services import (
 from nexa_ai.core.exceptions import (
     ConflictError,
     NexaError,
+    RateLimitError,
     ServiceUnavailableError,
     ValidationError,
 )
@@ -124,13 +125,28 @@ class ActiveTurnGuard:
         ``messages``.
     """
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        max_concurrent_turns_per_user: int = 2,
+        max_concurrent_turns_global: int = 20,
+    ) -> None:
+        if max_concurrent_turns_per_user < 1:
+            raise ValueError("max_concurrent_turns_per_user must be >= 1.")
+        if max_concurrent_turns_global < 1:
+            raise ValueError("max_concurrent_turns_global must be >= 1.")
+        self._max_per_user = max_concurrent_turns_per_user
+        self._max_global = max_concurrent_turns_global
         self._active: dict[tuple[uuid.UUID, uuid.UUID], ActiveTurnHandle] = {}
 
     @property
     def active_count(self) -> int:
         """Return the number of currently active in-process turns."""
         return len(self._active)
+
+    def active_count_for_user(self, owner_id: uuid.UUID) -> int:
+        """Return the number of active in-process turns currently held by ``owner_id``."""
+        return sum(1 for (uid, _) in self._active if uid == owner_id)
 
     def is_active(
         self,
@@ -148,12 +164,25 @@ class ActiveTurnGuard:
         owner_id: uuid.UUID,
         conversation_id: uuid.UUID,
     ) -> ActiveTurnHandle:
-        """Mark ``(owner_id, conversation_id)`` active or raise ``ConflictError``."""
+        """Mark ``(owner_id, conversation_id)`` active or raise 409/429."""
         key = (owner_id, conversation_id)
         if key in self._active:
             raise ConflictError(
                 "A turn is already in progress for this conversation.",
                 details={"conversation_id": str(conversation_id)},
+            )
+        if self.active_count_for_user(owner_id) >= self._max_per_user:
+            raise RateLimitError(
+                "Maximum concurrent active turns reached for your account.",
+                error_code="concurrent_turn_limit_exceeded",
+                retry_after_seconds=5,
+                details={"max_concurrent_turns_per_user": self._max_per_user},
+            )
+        if len(self._active) >= self._max_global:
+            raise RateLimitError(
+                "AI turn capacity is temporarily saturated. Please retry shortly.",
+                error_code="global_turn_capacity_exceeded",
+                retry_after_seconds=5,
             )
         handle = ActiveTurnHandle(owner_id=owner_id, conversation_id=conversation_id)
         self._active[key] = handle

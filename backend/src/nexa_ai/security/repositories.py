@@ -8,7 +8,8 @@ import uuid
 from datetime import datetime
 from typing import Any, cast
 
-from sqlalchemy import CursorResult, literal, select, update
+from sqlalchemy import CursorResult, and_, delete, literal, or_, select, update
+from sqlalchemy.orm import aliased
 
 from nexa_ai.core.repository import BaseRepository, Page, PageRequest
 from nexa_ai.security.models import AuthCredential, AuthSession, User, UserStatus
@@ -148,6 +149,78 @@ class AuthSessionRepository(BaseRepository[AuthSession, uuid.UUID]):
             AuthSession.expires_at > now,
         )
         return self._execute_count(stmt)
+
+    def list_active_for_user_oldest_first(
+        self,
+        user_id: uuid.UUID,
+        *,
+        now: datetime,
+    ) -> list[AuthSession]:
+        """Return active (unrevoked, unexpired) sessions for ``user_id`` oldest first."""
+        stmt = (
+            self._base_select()
+            .where(
+                AuthSession.user_id == user_id,
+                AuthSession.revoked_at.is_(None),
+                AuthSession.expires_at > now,
+            )
+            .order_by(AuthSession.created_at.asc(), AuthSession.id.asc())
+        )
+        return list(self._session.execute(stmt).scalars().all())
+
+    def prune_stale_sessions(
+        self,
+        *,
+        now: datetime,
+        cutoff: datetime,
+        batch_size: int = 500,
+        user_id: uuid.UUID | None = None,
+    ) -> int:
+        """Delete bounded stale rows while preserving every family with an active session.
+
+        Invariant:
+            Never delete any ``AuthSession`` row whose ``family_id`` still has
+            an active, unexpired session (``revoked_at IS NULL AND expires_at > now``),
+            regardless of whether the individual row is expired or revoked. This
+            guarantees historical rotated tokens stay available for family-wide
+            reuse detection for the entire lifetime of the active family.
+        """
+        if batch_size < 1:
+            return 0
+
+        active_alias = aliased(AuthSession)
+        active_family_exists = (
+            select(literal(1))
+            .where(
+                active_alias.family_id == AuthSession.family_id,
+                active_alias.revoked_at.is_(None),
+                active_alias.expires_at > now,
+            )
+            .exists()
+        )
+
+        conditions = [
+            or_(
+                AuthSession.expires_at <= cutoff,
+                and_(
+                    AuthSession.revoked_at.is_not(None),
+                    AuthSession.revoked_at <= cutoff,
+                ),
+            ),
+            ~active_family_exists,
+        ]
+        if user_id is not None:
+            conditions.append(AuthSession.user_id == user_id)
+
+        stale_ids_subquery = (
+            select(AuthSession.id)
+            .where(*conditions)
+            .order_by(AuthSession.created_at.asc(), AuthSession.id.asc())
+            .limit(batch_size)
+        )
+        stmt = delete(AuthSession).where(AuthSession.id.in_(stale_ids_subquery))
+        result = cast(CursorResult[Any], self._session.execute(stmt))
+        return int(result.rowcount or 0)
 
 
 __all__ = ["AuthCredentialRepository", "AuthSessionRepository", "UserRepository"]

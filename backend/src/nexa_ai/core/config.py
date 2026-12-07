@@ -60,6 +60,121 @@ class Settings(BaseSettings):
         default=False,
         description="Trust X-Forwarded-Proto header for HTTPS detection behind a TLS proxy.",
     )
+    security_trusted_proxies: str = Field(
+        default="",
+        description=(
+            "Comma-separated list of trusted proxy IPs/CIDRs permitted to supply "
+            "X-Forwarded-For. Empty disables X-Forwarded-For parsing completely."
+        ),
+    )
+    security_shared_bff_proxies: str = Field(
+        default="",
+        description=(
+            "Comma-separated list of shared BFF proxy IPs/CIDRs (e.g. 127.0.0.1,::1) "
+            "used when running without an outer reverse proxy so aggregate BFF limits "
+            "apply instead of restrictive single-browser IP caps."
+        ),
+    )
+    rate_limit_enabled: bool = Field(
+        default=True,
+        description="Enable in-process sliding-window application rate limiting.",
+    )
+    rate_limit_login_account_requests: int = Field(
+        default=10,
+        ge=1,
+        le=1000,
+        description="Maximum login attempts per normalized email hash per window.",
+    )
+    rate_limit_login_ip_requests: int = Field(
+        default=30,
+        ge=1,
+        le=5000,
+        description="Maximum login attempts per individual client IP per window.",
+    )
+    rate_limit_shared_bff_login_requests: int = Field(
+        default=120,
+        ge=1,
+        le=10_000,
+        description="Aggregate login safety ceiling per shared BFF proxy peer per window.",
+    )
+    rate_limit_login_window_seconds: int = Field(
+        default=60,
+        ge=10,
+        le=3600,
+        description="Sliding window duration in seconds for /api/v1/auth/login.",
+    )
+    rate_limit_register_account_requests: int = Field(
+        default=5,
+        ge=1,
+        le=500,
+        description="Maximum registration attempts per normalized email hash per window.",
+    )
+    rate_limit_register_ip_requests: int = Field(
+        default=10,
+        ge=1,
+        le=500,
+        description="Maximum registration attempts per individual client IP per window.",
+    )
+    rate_limit_shared_bff_register_requests: int = Field(
+        default=60,
+        ge=1,
+        le=5000,
+        description="Aggregate registration safety ceiling per shared BFF proxy peer per window.",
+    )
+    rate_limit_register_window_seconds: int = Field(
+        default=300,
+        ge=10,
+        le=3600,
+        description="Sliding window duration in seconds for /api/v1/auth/register.",
+    )
+    rate_limit_refresh_family_requests: int = Field(
+        default=30,
+        ge=1,
+        le=1000,
+        description="Maximum valid refresh rotations per session family_id per window.",
+    )
+    rate_limit_refresh_ip_requests: int = Field(
+        default=60,
+        ge=1,
+        le=5000,
+        description="Maximum refresh calls per individual client IP per window.",
+    )
+    rate_limit_shared_bff_refresh_requests: int = Field(
+        default=300,
+        ge=1,
+        le=10_000,
+        description="Aggregate refresh safety ceiling per shared BFF proxy peer per window.",
+    )
+    rate_limit_refresh_window_seconds: int = Field(
+        default=60,
+        ge=10,
+        le=3600,
+        description="Sliding window duration in seconds for /api/v1/auth/refresh.",
+    )
+    rate_limit_turns_requests: int = Field(
+        default=20,
+        ge=1,
+        le=1000,
+        description="Maximum AI turn requests (streaming + non-streaming) per user per window.",
+    )
+    rate_limit_turns_window_seconds: int = Field(
+        default=60,
+        ge=10,
+        le=3600,
+        description="Sliding window duration in seconds for AI turn endpoints.",
+    )
+    rate_limit_max_keys: int = Field(
+        default=10_000,
+        ge=100,
+        le=100_000,
+        description="Maximum tracked in-memory rate-limit bucket keys (fail-closed ceiling).",
+    )
+    rate_limit_max_total_entries: int = Field(
+        default=200_000,
+        ge=1_000,
+        le=2_000_000,
+        description="Maximum total stored timestamps across all in-memory rate-limit buckets.",
+    )
     docs_enabled: bool | None = Field(
         default=None,
         description=(
@@ -151,6 +266,21 @@ class Settings(BaseSettings):
     auth_refresh_cookie_samesite: Literal["lax", "strict", "none"] = Field(
         default="lax",
         description="SameSite attribute for auth cookies.",
+    )
+    auth_max_active_sessions_per_user: int = Field(
+        default=10,
+        ge=1,
+        le=100,
+        description="Maximum simultaneous active refresh sessions per user.",
+    )
+    auth_session_prune_retention_seconds: int = Field(
+        default=86_400,
+        ge=0,
+        le=2_592_000,
+        description=(
+            "Retention grace period in seconds before pruning expired or dead-family "
+            "auth_sessions rows."
+        ),
     )
     database_url: SecretStr | None = Field(
         default=None,
@@ -247,6 +377,18 @@ class Settings(BaseSettings):
         le=8192,
         description="Default and upper cap for model max_output_tokens per inference turn.",
     )
+    inference_max_concurrent_turns_per_user: int = Field(
+        default=2,
+        ge=1,
+        le=50,
+        description="Maximum simultaneous active AI turns per user across conversations.",
+    )
+    inference_max_concurrent_turns_global: int = Field(
+        default=20,
+        ge=1,
+        le=500,
+        description="Global in-process maximum simultaneous active AI turns across all users.",
+    )
     inference_system_prompt: str | None = Field(
         default=None,
         max_length=8192,
@@ -272,6 +414,24 @@ class Settings(BaseSettings):
     def allowed_host_list(self) -> list[str]:
         """Return parsed, non-empty trusted host entries."""
         return [host.strip() for host in self.allowed_hosts.split(",") if host.strip()]
+
+    @property
+    def trusted_proxy_list(self) -> list[str]:
+        """Return parsed, non-empty trusted proxy IP/CIDR entries."""
+        return [
+            entry.strip()
+            for entry in self.security_trusted_proxies.split(",")
+            if entry.strip()
+        ]
+
+    @property
+    def shared_bff_proxy_list(self) -> list[str]:
+        """Return parsed, non-empty shared BFF proxy IP/CIDR entries."""
+        return [
+            entry.strip()
+            for entry in self.security_shared_bff_proxies.split(",")
+            if entry.strip()
+        ]
 
     @property
     def is_docs_enabled(self) -> bool:

@@ -6,7 +6,9 @@ from nexa_ai.api.dependencies import (
     ActorContext,
     get_actor_context,
     get_auth_service,
+    get_rate_limiter,
     get_settings_dep,
+    resolve_request_client_ip,
     run_async_db_call,
     verify_refresh_csrf,
 )
@@ -19,15 +21,15 @@ from nexa_ai.api.v1.schemas import (
 )
 from nexa_ai.core.config import Settings
 from nexa_ai.core.exceptions import AuthenticationError
-from nexa_ai.security import AuthService, generate_opaque_token
+from nexa_ai.security import (
+    AuthService,
+    InMemoryRateLimiter,
+    RateLimitPolicy,
+    generate_opaque_token,
+    hash_rate_limit_identifier,
+)
 
 router = APIRouter(prefix="/auth", tags=["auth"])
-
-
-def _client_ip(request: Request) -> str | None:
-    if request.client is None:
-        return None
-    return request.client.host
 
 
 def _set_auth_cookies(
@@ -94,15 +96,41 @@ async def register(
     response: Response,
     settings: Settings = Depends(get_settings_dep),  # noqa: B008
     auth_service: AuthService = Depends(get_auth_service),  # noqa: B008
+    rate_limiter: InMemoryRateLimiter = Depends(get_rate_limiter),  # noqa: B008
 ) -> AuthTokenResponse:
     """Create a new user account with password credentials and issue initial tokens."""
+    client = resolve_request_client_ip(request)
+    acct_hash = hash_rate_limit_identifier(payload.email.strip().lower())
+    window = float(settings.rate_limit_register_window_seconds)
+    ip_key = f"register:bff:{client.ip}" if client.is_shared_proxy else f"register:ip:{client.ip}"
+    ip_limit = (
+        settings.rate_limit_shared_bff_register_requests
+        if client.is_shared_proxy
+        else settings.rate_limit_register_ip_requests
+    )
+    rate_limiter.check_many(
+        (
+            (
+                f"register:acct:{acct_hash}",
+                RateLimitPolicy(
+                    max_requests=settings.rate_limit_register_account_requests,
+                    window_seconds=window,
+                ),
+            ),
+            (
+                ip_key,
+                RateLimitPolicy(max_requests=ip_limit, window_seconds=window),
+            ),
+        )
+    )
+
     result = await run_async_db_call(
         auth_service.register(
             email=payload.email,
             display_name=payload.display_name,
             password=payload.password,
             user_agent=request.headers.get("user-agent"),
-            ip_address=_client_ip(request),
+            ip_address=client.ip,
         )
     )
     _set_auth_cookies(response, refresh_token=result.refresh_token, settings=settings)
@@ -124,14 +152,40 @@ async def login(
     response: Response,
     settings: Settings = Depends(get_settings_dep),  # noqa: B008
     auth_service: AuthService = Depends(get_auth_service),  # noqa: B008
+    rate_limiter: InMemoryRateLimiter = Depends(get_rate_limiter),  # noqa: B008
 ) -> AuthTokenResponse:
     """Verify credentials and issue a signed JWT access token + HttpOnly refresh cookie."""
+    client = resolve_request_client_ip(request)
+    acct_hash = hash_rate_limit_identifier(payload.email.strip().lower())
+    window = float(settings.rate_limit_login_window_seconds)
+    ip_key = f"login:bff:{client.ip}" if client.is_shared_proxy else f"login:ip:{client.ip}"
+    ip_limit = (
+        settings.rate_limit_shared_bff_login_requests
+        if client.is_shared_proxy
+        else settings.rate_limit_login_ip_requests
+    )
+    rate_limiter.check_many(
+        (
+            (
+                f"login:acct:{acct_hash}",
+                RateLimitPolicy(
+                    max_requests=settings.rate_limit_login_account_requests,
+                    window_seconds=window,
+                ),
+            ),
+            (
+                ip_key,
+                RateLimitPolicy(max_requests=ip_limit, window_seconds=window),
+            ),
+        )
+    )
+
     result = await run_async_db_call(
         auth_service.login(
             email=payload.email,
             password=payload.password,
             user_agent=request.headers.get("user-agent"),
-            ip_address=_client_ip(request),
+            ip_address=client.ip,
         )
     )
     _set_auth_cookies(response, refresh_token=result.refresh_token, settings=settings)
@@ -153,8 +207,22 @@ async def refresh_session(
     response: Response,
     settings: Settings = Depends(get_settings_dep),  # noqa: B008
     auth_service: AuthService = Depends(get_auth_service),  # noqa: B008
+    rate_limiter: InMemoryRateLimiter = Depends(get_rate_limiter),  # noqa: B008
 ) -> AuthTokenResponse:
     """Atomically rotate the HttpOnly refresh token with reuse detection."""
+    client = resolve_request_client_ip(request)
+    window = float(settings.rate_limit_refresh_window_seconds)
+    ip_key = f"refresh:bff:{client.ip}" if client.is_shared_proxy else f"refresh:ip:{client.ip}"
+    ip_limit = (
+        settings.rate_limit_shared_bff_refresh_requests
+        if client.is_shared_proxy
+        else settings.rate_limit_refresh_ip_requests
+    )
+    rate_limiter.check(
+        ip_key,
+        RateLimitPolicy(max_requests=ip_limit, window_seconds=window),
+    )
+
     raw_refresh = request.cookies.get(settings.auth_refresh_cookie_name)
     if not raw_refresh:
         raise AuthenticationError("Refresh token cookie is missing.")
@@ -163,7 +231,7 @@ async def refresh_session(
         auth_service.refresh(
             raw_refresh_token=raw_refresh,
             user_agent=request.headers.get("user-agent"),
-            ip_address=_client_ip(request),
+            ip_address=client.ip,
         )
     )
     _set_auth_cookies(response, refresh_token=result.refresh_token, settings=settings)

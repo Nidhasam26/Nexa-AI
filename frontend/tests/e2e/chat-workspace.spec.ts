@@ -671,4 +671,94 @@ test.describe("Phase 2.4 Chat Workspace & Streaming Integration", () => {
     await page.unroute("**/api/v1/conversations/*");
     expect(pageErrors).toEqual([]);
   });
+
+  test("Phase 2.5a production security: CSP without unsafe-eval, zero CSP violations, no plain-HTTP HSTS, proxy allowlist & method guards", async ({
+    page,
+    request,
+  }) => {
+    const cspViolations: string[] = [];
+    const cspConsoleErrors: string[] = [];
+
+    await page.addInitScript(() => {
+      window.addEventListener("securitypolicyviolation", (event) => {
+        const list =
+          (window as unknown as { __nexaCspViolations?: string[] })
+            .__nexaCspViolations ?? [];
+        list.push(
+          `${event.effectiveDirective}:${event.blockedURI || "inline"}`
+        );
+        (window as unknown as { __nexaCspViolations?: string[] })
+          .__nexaCspViolations = list;
+      });
+    });
+
+    page.on("console", (msg) => {
+      if (
+        msg.type() === "error" &&
+        /content security policy|csp/i.test(msg.text())
+      ) {
+        cspConsoleErrors.push(msg.text());
+      }
+    });
+
+    // 1. Verify production CSP (no 'unsafe-eval') and absent HSTS over plain HTTP across routes.
+    for (const routePath of ["/", "/login", "/chat", "/admin"]) {
+      const resp = await page.goto(routePath, { waitUntil: "domcontentloaded" });
+      expect(resp).not.toBeNull();
+      const headers = resp!.headers();
+      const csp = headers["content-security-policy"] ?? "";
+      expect(csp).toContain("default-src 'self'");
+      expect(csp).toContain("object-src 'none'");
+      expect(csp).toContain("frame-ancestors 'none'");
+      expect(csp).not.toContain("'unsafe-eval'");
+      expect(headers["strict-transport-security"]).toBeUndefined();
+
+      const pageViolations = await page.evaluate(
+        () =>
+          (window as unknown as { __nexaCspViolations?: string[] })
+            .__nexaCspViolations ?? []
+      );
+      cspViolations.push(...pageViolations);
+    }
+
+    // 2. Verify live registration + SSE streaming run cleanly under production CSP.
+    const email = uniqueEmail("phase25a_sec");
+    const password = "Phase25a-Security-2026!";
+    await page.goto("/login");
+    await page.getByRole("tab", { name: "Create account" }).click();
+    await page.getByLabel("Display name").fill("Phase 2.5a Auditor");
+    await page.getByLabel("Email address").fill(email);
+    await page.getByLabel("Password").fill(password);
+    await page.getByRole("button", { name: "Create account" }).click();
+    await expect(page).toHaveURL(/\/chat$/);
+
+    await page.getByLabel("Message Nexa-AI").fill("Verify production CSP streaming");
+    await page.getByRole("button", { name: "Send message" }).click();
+    await expect(
+      page.getByTestId("message-bubble-assistant").last()
+    ).toContainText("Verify production CSP streaming");
+
+    const finalViolations = await page.evaluate(
+      () =>
+        (window as unknown as { __nexaCspViolations?: string[] })
+          .__nexaCspViolations ?? []
+    );
+    cspViolations.push(...finalViolations);
+    expect(cspViolations).toEqual([]);
+    expect(cspConsoleErrors).toEqual([]);
+
+    // 3. Verify proxy namespace allowlist (404), removed PUT method (405), and X-Request-ID echo.
+    const unknownResp = await request.get("/api/v1/unknown/resource");
+    expect(unknownResp.status()).toBe(404);
+    expect(unknownResp.headers()["x-request-id"]).toBeTruthy();
+
+    const putResp = await request.put("/api/v1/health");
+    expect(putResp.status()).toBe(405);
+
+    const healthResp = await request.get("/api/v1/health", {
+      headers: { "X-Request-ID": "req-p25a-e2e-check" },
+    });
+    expect(healthResp.status()).toBe(200);
+    expect(healthResp.headers()["x-request-id"]).toBe("req-p25a-e2e-check");
+  });
 });

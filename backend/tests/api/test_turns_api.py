@@ -41,6 +41,7 @@ async def _open_turns_app(
     inference_provider_setting: str = "mock",
     max_output_tokens: int = 512,
     system_prompt: str | None = "You are Nexa-AI.",
+    **settings_overrides: Any,
 ) -> AsyncIterator[tuple[FastAPI, httpx.AsyncClient]]:
     db_file = tmp_path / f"phase22_turns_api_{uuid.uuid4().hex[:8]}.db"
     settings = Settings(
@@ -54,6 +55,7 @@ async def _open_turns_app(
         inference_provider=inference_provider_setting,  # type: ignore[arg-type]
         inference_max_output_tokens=max_output_tokens,
         inference_system_prompt=system_prompt,
+        **settings_overrides,
     )
     app = create_app(settings=settings)
     engine = app.state.db_manager.get_engine()
@@ -354,3 +356,150 @@ def test_communication_module_has_no_dependency_on_inference() -> None:
         source = py_file.read_text(encoding="utf-8")
         assert "nexa_ai.inference" not in source
         assert "from ..inference" not in source
+
+
+async def test_turns_rate_limit_and_concurrency_caps_preserve_upstream_503(
+    tmp_path: Path,
+) -> None:
+    # 1. Per-user sliding-window turn rate limit -> 429 + Retry-After before DB writes.
+    async with _open_turns_app(
+        tmp_path,
+        rate_limit_turns_requests=2,
+        rate_limit_turns_window_seconds=60,
+    ) as (_, client):
+        _, headers = await _register(
+            client,
+            email="turn-rl@example.com",
+            display_name="Turn RL",
+        )
+        cid = (
+            await client.post(
+                "/api/v1/conversations",
+                json={"title": "Turn RL Thread"},
+                headers=headers,
+            )
+        ).json()["id"]
+
+        for i in range(2):
+            ok = await client.post(
+                f"/api/v1/conversations/{cid}/turns",
+                json={"content": f"Turn {i}"},
+                headers=headers,
+            )
+            assert ok.status_code == 201
+
+        throttled = await client.post(
+            f"/api/v1/conversations/{cid}/turns",
+            json={"content": "Turn 3 should be rate-limited"},
+            headers=headers,
+        )
+        assert throttled.status_code == 429
+        assert int(throttled.headers["Retry-After"]) >= 1
+        assert throttled.json()["error"]["code"] == "rate_limited"
+        # No 3rd user message written when throttled at route boundary.
+        msgs = (await client.get(f"/api/v1/conversations/{cid}/messages", headers=headers)).json()
+        assert msgs["total"] == 4
+
+    # 2. Per-user and global concurrent turn caps -> 429 + Retry-After: 5; same-convo stays 409.
+    async with _open_turns_app(
+        tmp_path,
+        inference_max_concurrent_turns_per_user=1,
+        inference_max_concurrent_turns_global=2,
+        rate_limit_turns_requests=50,
+    ) as (app, client):
+        _, alice_headers = await _register(client, email="cap-a@example.com", display_name="A")
+        _, bob_headers = await _register(client, email="cap-b@example.com", display_name="B")
+        _, charlie_headers = await _register(client, email="cap-c@example.com", display_name="C")
+
+        a1 = (
+            await client.post(
+                "/api/v1/conversations", json={"title": "A1"}, headers=alice_headers
+            )
+        ).json()["id"]
+        a2 = (
+            await client.post(
+                "/api/v1/conversations", json={"title": "A2"}, headers=alice_headers
+            )
+        ).json()["id"]
+        b1 = (
+            await client.post(
+                "/api/v1/conversations", json={"title": "B1"}, headers=bob_headers
+            )
+        ).json()["id"]
+        c1 = (
+            await client.post(
+                "/api/v1/conversations", json={"title": "C1"}, headers=charlie_headers
+            )
+        ).json()["id"]
+
+        entered_count = 0
+        two_entered = asyncio.Event()
+        first_entered = asyncio.Event()
+        release = asyncio.Event()
+
+        class _GatedProvider(MockInferenceProvider):
+            async def generate(self, request: InferenceRequest) -> Any:
+                nonlocal entered_count
+                entered_count += 1
+                first_entered.set()
+                if entered_count >= 2:
+                    two_entered.set()
+                await release.wait()
+                return await super().generate(request)
+
+        app.state.inference_provider = _GatedProvider()
+
+        t_a1 = asyncio.create_task(
+            client.post(
+                f"/api/v1/conversations/{a1}/turns",
+                json={"content": "Alice 1"},
+                headers=alice_headers,
+            )
+        )
+        await first_entered.wait()
+
+        # Alice's 2nd conversation hits per-user cap (1) -> 429 + Retry-After: 5.
+        user_cap = await client.post(
+            f"/api/v1/conversations/{a2}/turns",
+            json={"content": "Alice 2"},
+            headers=alice_headers,
+        )
+        assert user_cap.status_code == 429
+        assert user_cap.headers["Retry-After"] == "5"
+        assert user_cap.json()["error"]["code"] == "concurrent_turn_limit_exceeded"
+
+        # Bob occupies the 2nd global slot.
+        t_b1 = asyncio.create_task(
+            client.post(
+                f"/api/v1/conversations/{b1}/turns",
+                json={"content": "Bob 1"},
+                headers=bob_headers,
+            )
+        )
+        await two_entered.wait()
+
+        # Charlie hits global cap (2) -> 429 + Retry-After: 5.
+        global_cap = await client.post(
+            f"/api/v1/conversations/{c1}/turns",
+            json={"content": "Charlie 1"},
+            headers=charlie_headers,
+        )
+        assert global_cap.status_code == 429
+        assert global_cap.headers["Retry-After"] == "5"
+
+        release.set()
+        assert (await t_a1).status_code == 201
+        assert (await t_b1).status_code == 201
+        assert app.state.active_turn_guard.active_count == 0
+
+        # Upstream Gemini rate limit still maps to 503 (never confused with local 429).
+        upstream_rl = MockInferenceProvider()
+        upstream_rl.set_failure_mode("rate_limit")
+        app.state.inference_provider = upstream_rl
+        resp_503 = await client.post(
+            f"/api/v1/conversations/{c1}/turns",
+            json={"content": "Upstream 429 check"},
+            headers=charlie_headers,
+        )
+        assert resp_503.status_code == 503
+        assert resp_503.json()["error"]["code"] == "inference_provider_rate_limited"

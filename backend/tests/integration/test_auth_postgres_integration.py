@@ -9,8 +9,10 @@ import time
 import uuid
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
 from typing import Any
 
+import httpx
 import pytest
 from pydantic import SecretStr
 from sqlalchemy import text
@@ -21,6 +23,7 @@ from nexa_ai.core.database import create_database_manager
 from nexa_ai.core.exceptions import AuthenticationError
 from nexa_ai.core.orm import utc_now
 from nexa_ai.core.unit_of_work import create_unit_of_work
+from nexa_ai.main import create_app
 from nexa_ai.security import (
     AuthService,
     AuthSessionRepository,
@@ -351,5 +354,251 @@ async def test_postgres_auth_http_lifecycle_suspend_delete_and_logout_all(
             new_uid = uuid.UUID(re_reg.json()["user"]["id"])
             created_user_ids.append(new_uid)
             assert new_uid != uid
+    finally:
+        _cleanup_postgres_users(live_postgres_settings, created_user_ids)
+
+
+async def test_postgres_family_safe_session_pruning_preserves_active_family_history(
+    live_postgres_settings: Settings,
+) -> None:
+    """Prove rotated historical tokens are never pruned while their family has an active session."""
+    manager = create_database_manager(live_postgres_settings)
+    token_service = TokenService(
+        signing_key=secrets.token_urlsafe(48),
+        access_token_ttl_seconds=300,
+        refresh_token_ttl_seconds=3600,
+    )
+    password_service = PasswordService(time_cost=1, memory_cost=8_192, parallelism=1)
+    auth_service = AuthService(
+        db_manager=manager,
+        token_service=token_service,
+        password_service=password_service,
+        session_prune_retention_seconds=3600,
+    )
+    created_user_ids: list[uuid.UUID] = []
+
+    try:
+        email = f"p25a-prune-{uuid.uuid4().hex[:10]}@example.com"
+        pw = "PG-Prune-Family-Integrity-2026!"
+        reg = await auth_service.register(
+            email=email,
+            display_name="Prune Integrity",
+            password=pw,
+        )
+        created_user_ids.append(reg.user.id)
+
+        # Active family F1: rotate S1 -> S2 so S1 is revoked and S2 is active.
+        s1_token = reg.refresh_token
+        s1_hash = token_service.hash_refresh_token(s1_token)
+        rot = await auth_service.refresh(raw_refresh_token=s1_token)
+        s2_token = rot.refresh_token
+        s2_hash = token_service.hash_refresh_token(s2_token)
+
+        # Separate dead family F2: login -> logout so no active sessions remain in F2.
+        dead_login = await auth_service.login(email=email, password=pw)
+        dead_hash = token_service.hash_refresh_token(dead_login.refresh_token)
+        await auth_service.logout(raw_refresh_token=dead_login.refresh_token)
+
+        # Backdate BOTH S1 (active family F1) and dead_login (dead family F2) 30 days into the past.
+        old_created = utc_now() - timedelta(days=31)
+        old_ts = utc_now() - timedelta(days=30)
+        with manager.get_engine().begin() as conn:
+            conn.execute(
+                text(
+                    "UPDATE auth_sessions "
+                    "SET created_at = :old_created, expires_at = :old_ts, revoked_at = :old_ts "
+                    "WHERE token_hash IN (:h1, :h2)"
+                ),
+                {
+                    "old_created": old_created,
+                    "old_ts": old_ts,
+                    "h1": s1_hash,
+                    "h2": dead_hash,
+                },
+            )
+
+        # Pruning MUST delete dead family F2 and RETAIN S1 in active family F1!
+        pruned_first = await auth_service.prune_expired_sessions()
+        assert pruned_first >= 1
+
+        with create_unit_of_work(manager) as uow:
+            repo = AuthSessionRepository(uow.session)
+            assert repo.get_by_token_hash(dead_hash) is None
+            assert repo.get_by_token_hash(s1_hash) is not None
+            assert repo.get_by_token_hash(s2_hash) is not None
+
+        # Replaying S1 MUST STILL detect reuse and revoke active session S2!
+        with pytest.raises(AuthenticationError):
+            await auth_service.refresh(raw_refresh_token=s1_token)
+        with pytest.raises(AuthenticationError):
+            await auth_service.refresh(raw_refresh_token=s2_token)
+
+        # Once F1 has zero active sessions and S2 is past retention, pruning removes both S1 and S2.
+        with manager.get_engine().begin() as conn:
+            conn.execute(
+                text(
+                    "UPDATE auth_sessions "
+                    "SET created_at = :old_created, expires_at = :old_ts, revoked_at = :old_ts "
+                    "WHERE token_hash = :h2"
+                ),
+                {"old_created": old_created, "old_ts": old_ts, "h2": s2_hash},
+            )
+        pruned_second = await auth_service.prune_expired_sessions()
+        assert pruned_second >= 2
+
+        with create_unit_of_work(manager) as uow:
+            repo = AuthSessionRepository(uow.session)
+            assert repo.get_by_token_hash(s1_hash) is None
+            assert repo.get_by_token_hash(s2_hash) is None
+    finally:
+        manager.dispose()
+        _cleanup_postgres_users(live_postgres_settings, created_user_ids)
+
+
+async def test_postgres_concurrent_logins_enforce_active_session_cap_without_deadlock(
+    live_postgres_settings: Settings,
+) -> None:
+    """Verify canonical users -> auth_sessions locking enforces session cap under concurrency."""
+    manager = create_database_manager(live_postgres_settings)
+    token_service = TokenService(
+        signing_key=secrets.token_urlsafe(48),
+        access_token_ttl_seconds=300,
+        refresh_token_ttl_seconds=3600,
+    )
+    password_service = PasswordService(time_cost=1, memory_cost=8_192, parallelism=1)
+    max_sessions = 3
+    auth_service = AuthService(
+        db_manager=manager,
+        token_service=token_service,
+        password_service=password_service,
+        max_active_sessions_per_user=max_sessions,
+    )
+    created_user_ids: list[uuid.UUID] = []
+
+    try:
+        email = f"p25a-cap-{uuid.uuid4().hex[:10]}@example.com"
+        pw = "PG-Concurrent-Session-Cap-2026!"
+        reg = await auth_service.register(
+            email=email,
+            display_name="PG Session Cap",
+            password=pw,
+        )
+        created_user_ids.append(reg.user.id)
+
+        worker_count = 6
+        barrier = threading.Barrier(worker_count)
+
+        def _concurrent_login() -> str:
+            worker_auth = AuthService(
+                db_manager=manager,
+                token_service=token_service,
+                password_service=password_service,
+                max_active_sessions_per_user=max_sessions,
+            )
+            barrier.wait(timeout=5.0)
+            result = asyncio.run(worker_auth.login(email=email, password=pw))
+            return result.refresh_token
+
+        with ThreadPoolExecutor(max_workers=worker_count) as executor:
+            futures = [executor.submit(_concurrent_login) for _ in range(worker_count)]
+            tokens = [f.result(timeout=20.0) for f in futures]
+
+        assert len(tokens) == worker_count
+        with create_unit_of_work(manager) as uow:
+            active_count = AuthSessionRepository(uow.session).count_active_for_user(
+                reg.user.id,
+                now=utc_now(),
+            )
+        assert active_count == max_sessions
+    finally:
+        manager.dispose()
+        _cleanup_postgres_users(live_postgres_settings, created_user_ids)
+
+
+async def test_postgres_production_startup_auth_hsts_and_refresh_family_limit(
+    live_postgres_settings: Settings,
+) -> None:
+    """Verify full env='production' startup on live PostgreSQL with HSTS, cookies, and family RL."""
+    created_user_ids: list[uuid.UUID] = []
+    prod_settings = Settings(
+        _env_file=None,
+        app_name="Nexa-AI-Prod-PG-IT",
+        env="production",
+        debug=False,
+        db_echo=False,
+        secret_key=SecretStr(secrets.token_urlsafe(48)),
+        database_url=live_postgres_settings.database_url,
+        cors_origins="https://app.nexa.example",
+        allowed_hosts="api.nexa.example",
+        security_hsts_enabled=True,
+        rate_limit_refresh_ip_requests=50,
+        rate_limit_refresh_family_requests=2,
+    )
+    app = create_app(settings=prod_settings)
+    email = f"p25a-prod-{uuid.uuid4().hex[:10]}@example.com"
+    pw = "PG-Production-Hardened-2026!"
+
+    try:
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="https://api.nexa.example",
+            ) as client,
+        ):
+            assert (await client.get("/docs")).status_code == 404
+            assert (await client.get("/openapi.json")).status_code == 404
+
+            reg = await client.post(
+                "/api/v1/auth/register",
+                json={"email": email, "display_name": "Prod PG User", "password": pw},
+            )
+            assert reg.status_code == 201
+            assert "max-age=31536000" in reg.headers["Strict-Transport-Security"]
+            created_user_ids.append(uuid.UUID(reg.json()["user"]["id"]))
+
+            set_cookies = reg.headers.get_list("set-cookie")
+            refresh_hdr = next(h for h in set_cookies if h.startswith("nexa_refresh_token="))
+            assert "Secure" in refresh_hdr and "HttpOnly" in refresh_hdr
+
+            tok_0 = client.cookies.get("nexa_refresh_token") or ""
+            csrf_0 = client.cookies.get("nexa_csrf_token") or ""
+
+            # 2 rotations succeed; 3rd hits family rate limit (429).
+            cur_tok, cur_csrf = tok_0, csrf_0
+            for _ in range(2):
+                rot = await client.post(
+                    "/api/v1/auth/refresh",
+                    headers={
+                        CSRF_HEADER_NAME: cur_csrf,
+                        "Origin": "https://app.nexa.example",
+                        "Cookie": f"nexa_refresh_token={cur_tok}; nexa_csrf_token={cur_csrf}",
+                    },
+                )
+                assert rot.status_code == 200
+                cur_tok = client.cookies.get("nexa_refresh_token") or ""
+                cur_csrf = client.cookies.get("nexa_csrf_token") or ""
+
+            throttled = await client.post(
+                "/api/v1/auth/refresh",
+                headers={
+                    CSRF_HEADER_NAME: cur_csrf,
+                    "Origin": "https://app.nexa.example",
+                    "Cookie": f"nexa_refresh_token={cur_tok}; nexa_csrf_token={cur_csrf}",
+                },
+            )
+            assert throttled.status_code == 429
+            assert int(throttled.headers["Retry-After"]) >= 1
+
+            # Replaying tok_0 still triggers reuse detection (401) ahead of family rate limit!
+            reuse = await client.post(
+                "/api/v1/auth/refresh",
+                headers={
+                    CSRF_HEADER_NAME: csrf_0,
+                    "Origin": "https://app.nexa.example",
+                    "Cookie": f"nexa_refresh_token={tok_0}; nexa_csrf_token={csrf_0}",
+                },
+            )
+            assert reuse.status_code == 401
     finally:
         _cleanup_postgres_users(live_postgres_settings, created_user_ids)

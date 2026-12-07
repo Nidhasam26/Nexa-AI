@@ -64,6 +64,7 @@ async def _open_stream_app(
     *,
     inference_provider_setting: str = "mock",
     heartbeat_seconds: float = 15.0,
+    **settings_overrides: Any,
 ) -> AsyncIterator[tuple[FastAPI, httpx.AsyncClient]]:
     db_file = tmp_path / f"phase23_stream_api_{uuid.uuid4().hex[:8]}.db"
     settings = Settings(
@@ -76,6 +77,7 @@ async def _open_stream_app(
         allowed_hosts="testserver",
         inference_provider=inference_provider_setting,  # type: ignore[arg-type]
         inference_stream_heartbeat_seconds=heartbeat_seconds,
+        **settings_overrides,
     )
     app = create_app(settings=settings)
     engine = app.state.db_manager.get_engine()
@@ -440,3 +442,113 @@ async def test_turns_stream_gemini_mock_transport_and_log_privacy(tmp_path: Path
         assert secret_key not in raw_logs
         assert secret_prompt not in raw_logs
         assert secret_delta not in raw_logs
+
+
+async def test_turns_stream_rate_limit_and_concurrency_caps_release_on_cancel(
+    tmp_path: Path,
+) -> None:
+    # 1. Per-user turn rate limit returns JSON 429 before opening SSE stream.
+    async with _open_stream_app(
+        tmp_path,
+        rate_limit_turns_requests=1,
+        rate_limit_turns_window_seconds=60,
+    ) as (_, client):
+        _, headers = await _register(
+            client,
+            email="sse-rl@example.com",
+            display_name="SSE RL",
+        )
+        cid = (
+            await client.post(
+                "/api/v1/conversations",
+                json={"title": "SSE RL Thread"},
+                headers=headers,
+            )
+        ).json()["id"]
+
+        ok = await client.post(
+            f"/api/v1/conversations/{cid}/turns/stream",
+            json={"content": "First stream"},
+            headers=headers,
+        )
+        assert ok.status_code == 200
+
+        blocked = await client.post(
+            f"/api/v1/conversations/{cid}/turns/stream",
+            json={"content": "Second stream blocked"},
+            headers=headers,
+        )
+        assert blocked.status_code == 429
+        assert int(blocked.headers["Retry-After"]) >= 1
+        assert blocked.json()["error"]["code"] == "rate_limited"
+        assert (
+            await client.get(f"/api/v1/conversations/{cid}/messages", headers=headers)
+        ).json()["total"] == 2
+
+    # 2. Per-user concurrent stream cap rejects 2nd convo with 429; cancel releases slot cleanly.
+    async with _open_stream_app(
+        tmp_path,
+        inference_max_concurrent_turns_per_user=1,
+        inference_max_concurrent_turns_global=2,
+        rate_limit_turns_requests=50,
+    ) as (app, client):
+        _, headers = await _register(
+            client,
+            email="sse-cap@example.com",
+            display_name="SSE Cap",
+        )
+        c1 = (
+            await client.post("/api/v1/conversations", json={"title": "C1"}, headers=headers)
+        ).json()["id"]
+        c2 = (
+            await client.post("/api/v1/conversations", json={"title": "C2"}, headers=headers)
+        ).json()["id"]
+
+        entered = asyncio.Event()
+
+        class _HoldStreamProvider(MockInferenceProvider):
+            async def stream(
+                self,
+                request: InferenceRequest,
+            ) -> AsyncIterator[InferenceStreamDelta]:
+                yield InferenceStreamDelta(text="holding ")
+                entered.set()
+                await asyncio.sleep(30.0)
+
+        app.state.inference_provider = _HoldStreamProvider()
+
+        stream_task = asyncio.create_task(
+            client.post(
+                f"/api/v1/conversations/{c1}/turns/stream",
+                json={"content": "Hold c1"},
+                headers=headers,
+            )
+        )
+        await entered.wait()
+
+        second_convo = await client.post(
+            f"/api/v1/conversations/{c2}/turns/stream",
+            json={"content": "Blocked by per-user cap"},
+            headers=headers,
+        )
+        assert second_convo.status_code == 429
+        assert second_convo.headers["Retry-After"] == "5"
+        assert second_convo.json()["error"]["code"] == "concurrent_turn_limit_exceeded"
+
+        cancel = await client.post(
+            f"/api/v1/conversations/{c1}/turns/cancel",
+            headers=headers,
+        )
+        assert cancel.status_code == 200
+        finished = await stream_task
+        assert finished.status_code == 200
+        assert app.state.active_turn_guard.active_count == 0
+
+        # Slot is freed after cancellation.
+        app.state.inference_provider = MockInferenceProvider()
+        after_cancel = await client.post(
+            f"/api/v1/conversations/{c2}/turns/stream",
+            json={"content": "Now succeeds"},
+            headers=headers,
+        )
+        assert after_cancel.status_code == 200

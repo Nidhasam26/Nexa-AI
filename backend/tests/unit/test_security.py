@@ -14,6 +14,7 @@ from nexa_ai.core.exceptions import ConfigurationError
 from nexa_ai.core.logging import ConsoleLogFormatter, JsonLogFormatter
 from nexa_ai.security import (
     REDACTED,
+    AuthService,
     SecretRedactionFilter,
     evaluate_secret_strength,
     redact_string,
@@ -28,15 +29,21 @@ def _strong_test_secret() -> SecretStr:
     return SecretStr(secrets.token_urlsafe(48))
 
 
-def test_production_rejects_missing_placeholder_short_and_weak_secrets() -> None:
-    base_prod_kwargs = {
+def _prod_base_kwargs() -> dict[str, Any]:
+    return {
         "_env_file": None,
         "env": "production",
         "debug": False,
         "db_echo": False,
+        "database_url": "postgresql+psycopg://nexa:secret@127.0.0.1:5432/nexa_ai",
+        "security_hsts_enabled": True,
         "cors_origins": "https://app.nexa.example",
         "allowed_hosts": "api.nexa.example",
     }
+
+
+def test_production_rejects_missing_placeholder_short_and_weak_secrets() -> None:
+    base_prod_kwargs = _prod_base_kwargs()
 
     # Missing secret_key
     with pytest.raises(ConfigurationError, match="NEXA_SECRET_KEY"):
@@ -74,18 +81,142 @@ def test_valid_randomly_generated_secrets_are_accepted() -> None:
 
 def test_production_and_staging_security_invariants() -> None:
     strong = _strong_test_secret()
+    pg_url = "postgresql+psycopg://nexa:secret@127.0.0.1:5432/nexa_ai"
 
     valid_prod = Settings(
-        _env_file=None,
-        env="production",
-        debug=False,
-        db_echo=False,
+        **_prod_base_kwargs(),
         secret_key=strong,
-        cors_origins="https://app.nexa.example",
-        allowed_hosts="api.nexa.example",
     )
     validate_runtime_security(valid_prod)
     assert valid_prod.is_docs_enabled is False
+
+    # Staging accepts PostgreSQL without requiring HSTS enabled.
+    valid_staging = Settings(
+        _env_file=None,
+        env="staging",
+        debug=False,
+        db_echo=False,
+        database_url=pg_url,
+        security_hsts_enabled=False,
+        secret_key=strong,
+        cors_origins="https://staging.nexa.example",
+        allowed_hosts="staging-api.nexa.example",
+    )
+    validate_runtime_security(valid_staging)
+
+    # Missing database_url forbidden in staging/production.
+    for strict_env in ("staging", "production"):
+        with pytest.raises(ConfigurationError, match="NEXA_DATABASE_URL"):
+            validate_runtime_security(
+                Settings(
+                    _env_file=None,
+                    env=strict_env,
+                    database_url=None,
+                    security_hsts_enabled=True,
+                    secret_key=strong,
+                    cors_origins="https://app.nexa.example",
+                    allowed_hosts="api.nexa.example",
+                )
+            )
+
+    # SQLite forbidden in staging/production.
+    for strict_env in ("staging", "production"):
+        with pytest.raises(ConfigurationError, match="sqlite"):
+            validate_runtime_security(
+                Settings(
+                    _env_file=None,
+                    env=strict_env,
+                    database_url="sqlite+pysqlite:///tmp/test.db",
+                    security_hsts_enabled=True,
+                    secret_key=strong,
+                    cors_origins="https://app.nexa.example",
+                    allowed_hosts="api.nexa.example",
+                )
+            )
+
+    # HSTS is mandatory in production and must have a strictly positive max-age.
+    with pytest.raises(ConfigurationError, match="NEXA_SECURITY_HSTS_ENABLED"):
+        validate_runtime_security(
+            Settings(
+                _env_file=None,
+                env="production",
+                database_url=pg_url,
+                security_hsts_enabled=False,
+                secret_key=strong,
+                cors_origins="https://app.nexa.example",
+                allowed_hosts="api.nexa.example",
+            )
+        )
+    with pytest.raises(ConfigurationError, match="NEXA_SECURITY_HSTS_MAX_AGE"):
+        validate_runtime_security(
+            Settings(
+                _env_file=None,
+                env="production",
+                database_url=pg_url,
+                security_hsts_enabled=True,
+                security_hsts_max_age=0,
+                secret_key=strong,
+                cors_origins="https://app.nexa.example",
+                allowed_hosts="api.nexa.example",
+            )
+        )
+    # Positive HSTS max-age succeeds in production; zero remains permitted in development.
+    validate_runtime_security(
+        Settings(
+            _env_file=None,
+            env="production",
+            database_url=pg_url,
+            security_hsts_enabled=True,
+            security_hsts_max_age=31_536_000,
+            secret_key=strong,
+            cors_origins="https://app.nexa.example",
+            allowed_hosts="api.nexa.example",
+        )
+    )
+    validate_runtime_security(
+        Settings(
+            _env_file=None,
+            env="development",
+            security_hsts_enabled=False,
+            security_hsts_max_age=0,
+        )
+    )
+
+    # Cookie paths must start with '/' in every environment.
+    with pytest.raises(ConfigurationError, match="NEXA_AUTH_REFRESH_COOKIE_PATH"):
+        validate_runtime_security(
+            Settings(
+                _env_file=None,
+                env="development",
+                auth_refresh_cookie_path="api/v1/auth",
+            )
+        )
+    with pytest.raises(ConfigurationError, match="NEXA_AUTH_CSRF_COOKIE_PATH"):
+        validate_runtime_security(
+            Settings(
+                _env_file=None,
+                env="development",
+                auth_csrf_cookie_path="relative",
+            )
+        )
+
+    # Invalid proxy CIDR lists fail startup validation in every environment.
+    with pytest.raises(ConfigurationError, match="NEXA_SECURITY_TRUSTED_PROXIES"):
+        validate_runtime_security(
+            Settings(
+                _env_file=None,
+                env="development",
+                security_trusted_proxies="127.0.0.1,not-a-cidr",
+            )
+        )
+    with pytest.raises(ConfigurationError, match="NEXA_SECURITY_SHARED_BFF_PROXIES"):
+        validate_runtime_security(
+            Settings(
+                _env_file=None,
+                env="development",
+                security_shared_bff_proxies="bad-ip",
+            )
+        )
 
     # debug=True forbidden in production
     with pytest.raises(ConfigurationError, match="NEXA_DEBUG"):
@@ -94,6 +225,8 @@ def test_production_and_staging_security_invariants() -> None:
                 _env_file=None,
                 env="production",
                 debug=True,
+                database_url=pg_url,
+                security_hsts_enabled=True,
                 secret_key=strong,
                 cors_origins="https://app.nexa.example",
                 allowed_hosts="api.nexa.example",
@@ -107,6 +240,7 @@ def test_production_and_staging_security_invariants() -> None:
                 _env_file=None,
                 env="staging",
                 db_echo=True,
+                database_url=pg_url,
                 secret_key=strong,
                 cors_origins="https://staging.nexa.example",
                 allowed_hosts="staging-api.nexa.example",
@@ -119,6 +253,8 @@ def test_production_and_staging_security_invariants() -> None:
             Settings(
                 _env_file=None,
                 env="production",
+                database_url=pg_url,
+                security_hsts_enabled=True,
                 secret_key=strong,
                 cors_origins="https://app.nexa.example",
                 allowed_hosts="*",
@@ -141,6 +277,8 @@ def test_production_and_staging_security_invariants() -> None:
             Settings(
                 _env_file=None,
                 env="production",
+                database_url=pg_url,
+                security_hsts_enabled=True,
                 secret_key=strong,
                 cors_origins="http://app.nexa.example",
                 allowed_hosts="api.nexa.example",
@@ -153,6 +291,8 @@ def test_production_and_staging_security_invariants() -> None:
             Settings(
                 _env_file=None,
                 env="production",
+                database_url=pg_url,
+                security_hsts_enabled=True,
                 secret_key=strong,
                 cors_origins="https://app.nexa.example",
                 allowed_hosts="api.nexa.example",
@@ -178,6 +318,8 @@ def test_production_and_staging_security_invariants() -> None:
                 Settings(
                     _env_file=None,
                     env=strict_env,
+                    database_url=pg_url,
+                    security_hsts_enabled=True,
                     secret_key=strong,
                     cors_origins="https://app.nexa.example",
                     allowed_hosts="api.nexa.example",
@@ -211,6 +353,8 @@ def test_production_and_staging_security_invariants() -> None:
             Settings(
                 _env_file=None,
                 env="production",
+                database_url=pg_url,
+                security_hsts_enabled=True,
                 secret_key=strong,
                 cors_origins="https://app.nexa.example",
                 allowed_hosts="api.nexa.example",
@@ -225,6 +369,11 @@ def test_development_remains_convenient_without_secret_key() -> None:
     dev = Settings(_env_file=None, env="development", secret_key=None)
     validate_runtime_security(dev)
     assert dev.is_docs_enabled is True
+    assert dev.auth_session_prune_retention_seconds == 86_400
+    assert (
+        AuthService.__init__.__kwdefaults__["session_prune_retention_seconds"]  # type: ignore[index]
+        == 86_400
+    )
 
 
 def test_log_redaction_scrubs_nested_args_formatted_messages_and_exceptions() -> None:
@@ -335,3 +484,51 @@ def test_log_redaction_scrubs_nested_args_formatted_messages_and_exceptions() ->
     assert "Actor bob" in lines[1]["message"]
     assert "exception" in lines[2]
     assert REDACTED in lines[2]["exception"]
+
+
+def test_log_redaction_scrubs_bare_jwts_csrf_and_cookie_headers() -> None:
+    bare_jwt = (
+        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9."
+        "eyJzdWIiOiJ1c2VyLTEyMyIsInJvbGUiOiJhZG1pbiJ9."
+        "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+    )
+    sample = (
+        f"token={bare_jwt} "
+        "x-csrf-token: CSRF_HDR_SECRET_888 "
+        "nexa_refresh_token=REFRESH_COOKIE_SECRET_999 "
+        "nexa_csrf_token=CSRF_COOKIE_SECRET_777\n"
+        "Cookie: nexa_refresh_token=INLINE_COOKIE_VAL; nexa_csrf_token=INLINE_CSRF_VAL\n"
+        "Set-Cookie: nexa_refresh_token=SET_COOKIE_VAL; HttpOnly; Path=/api/v1/auth"
+    )
+    scrubbed = redact_string(sample)
+    for secret_val in (
+        "eyJzdWIiOiJ1c2VyLTEyMyIsInJvbGUiOiJhZG1pbiJ9",
+        "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+        "CSRF_HDR_SECRET_888",
+        "REFRESH_COOKIE_SECRET_999",
+        "CSRF_COOKIE_SECRET_777",
+        "INLINE_COOKIE_VAL",
+        "INLINE_CSRF_VAL",
+        "SET_COOKIE_VAL",
+    ):
+        assert secret_val not in scrubbed
+    assert REDACTED in scrubbed
+
+    redacted_map = redact_value(
+        {
+            "x-csrf-token": "CSRF_MAP_VAL",
+            "set-cookie": "nexa_refresh_token=SECRET",
+            "safe": "hello",
+        }
+    )
+    assert redacted_map["x-csrf-token"] == REDACTED
+    assert redacted_map["set-cookie"] == REDACTED
+    assert redacted_map["safe"] == "hello"
+
+    # Bare JWT ending in base64url hyphen '-' must be fully redacted without trailing '-'.
+    jwt_trailing_hyphen = (
+        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9."
+        "eyJzdWIiOiJ1c2VyLTEyMyIsInJvbGUiOiJ1c2VyIn0."
+        "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5-"
+    )
+    assert redact_string(f"raw {jwt_trailing_hyphen} end") == f"raw {REDACTED} end"

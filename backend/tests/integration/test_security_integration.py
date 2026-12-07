@@ -180,6 +180,7 @@ async def test_request_id_correlates_response_json_logs_and_redacts_secrets(
 
 async def test_production_configuration_validation_and_runtime_hardening(
     open_integration_app: Callable[..., Any],
+    live_postgres_settings: Settings,
 ) -> None:
     strong_secret = SecretStr(secrets.token_urlsafe(48))
 
@@ -242,6 +243,7 @@ async def test_production_configuration_validation_and_runtime_hardening(
         debug=False,
         db_echo=False,
         secret_key=strong_secret,
+        database_url=live_postgres_settings.database_url,
         cors_origins="https://app.nexa.example",
         allowed_hosts="api.nexa.example",
         security_hsts_enabled=True,

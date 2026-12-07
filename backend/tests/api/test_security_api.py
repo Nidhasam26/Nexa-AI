@@ -9,6 +9,7 @@ from fastapi import FastAPI
 from pydantic import BaseModel, Field, SecretStr
 
 from nexa_ai.core.config import Settings
+from nexa_ai.core.exceptions import RateLimitError
 from nexa_ai.main import create_app
 
 pytestmark = pytest.mark.api
@@ -219,6 +220,8 @@ async def test_production_app_disables_openapi_docs_by_default() -> None:
             env="production",
             debug=False,
             db_echo=False,
+            database_url="postgresql+psycopg://nexa:secret@127.0.0.1:5432/nexa_ai",
+            security_hsts_enabled=True,
             secret_key=SecretStr(secrets.token_urlsafe(48)),
             cors_origins="https://app.nexa.example",
             allowed_hosts="api.nexa.example",
@@ -233,6 +236,40 @@ async def test_production_app_disables_openapi_docs_by_default() -> None:
         assert (await client.get("/openapi.json")).status_code == 404
         health = await client.get("/api/v1/health")
         assert health.status_code == 200
+        assert "max-age=31536000" in health.headers["Strict-Transport-Security"]
+
+
+async def test_rate_limit_error_handler_emits_429_and_retry_after_header() -> None:
+    app = create_app(
+        settings=Settings(
+            _env_file=None,
+            env="testing",
+            allowed_hosts="testserver",
+        )
+    )
+
+    @app.get("/api/v1/_test-rate-limit")
+    async def _trigger_rate_limit() -> None:
+        raise RateLimitError(
+            "Too many requests. Please try again later.",
+            retry_after_seconds=42,
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://testserver",
+    ) as client:
+        resp = await client.get(
+            "/api/v1/_test-rate-limit",
+            headers={"X-Request-ID": "trace-rate-limit"},
+        )
+        assert resp.status_code == 429
+        assert resp.headers["Retry-After"] == "42"
+        assert resp.headers["X-Request-ID"] == "trace-rate-limit"
+        assert resp.headers["X-Content-Type-Options"] == "nosniff"
+        body = resp.json()
+        assert body["error"]["code"] == "rate_limited"
+        assert body["request_id"] == "trace-rate-limit"
 
 
 async def test_error_responses_including_500_receive_security_headers_cors_and_redaction() -> None:

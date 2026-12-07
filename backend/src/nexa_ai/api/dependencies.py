@@ -25,7 +25,18 @@ from nexa_ai.core.exceptions import (
 )
 from nexa_ai.inference import InferenceProvider
 from nexa_ai.intelligence import ActiveTurnGuard, TurnOrchestrator
-from nexa_ai.security import AuthService, PasswordService, TokenService, UserRole, UserService
+from nexa_ai.security import (
+    AuthService,
+    ClientIpResolution,
+    InMemoryRateLimiter,
+    PasswordService,
+    RateLimitPolicy,
+    TokenService,
+    UserRole,
+    UserService,
+    resolve_client_ip,
+)
+from nexa_ai.security.rate_limit import IPNetwork
 
 logger = logging.getLogger("nexa_ai.api.dependencies")
 
@@ -91,6 +102,23 @@ def get_active_turn_guard(request: Request) -> ActiveTurnGuard:
     return guard
 
 
+def get_rate_limiter(request: Request) -> InMemoryRateLimiter:
+    """Return the application's in-process bounded sliding-window rate limiter."""
+    limiter: InMemoryRateLimiter = request.app.state.rate_limiter
+    return limiter
+
+
+def resolve_request_client_ip(request: Request) -> ClientIpResolution:
+    """Resolve client IP using configured trusted-proxy and shared-BFF policies."""
+    trusted: tuple[IPNetwork, ...] = getattr(request.app.state, "trusted_proxies", ())
+    shared_bff: tuple[IPNetwork, ...] = getattr(request.app.state, "shared_bff_proxies", ())
+    return resolve_client_ip(
+        request,
+        trusted_proxies=trusted,
+        shared_bff_proxies=shared_bff,
+    )
+
+
 def get_user_service(
     db_manager: DatabaseManager = Depends(get_db_manager),  # noqa: B008
     dispatcher: EventDispatcher = Depends(get_event_dispatcher),  # noqa: B008
@@ -102,10 +130,12 @@ def get_user_service(
 
 
 def get_auth_service(
+    settings: Settings = Depends(get_settings_dep),  # noqa: B008
     db_manager: DatabaseManager = Depends(get_db_manager),  # noqa: B008
     token_service: TokenService = Depends(get_token_service),  # noqa: B008
     password_service: PasswordService = Depends(get_password_service),  # noqa: B008
     dispatcher: EventDispatcher = Depends(get_event_dispatcher),  # noqa: B008
+    rate_limiter: InMemoryRateLimiter = Depends(get_rate_limiter),  # noqa: B008
 ) -> AuthService:
     """Provide a request-wired ``AuthService`` backed by DB, Argon2id, and JWT services."""
     if not db_manager.is_configured:
@@ -115,6 +145,13 @@ def get_auth_service(
         token_service=token_service,
         password_service=password_service,
         event_publisher=dispatcher,
+        max_active_sessions_per_user=settings.auth_max_active_sessions_per_user,
+        session_prune_retention_seconds=settings.auth_session_prune_retention_seconds,
+        rate_limiter=rate_limiter,
+        refresh_family_rate_limit=RateLimitPolicy(
+            max_requests=settings.rate_limit_refresh_family_requests,
+            window_seconds=float(settings.rate_limit_refresh_window_seconds),
+        ),
     )
 
 
@@ -223,6 +260,21 @@ async def require_admin(
     if actor.role != "admin":
         raise PermissionDeniedError("Administrator privileges are required.")
     return actor
+
+
+async def enforce_turn_rate_limit(
+    actor: ActorContext = Depends(get_actor_context),  # noqa: B008
+    settings: Settings = Depends(get_settings_dep),  # noqa: B008
+    rate_limiter: InMemoryRateLimiter = Depends(get_rate_limiter),  # noqa: B008
+) -> None:
+    """Enforce per-user rate limiting across streaming and non-streaming AI turn endpoints."""
+    rate_limiter.check(
+        f"turns:user:{actor.user_id}",
+        RateLimitPolicy(
+            max_requests=settings.rate_limit_turns_requests,
+            window_seconds=float(settings.rate_limit_turns_window_seconds),
+        ),
+    )
 
 
 def _extract_origin_from_referer(referer: str) -> str | None:

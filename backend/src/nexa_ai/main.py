@@ -1,5 +1,6 @@
 """FastAPI application factory and entrypoint for Nexa-AI."""
 
+import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
@@ -22,16 +23,23 @@ from nexa_ai.communication import (
 from nexa_ai.communication.lifecycle import ShutdownHook
 from nexa_ai.core.config import Settings, get_settings
 from nexa_ai.core.database import create_database_manager
-from nexa_ai.core.logging import configure_logging
+from nexa_ai.core.logging import (
+    ConsoleLogFormatter,
+    JsonLogFormatter,
+    attach_filters_to_uvicorn_loggers,
+    configure_logging,
+)
 from nexa_ai.inference import create_inference_provider
 from nexa_ai.intelligence import ActiveTurnGuard
 from nexa_ai.monitoring.health import HealthService
 from nexa_ai.security import (
+    InMemoryRateLimiter,
     PasswordService,
     RequestSizeLimitMiddleware,
     SecretRedactionFilter,
     SecurityHeadersMiddleware,
     TokenService,
+    parse_ip_networks,
     validate_runtime_security,
 )
 
@@ -50,8 +58,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     health_service = HealthService(runtime_settings, db_manager=db_manager)
     token_service = TokenService.from_settings(runtime_settings)
     password_service = PasswordService()
+    rate_limiter = InMemoryRateLimiter(
+        enabled=runtime_settings.rate_limit_enabled,
+        max_keys=runtime_settings.rate_limit_max_keys,
+        max_total_entries=runtime_settings.rate_limit_max_total_entries,
+    )
+    trusted_proxies = parse_ip_networks(
+        runtime_settings.trusted_proxy_list,
+        setting_name="NEXA_SECURITY_TRUSTED_PROXIES",
+    )
+    shared_bff_proxies = parse_ip_networks(
+        runtime_settings.shared_bff_proxy_list,
+        setting_name="NEXA_SECURITY_SHARED_BFF_PROXIES",
+    )
     inference_provider = create_inference_provider(runtime_settings)
-    active_turn_guard = ActiveTurnGuard()
+    active_turn_guard = ActiveTurnGuard(
+        max_concurrent_turns_per_user=runtime_settings.inference_max_concurrent_turns_per_user,
+        max_concurrent_turns_global=runtime_settings.inference_max_concurrent_turns_global,
+    )
     event_dispatcher = EventDispatcher()
     task_manager = BackgroundTaskManager(
         max_concurrent_tasks=runtime_settings.max_background_tasks,
@@ -77,6 +101,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         del application
+        # Re-attach redaction filters onto Uvicorn handlers at lifespan startup so
+        # programmatic `uvicorn.run(app)` (which applies dictConfig after create_app)
+        # cannot overwrite handler-level secret redaction.
+        uvicorn_formatter: logging.Formatter = (
+            JsonLogFormatter()
+            if runtime_settings.log_format == "json"
+            else ConsoleLogFormatter()
+        )
+        attach_filters_to_uvicorn_loggers(
+            (SecretRedactionFilter(),),
+            formatter=uvicorn_formatter,
+        )
         await lifecycle.startup()
         try:
             yield
@@ -100,6 +136,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.state.health_service = health_service
     application.state.token_service = token_service
     application.state.password_service = password_service
+    application.state.rate_limiter = rate_limiter
+    application.state.trusted_proxies = trusted_proxies
+    application.state.shared_bff_proxies = shared_bff_proxies
     application.state.inference_provider = inference_provider
     application.state.active_turn_guard = active_turn_guard
     application.state.event_dispatcher = event_dispatcher
