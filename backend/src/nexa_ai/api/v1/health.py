@@ -1,12 +1,23 @@
 """Health, readiness, and system metadata endpoints for API v1."""
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel
 
 from nexa_ai import __version__
+from nexa_ai.api.dependencies import (
+    ActorContext,
+    get_diagnostics_service,
+    require_admin,
+)
 from nexa_ai.core.exceptions import ServiceUnavailableError
 from nexa_ai.core.registry import ARCHITECTURAL_MODULES, ModuleStatus
-from nexa_ai.monitoring.health import HealthReport, HealthService, ReadinessReport
+from nexa_ai.monitoring import (
+    AdminDiagnosticsReport,
+    AdminDiagnosticsService,
+    HealthReport,
+    HealthService,
+    ReadinessReport,
+)
 
 router = APIRouter(tags=["system"])
 
@@ -35,7 +46,7 @@ class SystemModulesResponse(BaseModel):
 async def health_check(request: Request) -> HealthReport:
     """Return liveness status, uptime, and honest backing-service health."""
     health_service: HealthService = request.app.state.health_service
-    return health_service.get_health()
+    return await health_service.get_health_async()
 
 
 @router.get(
@@ -46,7 +57,7 @@ async def health_check(request: Request) -> HealthReport:
 async def readiness_check(request: Request) -> ReadinessReport:
     """Verify PostgreSQL connectivity and return 503 if the database is not ready."""
     health_service: HealthService = request.app.state.health_service
-    report = health_service.get_readiness()
+    report = await health_service.get_readiness_async()
     if report.status != "ready":
         raise ServiceUnavailableError(
             "Service is not ready: database check failed.",
@@ -83,4 +94,21 @@ async def list_system_modules(request: Request) -> SystemModulesResponse:
         active_modules=active_count,
         scaffolded_modules=len(modules) - active_count,
         modules=modules,
+    )
+
+
+@router.get(
+    "/system/diagnostics",
+    response_model=AdminDiagnosticsReport,
+    summary="Retrieve sanitized runtime diagnostics (admin only)",
+)
+async def system_diagnostics(
+    request: Request,
+    _admin: ActorContext = Depends(require_admin),  # noqa: B008
+    diagnostics_service: AdminDiagnosticsService = Depends(get_diagnostics_service),  # noqa: B008
+) -> AdminDiagnosticsReport:
+    """Return non-blocking, strictly aggregate operational diagnostics for administrators."""
+    current_provider = getattr(request.app.state, "inference_provider", None)
+    return await diagnostics_service.get_diagnostics_async(
+        inference_provider=current_provider,
     )

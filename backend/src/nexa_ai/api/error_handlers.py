@@ -1,7 +1,9 @@
 """Centralized FastAPI exception handlers returning structured JSON errors."""
 
+import contextlib
 import json
 import logging
+from collections.abc import Callable
 from typing import Any
 
 from fastapi import FastAPI, Request
@@ -11,6 +13,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from nexa_ai.core.exceptions import NexaError, RateLimitError
+from nexa_ai.security.middleware import normalize_logged_path
 
 logger = logging.getLogger("nexa_ai.api.errors")
 
@@ -43,7 +46,11 @@ def _build_error_payload(
     }
 
 
-def register_exception_handlers(app: FastAPI) -> None:
+def register_exception_handlers(
+    app: FastAPI,
+    *,
+    on_validation_error: Callable[[], None] | None = None,
+) -> None:
     """Attach standardized error handlers to the FastAPI application."""
 
     @app.exception_handler(NexaError)
@@ -54,7 +61,7 @@ def register_exception_handlers(app: FastAPI) -> None:
             extra={
                 "error_code": exc.error_code,
                 "status_code": exc.status_code,
-                "path": request.url.path,
+                "path": normalize_logged_path(request.url.path),
             },
         )
         headers: dict[str, str] | None = None
@@ -106,6 +113,19 @@ def register_exception_handlers(app: FastAPI) -> None:
             }
             for err in exc.errors()
         ]
+        logger.warning(
+            "Request validation failed",
+            extra={
+                "path": normalize_logged_path(request.url.path),
+                "error_count": len(sanitized_errors),
+                "error_fields": [
+                    ".".join(str(part) for part in item["loc"]) for item in sanitized_errors[:10]
+                ],
+            },
+        )
+        if on_validation_error is not None:
+            with contextlib.suppress(Exception):
+                on_validation_error()
         return JSONResponse(
             status_code=422,
             content=_build_error_payload(
@@ -121,7 +141,10 @@ def register_exception_handlers(app: FastAPI) -> None:
         request_id = getattr(request.state, "request_id", None)
         logger.exception(
             "Unhandled server exception",
-            extra={"path": request.url.path, "exception_type": type(exc).__name__},
+            extra={
+                "path": normalize_logged_path(request.url.path),
+                "exception_type": type(exc).__name__,
+            },
         )
         return JSONResponse(
             status_code=500,
@@ -168,7 +191,7 @@ class UnhandledExceptionMiddleware:
             logger.exception(
                 "Unhandled server exception",
                 extra={
-                    "path": str(scope.get("path", "")),
+                    "path": normalize_logged_path(str(scope.get("path", ""))),
                     "exception_type": type(exc).__name__,
                 },
             )

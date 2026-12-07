@@ -2,8 +2,24 @@
 
 from nexa_ai.security.auth import AuthResult, AuthService
 from nexa_ai.security.config import validate_runtime_security
-from nexa_ai.security.events import UserCreatedEvent, UserStatusChangedEvent
-from nexa_ai.security.middleware import RequestSizeLimitMiddleware, SecurityHeadersMiddleware
+from nexa_ai.security.events import (
+    ALLOWED_AUDIT_ACTIONS,
+    ALLOWED_AUDIT_METADATA_KEYS,
+    ALLOWED_AUDIT_OUTCOMES,
+    ALLOWED_AUDIT_REASONS,
+    AuditAction,
+    AuditMetadataValue,
+    AuditOutcome,
+    AuditReason,
+    SecurityAuditEvent,
+    UserCreatedEvent,
+    UserStatusChangedEvent,
+)
+from nexa_ai.security.middleware import (
+    RequestSizeLimitMiddleware,
+    SecurityHeadersMiddleware,
+    normalize_logged_path,
+)
 from nexa_ai.security.models import (
     USER_ROLE_VALUES,
     USER_STATUS_VALUES,
@@ -22,6 +38,7 @@ from nexa_ai.security.passwords import (
 from nexa_ai.security.rate_limit import (
     ClientIpResolution,
     InMemoryRateLimiter,
+    RateLimiterSnapshot,
     RateLimitPolicy,
     hash_rate_limit_identifier,
     parse_ip_networks,
@@ -37,6 +54,7 @@ from nexa_ai.security.redaction import (
 from nexa_ai.security.repositories import (
     AuthCredentialRepository,
     AuthSessionRepository,
+    SessionStats,
     UserRepository,
 )
 from nexa_ai.security.secrets import (
@@ -56,6 +74,10 @@ from nexa_ai.security.tokens import (
 MODULE_STATUS = "active"
 
 __all__ = [
+    "ALLOWED_AUDIT_ACTIONS",
+    "ALLOWED_AUDIT_METADATA_KEYS",
+    "ALLOWED_AUDIT_OUTCOMES",
+    "ALLOWED_AUDIT_REASONS",
     "MODULE_STATUS",
     "JWT_ALGORITHM",
     "MAX_PASSWORD_LENGTH",
@@ -65,6 +87,10 @@ __all__ = [
     "USER_ROLE_VALUES",
     "USER_STATUS_VALUES",
     "AccessTokenClaims",
+    "AuditAction",
+    "AuditMetadataValue",
+    "AuditOutcome",
+    "AuditReason",
     "AuthCredential",
     "AuthCredentialRepository",
     "AuthResult",
@@ -75,9 +101,12 @@ __all__ = [
     "InMemoryRateLimiter",
     "PasswordService",
     "RateLimitPolicy",
+    "RateLimiterSnapshot",
     "RequestSizeLimitMiddleware",
     "SecretRedactionFilter",
+    "SecurityAuditEvent",
     "SecurityHeadersMiddleware",
+    "SessionStats",
     "TokenService",
     "User",
     "UserCreatedEvent",
@@ -93,6 +122,7 @@ __all__ = [
     "is_sensitive_key",
     "normalize_display_name",
     "normalize_email",
+    "normalize_logged_path",
     "parse_ip_networks",
     "redact_string",
     "redact_value",

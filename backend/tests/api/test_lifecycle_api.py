@@ -67,7 +67,7 @@ async def test_fastapi_lifespan_wires_dependencies_and_cleans_up_resources() -> 
         assert app.state.task_manager.state == "running"
 
         app.state.event_dispatcher.subscribe(_LifecycleSampleEvent, _on_sample)
-        assert app.state.event_dispatcher.handler_count() == 1
+        assert app.state.event_dispatcher.handler_count(_LifecycleSampleEvent) == 1
 
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app),

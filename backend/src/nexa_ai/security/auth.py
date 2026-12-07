@@ -1,6 +1,7 @@
 """Authentication, rotating refresh-session, and reuse-detection service."""
 
 import asyncio
+import contextlib
 import logging
 import uuid
 from dataclasses import dataclass
@@ -15,11 +16,12 @@ from nexa_ai.core.exceptions import (
     AuthenticationError,
     ConflictError,
     PermissionDeniedError,
+    RateLimitError,
     ValidationError,
 )
 from nexa_ai.core.orm import utc_now
 from nexa_ai.core.unit_of_work import create_unit_of_work
-from nexa_ai.security.events import UserCreatedEvent
+from nexa_ai.security.events import AuditReason, SecurityAuditEvent, UserCreatedEvent
 from nexa_ai.security.models import AuthCredential, AuthSession, User, UserRole, UserStatus
 from nexa_ai.security.passwords import PasswordService
 from nexa_ai.security.rate_limit import InMemoryRateLimiter, RateLimitPolicy
@@ -96,19 +98,21 @@ class AuthService:
         try:
             result = await self._event_publisher.publish(event, fail_fast=False)
             if result.has_failures:
-                logger.warning(
-                    "Auth domain event handlers reported failures after commit",
-                    extra={
-                        "event_type": event.name,
-                        "event_id": str(event.event_id),
-                        "failure_count": len(result.failures),
-                    },
-                )
+                with contextlib.suppress(Exception):
+                    logger.warning(
+                        "Auth domain event handlers reported failures after commit",
+                        extra={
+                            "event_type": event.name,
+                            "event_id": str(event.event_id),
+                            "failure_count": len(result.failures),
+                        },
+                    )
         except Exception:
-            logger.exception(
-                "Auth domain event publication failed after commit",
-                extra={"event_type": event.name, "event_id": str(event.event_id)},
-            )
+            with contextlib.suppress(Exception):
+                logger.exception(
+                    "Auth domain event publication failed after commit",
+                    extra={"event_type": event.name, "event_id": str(event.event_id)},
+                )
 
     async def register(
         self,
@@ -174,7 +178,18 @@ class AuthService:
             except IntegrityError as exc:
                 raise ConflictError("Registration could not be completed.") from exc
 
-        user, raw_refresh, session_id = await asyncio.to_thread(_register_tx)
+        try:
+            user, raw_refresh, session_id = await asyncio.to_thread(_register_tx)
+        except ConflictError:
+            await self._publish_after_commit(
+                SecurityAuditEvent(
+                    action="auth.register",
+                    outcome="failure",
+                    reason="duplicate_email",
+                    source="security",
+                )
+            )
+            raise
 
         access_token, _ = self._token_service.create_access_token(
             user_id=user.id,
@@ -184,6 +199,15 @@ class AuthService:
             UserCreatedEvent(
                 user_id=user.id,
                 status=cast(UserStatus, user.status),
+                source="security",
+            )
+        )
+        await self._publish_after_commit(
+            SecurityAuditEvent(
+                action="auth.register",
+                outcome="success",
+                actor_user_id=user.id,
+                metadata=(("session_id", str(session_id)),),
                 source="security",
             )
         )
@@ -207,12 +231,21 @@ class AuthService:
         ua = _normalize_optional_metadata(user_agent, max_length=_MAX_USER_AGENT_LENGTH)
         ip = _normalize_optional_metadata(ip_address, max_length=_MAX_IP_LENGTH)
 
-        def _login_tx() -> tuple[User, str, uuid.UUID]:
+        def _login_tx() -> tuple[
+            User | None,
+            str | None,
+            uuid.UUID | None,
+            bool,
+            int,
+            int,
+            str | None,
+            uuid.UUID | None,
+        ]:
             try:
                 normalized_email = normalize_email(email)
             except ValidationError:
                 self._password_service.verify_dummy(password)
-                raise AuthenticationError("Invalid email or password.") from None
+                return None, None, None, False, 0, 0, "invalid_credentials", None
 
             with create_unit_of_work(self._db_manager) as uow:
                 user_repo = UserRepository(uow.session)
@@ -225,29 +258,31 @@ class AuthService:
 
                 if user is None or credential is None:
                     self._password_service.verify_dummy(password)
-                    raise AuthenticationError("Invalid email or password.")
+                    return None, None, None, False, 0, 0, "invalid_credentials", None
 
                 if not self._password_service.verify_password(
                     password,
                     credential.password_hash,
                 ):
-                    raise AuthenticationError("Invalid email or password.")
+                    return None, None, None, False, 0, 0, "invalid_credentials", None
 
                 # Lock the owning user row AFTER password verification (canonical lock
                 # order: `users` -> `auth_sessions`) so concurrent logins, refreshes,
                 # revocations, and session-cap enforcement never deadlock.
                 locked_user = user_repo.get_by_id_for_update(user.id)
                 if locked_user is None or locked_user.status == "deleted":
-                    raise AuthenticationError("Invalid email or password.")
+                    return None, None, None, False, 0, 0, "invalid_credentials", None
 
                 # Only reveal suspension after credentials have been verified.
                 if locked_user.status != "active":
-                    raise PermissionDeniedError("User account is suspended.")
+                    return None, None, None, False, 0, 0, "account_suspended", locked_user.id
 
                 now = utc_now()
+                rehashed = False
                 if self._password_service.needs_rehash(credential.password_hash):
                     credential.password_hash = self._password_service.hash_password(password)
                     credential.password_updated_at = now
+                    rehashed = True
 
                 session_repo = AuthSessionRepository(uow.session)
                 active_sessions = session_repo.list_active_for_user_oldest_first(
@@ -255,15 +290,17 @@ class AuthService:
                     now=now,
                 )
                 overflow = len(active_sessions) - self._max_active_sessions_per_user + 1
+                evicted_count = 0
                 if overflow > 0:
                     for stale_session in active_sessions[:overflow]:
                         stale_session.revoked_at = now
+                    evicted_count = overflow
                     uow.flush()
 
                 prune_cutoff = now - timedelta(
                     seconds=self._session_prune_retention_seconds
                 )
-                session_repo.prune_stale_sessions(
+                pruned_count = session_repo.prune_stale_sessions(
                     now=now,
                     cutoff=prune_cutoff,
                     batch_size=50,
@@ -286,13 +323,96 @@ class AuthService:
                     flush=True,
                 )
                 uow.commit()
-                return locked_user, raw_refresh, session_row.id
+                return (
+                    locked_user,
+                    raw_refresh,
+                    session_row.id,
+                    rehashed,
+                    evicted_count,
+                    pruned_count,
+                    None,
+                    None,
+                )
 
-        user, raw_refresh, session_id = await asyncio.to_thread(_login_tx)
+        (
+            user,
+            raw_refresh,
+            session_id,
+            rehashed,
+            evicted_count,
+            pruned_count,
+            failure_reason,
+            denied_user_id,
+        ) = await asyncio.to_thread(_login_tx)
+
+        if failure_reason == "invalid_credentials":
+            await self._publish_after_commit(
+                SecurityAuditEvent(
+                    action="auth.login",
+                    outcome="failure",
+                    reason="invalid_credentials",
+                    source="security",
+                )
+            )
+            raise AuthenticationError("Invalid email or password.")
+        if failure_reason == "account_suspended":
+            await self._publish_after_commit(
+                SecurityAuditEvent(
+                    action="auth.login",
+                    outcome="denied",
+                    actor_user_id=denied_user_id,
+                    reason="account_suspended",
+                    source="security",
+                )
+            )
+            raise PermissionDeniedError("User account is suspended.")
+
+        assert user is not None and raw_refresh is not None and session_id is not None
+
         access_token, _ = self._token_service.create_access_token(
             user_id=user.id,
             role=cast(UserRole, user.role),
         )
+        await self._publish_after_commit(
+            SecurityAuditEvent(
+                action="auth.login",
+                outcome="success",
+                actor_user_id=user.id,
+                metadata=(("session_id", str(session_id)),),
+                source="security",
+            )
+        )
+        if rehashed:
+            await self._publish_after_commit(
+                SecurityAuditEvent(
+                    action="auth.password_rehash",
+                    outcome="success",
+                    actor_user_id=user.id,
+                    source="security",
+                )
+            )
+        if evicted_count > 0:
+            await self._publish_after_commit(
+                SecurityAuditEvent(
+                    action="auth.session_evicted",
+                    outcome="success",
+                    actor_user_id=user.id,
+                    reason="session_cap_exceeded",
+                    metadata=(("evicted_count", evicted_count),),
+                    source="security",
+                )
+            )
+        if pruned_count > 0:
+            await self._publish_after_commit(
+                SecurityAuditEvent(
+                    action="auth.sessions_pruned",
+                    outcome="success",
+                    actor_user_id=user.id,
+                    reason="retention_expired",
+                    metadata=(("pruned_count", pruned_count),),
+                    source="security",
+                )
+            )
         return AuthResult(
             user=user,
             access_token=access_token,
@@ -310,13 +430,28 @@ class AuthService:
     ) -> AuthResult:
         """Atomically rotate a refresh token with row-locked reuse detection."""
         if not raw_refresh_token or not raw_refresh_token.strip():
+            await self._publish_after_commit(
+                SecurityAuditEvent(
+                    action="auth.refresh",
+                    outcome="failure",
+                    reason="invalid_token",
+                    source="security",
+                )
+            )
             raise AuthenticationError("Invalid or expired refresh token.")
 
         token_hash = self._token_service.hash_refresh_token(raw_refresh_token.strip())
         ua = _normalize_optional_metadata(user_agent, max_length=_MAX_USER_AGENT_LENGTH)
         ip = _normalize_optional_metadata(ip_address, max_length=_MAX_IP_LENGTH)
 
-        def _refresh_tx() -> tuple[User, str, uuid.UUID]:
+        def _refresh_tx() -> tuple[
+            User | None,
+            str | None,
+            uuid.UUID | None,
+            uuid.UUID | None,
+            SecurityAuditEvent | None,
+            Exception | None,
+        ]:
             with create_unit_of_work(self._db_manager) as uow:
                 user_repo = UserRepository(uow.session)
                 session_repo = AuthSessionRepository(uow.session)
@@ -325,7 +460,19 @@ class AuthService:
                 #    in canonical order: `users` row first, then `auth_sessions` row(s).
                 owner_id = session_repo.get_user_id_by_token_hash(token_hash)
                 if owner_id is None:
-                    raise AuthenticationError("Invalid or expired refresh token.")
+                    return (
+                        None,
+                        None,
+                        None,
+                        None,
+                        SecurityAuditEvent(
+                            action="auth.refresh",
+                            outcome="failure",
+                            reason="invalid_token",
+                            source="security",
+                        ),
+                        AuthenticationError("Invalid or expired refresh token."),
+                    )
 
                 # 2. Lock the owning user row FIRST to serialize refresh against
                 #    logout_all, suspend_user, soft_delete_user, and logout.
@@ -334,7 +481,19 @@ class AuthService:
                 # 3. Lock the target session row AFTER locking `users`.
                 current = session_repo.get_by_token_hash(token_hash, for_update=True)
                 if current is None:
-                    raise AuthenticationError("Invalid or expired refresh token.")
+                    return (
+                        None,
+                        None,
+                        None,
+                        None,
+                        SecurityAuditEvent(
+                            action="auth.refresh",
+                            outcome="failure",
+                            reason="invalid_token",
+                            source="security",
+                        ),
+                        AuthenticationError("Invalid or expired refresh token."),
+                    )
 
                 now = utc_now()
 
@@ -354,32 +513,123 @@ class AuthService:
                             "revoked_count": revoked_count,
                         },
                     )
-                    raise AuthenticationError("Invalid or expired refresh token.")
+                    return (
+                        None,
+                        None,
+                        None,
+                        None,
+                        SecurityAuditEvent(
+                            action="auth.refresh_reuse_detected",
+                            outcome="denied",
+                            actor_user_id=current.user_id,
+                            reason="token_reuse_detected",
+                            metadata=(
+                                ("family_id", str(current.family_id)),
+                                ("revoked_count", revoked_count),
+                            ),
+                            source="security",
+                        ),
+                        AuthenticationError("Invalid or expired refresh token."),
+                    )
 
                 if _as_utc(current.expires_at) <= now:
                     current.revoked_at = now
                     uow.flush()
                     uow.commit()
-                    raise AuthenticationError("Invalid or expired refresh token.")
+                    return (
+                        None,
+                        None,
+                        None,
+                        None,
+                        SecurityAuditEvent(
+                            action="auth.refresh",
+                            outcome="failure",
+                            actor_user_id=current.user_id,
+                            reason="expired_token",
+                            metadata=(("family_id", str(current.family_id)),),
+                            source="security",
+                        ),
+                        AuthenticationError("Invalid or expired refresh token."),
+                    )
 
                 if user is None or user.status == "deleted":
                     session_repo.revoke_family(current.family_id, revoked_at=now)
                     uow.commit()
-                    raise AuthenticationError("Invalid or expired refresh token.")
+                    return (
+                        None,
+                        None,
+                        None,
+                        None,
+                        SecurityAuditEvent(
+                            action="auth.refresh",
+                            outcome="denied",
+                            actor_user_id=current.user_id,
+                            reason="account_deleted",
+                            metadata=(("family_id", str(current.family_id)),),
+                            source="security",
+                        ),
+                        AuthenticationError("Invalid or expired refresh token."),
+                    )
 
                 if user.status != "active":
                     session_repo.revoke_family(current.family_id, revoked_at=now)
                     uow.commit()
-                    raise PermissionDeniedError("User account is suspended.")
+                    return (
+                        None,
+                        None,
+                        None,
+                        None,
+                        SecurityAuditEvent(
+                            action="auth.refresh",
+                            outcome="denied",
+                            actor_user_id=current.user_id,
+                            reason="account_suspended",
+                            metadata=(("family_id", str(current.family_id)),),
+                            source="security",
+                        ),
+                        PermissionDeniedError("User account is suspended."),
+                    )
 
                 # Per-family refresh rate limit runs AFTER reuse/expiry/user validation
                 # so replay detection is never bypassed, and BEFORE rotation so a 429
                 # leaves `current` unrotated and intact for retry after Retry-After.
                 if self._rate_limiter is not None:
-                    self._rate_limiter.check(
-                        f"refresh:family:{current.family_id}",
-                        self._refresh_family_rate_limit,
-                    )
+                    try:
+                        self._rate_limiter.check(
+                            f"refresh:family:{current.family_id}",
+                            self._refresh_family_rate_limit,
+                        )
+                    except RateLimitError as exc:
+                        # Roll back transaction cleanly leaving `current` unrotated.
+                        uow.rollback()
+                        rl_reason: AuditReason = (
+                            "rate_limiter_saturated"
+                            if exc.details.get("saturated") is True
+                            else "refresh_family_rate_limited"
+                        )
+                        rl_meta: tuple[tuple[str, str | int | bool], ...] = (
+                            (
+                                ("family_id", str(current.family_id)),
+                                ("retry_after_seconds", exc.retry_after_seconds),
+                            )
+                            if exc.retry_after_seconds is not None
+                            else (("family_id", str(current.family_id)),)
+                        )
+                        return (
+                            None,
+                            None,
+                            None,
+                            None,
+                            SecurityAuditEvent(
+                                action="security.rate_limit",
+                                outcome="throttled",
+                                actor_user_id=current.user_id,
+                                reason=rl_reason,
+                                metadata=rl_meta,
+                                source="security",
+                            ),
+                            exc,
+                        )
 
                 new_raw_refresh, new_hash = self._token_service.issue_refresh_token()
                 new_expires_at = now + timedelta(
@@ -401,12 +651,43 @@ class AuthService:
                 current.replaced_by_session_id = replacement.id
                 uow.flush()
                 uow.commit()
-                return user, new_raw_refresh, replacement.id
+                return user, new_raw_refresh, replacement.id, current.family_id, None, None
 
-        user, new_raw_refresh, new_session_id = await asyncio.to_thread(_refresh_tx)
+        (
+            user,
+            new_raw_refresh,
+            new_session_id,
+            family_id,
+            audit_event,
+            error_to_raise,
+        ) = await asyncio.to_thread(_refresh_tx)
+
+        if audit_event is not None:
+            await self._publish_after_commit(audit_event)
+        if error_to_raise is not None:
+            raise error_to_raise
+
+        assert (
+            user is not None
+            and new_raw_refresh is not None
+            and new_session_id is not None
+            and family_id is not None
+        )
         access_token, _ = self._token_service.create_access_token(
             user_id=user.id,
             role=cast(UserRole, user.role),
+        )
+        await self._publish_after_commit(
+            SecurityAuditEvent(
+                action="auth.refresh",
+                outcome="success",
+                actor_user_id=user.id,
+                metadata=(
+                    ("family_id", str(family_id)),
+                    ("session_id", str(new_session_id)),
+                ),
+                source="security",
+            )
         )
         return AuthResult(
             user=user,
@@ -423,36 +704,52 @@ class AuthService:
 
         token_hash = self._token_service.hash_refresh_token(raw_refresh_token.strip())
 
-        def _logout_tx() -> bool:
+        def _logout_tx() -> tuple[bool, uuid.UUID | None, int]:
             with create_unit_of_work(self._db_manager) as uow:
                 user_repo = UserRepository(uow.session)
                 session_repo = AuthSessionRepository(uow.session)
 
                 owner_id = session_repo.get_user_id_by_token_hash(token_hash)
                 if owner_id is None:
-                    return False
+                    return False, None, 0
 
                 # Canonical lock order: lock `users` row first, then `auth_sessions`.
                 user_repo.get_by_id_for_update(owner_id)
                 current = session_repo.get_by_token_hash(token_hash, for_update=True)
                 if current is None:
-                    return False
+                    return False, None, 0
 
                 now = utc_now()
+                revoked_count = 0
                 if current.rotated_at is not None:
-                    session_repo.revoke_family(current.family_id, revoked_at=now)
+                    revoked_count = session_repo.revoke_family(
+                        current.family_id,
+                        revoked_at=now,
+                    )
                 elif current.revoked_at is None:
                     current.revoked_at = now
+                    revoked_count = 1
                     uow.flush()
                 uow.commit()
-                return True
+                return True, owner_id, revoked_count
 
-        return await asyncio.to_thread(_logout_tx)
+        revoked, owner_id, revoked_count = await asyncio.to_thread(_logout_tx)
+        if revoked:
+            await self._publish_after_commit(
+                SecurityAuditEvent(
+                    action="auth.logout",
+                    outcome="success",
+                    actor_user_id=owner_id,
+                    metadata=(("revoked_count", revoked_count),),
+                    source="security",
+                )
+            )
+        return revoked
 
     async def logout_all(self, *, user_id: uuid.UUID) -> int:
         """Revoke all active refresh sessions for ``user_id``."""
 
-        def _logout_all_tx() -> int:
+        def _logout_all_tx() -> tuple[int, int]:
             with create_unit_of_work(self._db_manager) as uow:
                 # Canonical lock order: lock `users` row first so any in-flight
                 # refresh commits before bulk revocation snapshots `auth_sessions`.
@@ -465,16 +762,37 @@ class AuthService:
                 prune_cutoff = now - timedelta(
                     seconds=self._session_prune_retention_seconds
                 )
-                AuthSessionRepository(uow.session).prune_stale_sessions(
+                pruned = AuthSessionRepository(uow.session).prune_stale_sessions(
                     now=now,
                     cutoff=prune_cutoff,
                     batch_size=50,
                     user_id=user_id,
                 )
                 uow.commit()
-                return revoked
+                return revoked, pruned
 
-        return await asyncio.to_thread(_logout_all_tx)
+        revoked, pruned = await asyncio.to_thread(_logout_all_tx)
+        await self._publish_after_commit(
+            SecurityAuditEvent(
+                action="auth.logout_all",
+                outcome="success",
+                actor_user_id=user_id,
+                metadata=(("revoked_count", revoked),),
+                source="security",
+            )
+        )
+        if pruned > 0:
+            await self._publish_after_commit(
+                SecurityAuditEvent(
+                    action="auth.sessions_pruned",
+                    outcome="success",
+                    actor_user_id=user_id,
+                    reason="retention_expired",
+                    metadata=(("pruned_count", pruned),),
+                    source="security",
+                )
+            )
+        return revoked
 
     async def prune_expired_sessions(
         self,
@@ -502,7 +820,18 @@ class AuthService:
                 uow.commit()
                 return deleted
 
-        return await asyncio.to_thread(_prune_tx)
+        deleted = await asyncio.to_thread(_prune_tx)
+        if deleted > 0:
+            await self._publish_after_commit(
+                SecurityAuditEvent(
+                    action="auth.sessions_pruned",
+                    outcome="success",
+                    reason="retention_expired",
+                    metadata=(("pruned_count", deleted),),
+                    source="security",
+                )
+            )
+        return deleted
 
 
 __all__ = ["AuthResult", "AuthService"]

@@ -17,14 +17,18 @@ from nexa_ai.core.database import DatabaseManager
 from nexa_ai.core.exceptions import (
     AuthenticationError,
     ConflictError,
+    NotFoundError,
     PermissionDeniedError,
+    RateLimitError,
     ValidationError,
 )
 from nexa_ai.core.orm import Base
 from nexa_ai.core.unit_of_work import create_unit_of_work
+from nexa_ai.monitoring import OperationalMetrics, SecurityAuditSubscriber
 from nexa_ai.security.auth import AuthService
-from nexa_ai.security.events import UserCreatedEvent
+from nexa_ai.security.events import SecurityAuditEvent, UserCreatedEvent
 from nexa_ai.security.passwords import PasswordService
+from nexa_ai.security.rate_limit import InMemoryRateLimiter, RateLimitPolicy
 from nexa_ai.security.repositories import AuthCredentialRepository, AuthSessionRepository
 from nexa_ai.security.services import UserService
 from nexa_ai.security.tokens import TokenService, hash_opaque_token
@@ -350,5 +354,263 @@ async def test_refresh_rejects_session_after_user_soft_deletion(tmp_path: Path) 
 
         with pytest.raises(AuthenticationError):
             await auth_service.refresh(raw_refresh_token=reg.refresh_token)
+    finally:
+        db_manager.dispose()
+
+
+def _security_payload(event: SecurityAuditEvent) -> dict[str, Any]:
+    """Extract security-relevant audit fields, excluding BaseEvent envelope fields."""
+    return {
+        "action": event.action,
+        "outcome": event.outcome,
+        "reason": event.reason,
+        "actor_user_id": event.actor_user_id,
+        "target_user_id": event.target_user_id,
+        "metadata": event.metadata,
+    }
+
+
+async def test_auth_and_admin_post_commit_audit_events_equivalence_and_isolation(
+    tmp_path: Path,
+) -> None:
+    db_manager = _make_sqlite_db_manager(tmp_path)
+    dispatcher = EventDispatcher()
+    recorded: list[SecurityAuditEvent] = []
+
+    async def _collect(ev: SecurityAuditEvent) -> None:
+        recorded.append(ev)
+
+    async def _always_fail(_ev: SecurityAuditEvent) -> None:
+        raise RuntimeError("Simulated broken audit subscriber")
+
+    # Register a deliberately raising subscriber alongside the collector to prove failure isolation.
+    dispatcher.subscribe(SecurityAuditEvent, _always_fail)
+    dispatcher.subscribe(SecurityAuditEvent, _collect)
+
+    token_service = TokenService(
+        signing_key=secrets.token_urlsafe(48),
+        access_token_ttl_seconds=300,
+        refresh_token_ttl_seconds=3600,
+    )
+    weak_pw_service = PasswordService(time_cost=1, memory_cost=8_192, parallelism=1)
+    strong_pw_service = PasswordService(time_cost=2, memory_cost=8_192, parallelism=1)
+    auth_service = AuthService(
+        db_manager=db_manager,
+        token_service=token_service,
+        password_service=weak_pw_service,
+        event_publisher=dispatcher,
+        max_active_sessions_per_user=2,
+    )
+    user_service = UserService(db_manager=db_manager, event_publisher=dispatcher)
+
+    try:
+        pw = "Audit-Isolation-Pass-2026!"
+        admin_reg = await auth_service.register(
+            email="audit-admin@example.com",
+            display_name="Audit Admin",
+            password=pw,
+        )
+        target_reg = await auth_service.register(
+            email="audit-target@example.com",
+            display_name="Audit Target",
+            password=pw,
+        )
+        # Verify post-commit register audit succeeded despite raising subscriber.
+        assert any(
+            e.action == "auth.register"
+            and e.outcome == "success"
+            and e.actor_user_id == target_reg.user.id
+            for e in recorded
+        )
+
+        # Duplicate registration emits failure (duplicate_email), never success.
+        recorded.clear()
+        with pytest.raises(ConflictError):
+            await auth_service.register(
+                email="audit-target@example.com",
+                display_name="Dup",
+                password=pw,
+            )
+        assert len(recorded) == 1
+        assert _security_payload(recorded[0]) == {
+            "action": "auth.register",
+            "outcome": "failure",
+            "reason": "duplicate_email",
+            "actor_user_id": None,
+            "target_user_id": None,
+            "metadata": (),
+        }
+
+        # Login failure equivalence: unknown email vs. wrong password emit identical
+        # security-relevant payload (excluding BaseEvent envelope fields).
+        recorded.clear()
+        with pytest.raises(AuthenticationError):
+            await auth_service.login(email="does-not-exist@example.com", password=pw)
+        unknown_email_event = recorded[-1]
+
+        with pytest.raises(AuthenticationError):
+            await auth_service.login(email="audit-target@example.com", password="Wrong-Pass-2026!")
+        wrong_pw_event = recorded[-1]
+
+        assert unknown_email_event.event_id != wrong_pw_event.event_id
+        assert _security_payload(unknown_email_event) == _security_payload(wrong_pw_event)
+        assert _security_payload(unknown_email_event) == {
+            "action": "auth.login",
+            "outcome": "failure",
+            "reason": "invalid_credentials",
+            "actor_user_id": None,
+            "target_user_id": None,
+            "metadata": (),
+        }
+
+        # Password rehash + session-cap eviction emit post-commit audit events.
+        rehash_auth = AuthService(
+            db_manager=db_manager,
+            token_service=token_service,
+            password_service=strong_pw_service,
+            event_publisher=dispatcher,
+            max_active_sessions_per_user=1,
+        )
+        recorded.clear()
+        await rehash_auth.login(email="audit-target@example.com", password=pw)
+        actions = {(e.action, e.outcome) for e in recorded}
+        assert ("auth.login", "success") in actions
+        assert ("auth.password_rehash", "success") in actions
+        assert ("auth.session_evicted", "success") in actions
+
+        # Admin role change emits post-commit admin.user_role_changed with actor & target IDs.
+        recorded.clear()
+        await user_service.set_user_role(
+            target_reg.user.id,
+            role="admin",
+            actor_user_id=admin_reg.user.id,
+        )
+        assert len(recorded) == 1
+        assert _security_payload(recorded[0]) == {
+            "action": "admin.user_role_changed",
+            "outcome": "success",
+            "reason": None,
+            "actor_user_id": admin_reg.user.id,
+            "target_user_id": target_reg.user.id,
+            "metadata": (("previous_role", "user"), ("new_role", "admin")),
+        }
+
+        # Failed role change (missing user) emits zero success audit events.
+        recorded.clear()
+        with pytest.raises(NotFoundError):
+            await user_service.set_user_role(
+                uuid.uuid4(),
+                role="admin",
+                actor_user_id=admin_reg.user.id,
+            )
+        assert recorded == []
+
+        # Admin soft-delete emits post-commit admin.user_deleted with actor & target IDs.
+        recorded.clear()
+        await user_service.soft_delete_user(
+            target_reg.user.id,
+            actor_user_id=admin_reg.user.id,
+        )
+        assert len(recorded) == 1
+        assert recorded[0].action == "admin.user_deleted"
+        assert recorded[0].outcome == "success"
+        assert recorded[0].actor_user_id == admin_reg.user.id
+        assert recorded[0].target_user_id == target_reg.user.id
+        meta = dict(recorded[0].metadata)
+        assert meta["previous_status"] == "active"
+        assert meta["new_status"] == "deleted"
+        assert int(meta["revoked_count"]) >= 1
+
+        # Re-deleting an already deleted user fails and emits zero audit events.
+        recorded.clear()
+        with pytest.raises(ConflictError):
+            await user_service.soft_delete_user(
+                target_reg.user.id,
+                actor_user_id=admin_reg.user.id,
+            )
+        assert recorded == []
+    finally:
+        db_manager.dispose()
+
+
+async def test_refresh_rate_limit_distinguishes_family_limit_and_saturation_with_metrics(
+    tmp_path: Path,
+) -> None:
+    db_manager = _make_sqlite_db_manager(tmp_path)
+    token_service = TokenService(signing_key=f"M1TestSecret_{secrets.token_urlsafe(32)}")
+    password_service = PasswordService(time_cost=1, memory_cost=8192, parallelism=1)
+    dispatcher = EventDispatcher()
+    metrics = OperationalMetrics()
+    subscriber = SecurityAuditSubscriber(metrics=metrics)
+    dispatcher.subscribe(SecurityAuditEvent, subscriber.handle)
+
+    recorded: list[SecurityAuditEvent] = []
+
+    async def _capture(event: SecurityAuditEvent) -> None:
+        recorded.append(event)
+
+    dispatcher.subscribe(SecurityAuditEvent, _capture)
+
+    try:
+        # 1. Normal per-family refresh rate limit -> refresh_family_rate_limited.
+        normal_limiter = InMemoryRateLimiter(max_keys=10, max_total_entries=50)
+        auth_normal = AuthService(
+            db_manager=db_manager,
+            token_service=token_service,
+            password_service=password_service,
+            event_publisher=dispatcher,
+            rate_limiter=normal_limiter,
+            refresh_family_rate_limit=RateLimitPolicy(max_requests=1, window_seconds=60.0),
+        )
+        reg = await auth_normal.register(
+            email="m1-refresh-normal@example.com",
+            display_name="M1 Normal",
+            password="M1-Valid-Password-2026!",
+        )
+        rotated = await auth_normal.refresh(raw_refresh_token=reg.refresh_token)
+
+        recorded.clear()
+        with pytest.raises(RateLimitError) as normal_exc:
+            await auth_normal.refresh(raw_refresh_token=rotated.refresh_token)
+        assert normal_exc.value.details.get("saturated") is not True
+        assert len(recorded) == 1
+        assert recorded[0].action == "security.rate_limit"
+        assert recorded[0].outcome == "throttled"
+        assert recorded[0].reason == "refresh_family_rate_limited"
+        assert recorded[0].actor_user_id == reg.user.id
+
+        snap_after_normal = metrics.snapshot()
+        assert snap_after_normal.throttle_events["refresh_family_rate_limited"] == 1
+        assert snap_after_normal.throttle_events.get("rate_limiter_saturated", 0) == 0
+
+        # 2. Saturated rate limiter (max_keys=1 pre-occupied) -> rate_limiter_saturated.
+        saturated_limiter = InMemoryRateLimiter(max_keys=1, max_total_entries=10)
+        saturated_limiter.check("occupied:key", RateLimitPolicy(max_requests=5, window_seconds=60))
+        auth_saturated = AuthService(
+            db_manager=db_manager,
+            token_service=token_service,
+            password_service=password_service,
+            event_publisher=dispatcher,
+            rate_limiter=saturated_limiter,
+            refresh_family_rate_limit=RateLimitPolicy(max_requests=5, window_seconds=60.0),
+        )
+        reg2 = await auth_saturated.register(
+            email="m1-refresh-sat@example.com",
+            display_name="M1 Saturated",
+            password="M1-Valid-Password-2026!",
+        )
+        recorded.clear()
+        with pytest.raises(RateLimitError) as sat_exc:
+            await auth_saturated.refresh(raw_refresh_token=reg2.refresh_token)
+        assert sat_exc.value.details.get("saturated") is True
+        assert len(recorded) == 1
+        assert recorded[0].action == "security.rate_limit"
+        assert recorded[0].outcome == "throttled"
+        assert recorded[0].reason == "rate_limiter_saturated"
+        assert recorded[0].actor_user_id == reg2.user.id
+
+        snap_after_sat = metrics.snapshot()
+        assert snap_after_sat.throttle_events["refresh_family_rate_limited"] == 1
+        assert snap_after_sat.throttle_events["rate_limiter_saturated"] == 1
     finally:
         db_manager.dispose()

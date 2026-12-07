@@ -29,6 +29,20 @@ class DatabaseHealth:
     latency_ms: float | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class DatabasePoolStatus:
+    """Read-only, sanitized SQLAlchemy connection pool telemetry snapshot."""
+
+    is_configured: bool
+    is_initialized: bool
+    pool_class: str | None = None
+    pool_size: int | None = None
+    checked_in: int | None = None
+    checked_out: int | None = None
+    overflow: int | None = None
+    max_overflow: int | None = None
+
+
 class DatabaseManager:
     """Manages SQLAlchemy Engine, pooling, health checks, and Session lifecycle."""
 
@@ -129,7 +143,7 @@ class DatabaseManager:
         if not self.is_configured:
             return DatabaseHealth(
                 state="not_configured",
-                detail="NEXA_DATABASE_URL is not set.",
+                detail="Database is not configured.",
                 latency_ms=None,
             )
 
@@ -156,6 +170,44 @@ class DatabaseManager:
                 detail="Database connectivity check failed.",
                 latency_ms=latency_ms,
             )
+
+    def get_pool_status(self) -> DatabasePoolStatus:
+        """Return a sanitized read-only pool snapshot without initializing an idle engine."""
+        if not self.is_configured or self._engine is None:
+            return DatabasePoolStatus(
+                is_configured=self.is_configured,
+                is_initialized=self._engine is not None,
+            )
+
+        pool = self._engine.pool
+        pool_class = type(pool).__name__
+
+        def _safe_int_call(attr: str) -> int | None:
+            fn = getattr(pool, attr, None)
+            if not callable(fn):
+                return None
+            try:
+                value = fn()
+            except Exception:
+                return None
+            return int(value) if isinstance(value, int) and not isinstance(value, bool) else None
+
+        max_overflow_raw = getattr(pool, "_max_overflow", None)
+        max_overflow = (
+            int(max_overflow_raw)
+            if isinstance(max_overflow_raw, int) and not isinstance(max_overflow_raw, bool)
+            else None
+        )
+        return DatabasePoolStatus(
+            is_configured=True,
+            is_initialized=True,
+            pool_class=pool_class,
+            pool_size=_safe_int_call("size"),
+            checked_in=_safe_int_call("checkedin"),
+            checked_out=_safe_int_call("checkedout"),
+            overflow=_safe_int_call("overflow"),
+            max_overflow=max_overflow,
+        )
 
     def dispose(self) -> None:
         """Dispose of connection pools cleanly during application shutdown."""
@@ -186,5 +238,6 @@ __all__ = [
     "DatabaseHealth",
     "DatabaseHealthState",
     "DatabaseManager",
+    "DatabasePoolStatus",
     "create_database_manager",
 ]

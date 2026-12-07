@@ -1,6 +1,7 @@
 """Domain service for Nexa-AI user identity and account lifecycle management."""
 
 import asyncio
+import contextlib
 import logging
 import re
 import uuid
@@ -18,7 +19,11 @@ from nexa_ai.core.exceptions import (
 )
 from nexa_ai.core.orm import utc_now
 from nexa_ai.core.unit_of_work import create_unit_of_work
-from nexa_ai.security.events import UserCreatedEvent, UserStatusChangedEvent
+from nexa_ai.security.events import (
+    SecurityAuditEvent,
+    UserCreatedEvent,
+    UserStatusChangedEvent,
+)
 from nexa_ai.security.models import User, UserRole, UserStatus
 from nexa_ai.security.repositories import AuthSessionRepository, UserRepository
 
@@ -67,19 +72,21 @@ class UserService:
         try:
             result = await self._event_publisher.publish(event, fail_fast=False)
             if result.has_failures:
-                logger.warning(
-                    "User domain event handlers reported failures after commit",
-                    extra={
-                        "event_type": event.name,
-                        "event_id": str(event.event_id),
-                        "failure_count": len(result.failures),
-                    },
-                )
+                with contextlib.suppress(Exception):
+                    logger.warning(
+                        "User domain event handlers reported failures after commit",
+                        extra={
+                            "event_type": event.name,
+                            "event_id": str(event.event_id),
+                            "failure_count": len(result.failures),
+                        },
+                    )
         except Exception:
-            logger.exception(
-                "User domain event publication failed after commit",
-                extra={"event_type": event.name, "event_id": str(event.event_id)},
-            )
+            with contextlib.suppress(Exception):
+                logger.exception(
+                    "User domain event publication failed after commit",
+                    extra={"event_type": event.name, "event_id": str(event.event_id)},
+                )
 
     async def create_user(
         self,
@@ -188,10 +195,15 @@ class UserService:
 
         return await asyncio.to_thread(_update_tx)
 
-    async def suspend_user(self, user_id: uuid.UUID) -> User:
+    async def suspend_user(
+        self,
+        user_id: uuid.UUID,
+        *,
+        actor_user_id: uuid.UUID | None = None,
+    ) -> User:
         """Transition an active user account to ``suspended`` (internal/admin domain op)."""
 
-        def _suspend_tx() -> tuple[User, UserStatus]:
+        def _suspend_tx() -> tuple[User, UserStatus, int]:
             with create_unit_of_work(self._db_manager) as uow:
                 repo = UserRepository(uow.session)
                 # Canonical lock order: lock `users` row first, then revoke sessions.
@@ -205,15 +217,15 @@ class UserService:
 
                 previous = cast(UserStatus, user.status)
                 user.status = "suspended"
-                AuthSessionRepository(uow.session).revoke_all_for_user(
+                revoked_count = AuthSessionRepository(uow.session).revoke_all_for_user(
                     user.id,
                     revoked_at=utc_now(),
                 )
                 uow.flush()
                 uow.commit()
-                return user, previous
+                return user, previous, revoked_count
 
-        user, previous = await asyncio.to_thread(_suspend_tx)
+        user, previous, revoked_count = await asyncio.to_thread(_suspend_tx)
 
         await self._publish_after_commit(
             UserStatusChangedEvent(
@@ -223,9 +235,28 @@ class UserService:
                 source="security",
             )
         )
+        await self._publish_after_commit(
+            SecurityAuditEvent(
+                action="admin.user_suspended",
+                outcome="success",
+                actor_user_id=actor_user_id,
+                target_user_id=user.id,
+                metadata=(
+                    ("previous_status", previous),
+                    ("new_status", "suspended"),
+                    ("revoked_count", revoked_count),
+                ),
+                source="security",
+            )
+        )
         return user
 
-    async def reactivate_user(self, user_id: uuid.UUID) -> User:
+    async def reactivate_user(
+        self,
+        user_id: uuid.UUID,
+        *,
+        actor_user_id: uuid.UUID | None = None,
+    ) -> User:
         """Transition a suspended user account back to ``active`` (internal/admin domain op)."""
 
         def _reactivate_tx() -> tuple[User, UserStatus]:
@@ -255,12 +286,30 @@ class UserService:
                 source="security",
             )
         )
+        await self._publish_after_commit(
+            SecurityAuditEvent(
+                action="admin.user_reactivated",
+                outcome="success",
+                actor_user_id=actor_user_id,
+                target_user_id=user.id,
+                metadata=(
+                    ("previous_status", previous),
+                    ("new_status", "active"),
+                ),
+                source="security",
+            )
+        )
         return user
 
-    async def soft_delete_user(self, user_id: uuid.UUID) -> User:
+    async def soft_delete_user(
+        self,
+        user_id: uuid.UUID,
+        *,
+        actor_user_id: uuid.UUID | None = None,
+    ) -> User:
         """Soft-delete a user account, preserving historical rows and freeing active email."""
 
-        def _delete_tx() -> tuple[User, UserStatus]:
+        def _delete_tx() -> tuple[User, UserStatus, int]:
             with create_unit_of_work(self._db_manager) as uow:
                 repo = UserRepository(uow.session)
                 # Canonical lock order: lock `users` row first, then revoke sessions.
@@ -274,15 +323,15 @@ class UserService:
                 now = utc_now()
                 user.status = "deleted"
                 user.deleted_at = now
-                AuthSessionRepository(uow.session).revoke_all_for_user(
+                revoked_count = AuthSessionRepository(uow.session).revoke_all_for_user(
                     user.id,
                     revoked_at=now,
                 )
                 uow.flush()
                 uow.commit()
-                return user, previous
+                return user, previous, revoked_count
 
-        user, previous = await asyncio.to_thread(_delete_tx)
+        user, previous, revoked_count = await asyncio.to_thread(_delete_tx)
 
         await self._publish_after_commit(
             UserStatusChangedEvent(
@@ -292,24 +341,58 @@ class UserService:
                 source="security",
             )
         )
+        await self._publish_after_commit(
+            SecurityAuditEvent(
+                action="admin.user_deleted",
+                outcome="success",
+                actor_user_id=actor_user_id,
+                target_user_id=user.id,
+                metadata=(
+                    ("previous_status", previous),
+                    ("new_status", "deleted"),
+                    ("revoked_count", revoked_count),
+                ),
+                source="security",
+            )
+        )
         return user
 
-
-    async def set_user_role(self, user_id: uuid.UUID, *, role: UserRole) -> User:
+    async def set_user_role(
+        self,
+        user_id: uuid.UUID,
+        *,
+        role: UserRole,
+        actor_user_id: uuid.UUID | None = None,
+    ) -> User:
         """Internal/admin helper to update a non-deleted user's role."""
 
-        def _role_tx() -> User:
+        def _role_tx() -> tuple[User, UserRole]:
             with create_unit_of_work(self._db_manager) as uow:
                 repo = UserRepository(uow.session)
-                user = repo.get_non_deleted_by_id(user_id)
-                if user is None:
+                user = repo.get_by_id_for_update(user_id)
+                if user is None or user.status == "deleted":
                     raise NotFoundError("User was not found.", details={"entity": "User"})
+                previous_role = cast(UserRole, user.role)
                 user.role = role
                 uow.flush()
                 uow.commit()
-                return user
+                return user, previous_role
 
-        return await asyncio.to_thread(_role_tx)
+        user, previous_role = await asyncio.to_thread(_role_tx)
+        await self._publish_after_commit(
+            SecurityAuditEvent(
+                action="admin.user_role_changed",
+                outcome="success",
+                actor_user_id=actor_user_id,
+                target_user_id=user.id,
+                metadata=(
+                    ("previous_role", previous_role),
+                    ("new_role", role),
+                ),
+                source="security",
+            )
+        )
+        return user
 
 
 __all__ = ["UserService", "normalize_display_name", "normalize_email"]

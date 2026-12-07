@@ -87,12 +87,26 @@
     - Enforces a single absolute deadline per ordinary API request (`30s`) and non-streaming AI turn (`125s`): Stage A aborts before upstream headers arrive and returns `504 Gateway Timeout`; Stage B uses the remaining budget (`deadline - now`, never restarted) to abort stalled upstream response bodies, error the downstream stream, and log a sanitized timeout event (`event`, `method`, `namespace`, `request_id`, `elapsed_ms`).
     - SSE endpoints (`/turns/stream`) are exempted from ordinary buffered response deadlines and stream unbuffered with full client-disconnect cancellation propagation.
 
+### 6. Observability, Security Audit Events & Admin Diagnostics (`monitoring/`, `security/events.py`, `api/v1/health.py`)
+
+- **In-Process, Log-Backed Security Audit Events (`SecurityAuditEvent`, `monitoring/audit.py`)**:
+  - Dispatched through the existing `EventDispatcher` to `SecurityAuditSubscriber`, which emits canonical structured JSON records on the dedicated `nexa_ai.security.audit` logger (automatically scrubbed by `SecretRedactionFilter` and correlated via `request_id`) and updates bounded counters.
+  - **Durability Boundary**: This is an **in-process, log-backed audit mechanism**, not a durable database audit table or tamper-proof SIEM. Long-term retention and tamper-evident storage depend on external log shipping/aggregation.
+  - **Failure Isolation**: `publish_audit_event()` and `SecurityAuditSubscriber.handle()` isolate all logging, subscriber, and metrics errors so an audit failure can never break authentication, authorization, or already-committed database writes.
+  - **Transaction Correctness**: State-changing operations (`auth.register`, `auth.login`, `auth.password_rehash`, `auth.session_evicted`, `auth.refresh`, `auth.logout`, `auth.logout_all`, `auth.sessions_pruned`, `admin.user_suspended`, `admin.user_reactivated`, `admin.user_deleted`, `admin.user_role_changed`) emit `"success"` audit events strictly **after** `uow.commit()`. Failed or rolled-back transactions never emit false `"success"` events. Pre-DB/non-transactional security rejections (`security.authentication`, `security.rbac`, `security.csrf`, `security.rate_limit`, `security.concurrency_limit`, `auth.login` invalid credentials) emit rejection-time events.
+  - **Privacy & Pseudonymous Identifiers**: `actor_user_id`, `target_user_id`, `session_id`, and `family_id` are **pseudonymous internal identifiers** (linkable to individuals via the identity store) retained in audit logs solely for administrative accountability, security triage, and refresh-family correlation under restricted operator log access. Audit events and logs strictly exclude raw email addresses, deterministic email hashes (`acct_hash`), IP addresses, passwords, JWTs, refresh tokens, CSRF tokens, token hashes, prompts, completions, and request bodies. Unknown-email and incorrect-password login failures produce identical security-relevant audit payloads (`action="auth.login"`, `outcome="failure"`, `reason="invalid_credentials"`, `actor_user_id=None`, `metadata=()`).
+- **Bounded Low-Cardinality Metrics (`monitoring/metrics.py`)**:
+  - Instance-scoped, `threading.Lock`-protected counters covering HTTP route groups (capped at 64 matched templates; unmatched 404 paths collapse to `"unmatched"`), finite `(action, outcome)` audit pairs, finite throttle reasons, turn/stream outcomes, and `413`/`400`/`422` rejections. Never accepts user IDs, session IDs, family IDs, IP addresses, IP-derived values, or request IDs as labels.
+- **Non-Blocking Health, Readiness & Admin Diagnostics (`api/v1/health.py`, `monitoring/diagnostics.py`)**:
+  - Public `/api/v1/health` and `/api/v1/health/ready` offload database probes via `asyncio.to_thread()` and omit internal environment-variable names from public detail strings.
+  - `GET /api/v1/system/diagnostics` is strictly protected by `Depends(require_admin)` (reusing the BFF `system` namespace), executes both its live DB connectivity probe and aggregate `auth_sessions` count query off the event loop via `asyncio.to_thread()`, and exposes strictly aggregate runtime telemetry (lifecycle state, DB health + read-only pool metrics, background task counts & sanitized failure types, active turn counts & caps, rate-limiter capacity snapshot, aggregate session counts, inference availability, and bounded metrics) with zero secrets, emails, IPs, or user/session identifiers.
+
 ---
 
 ## Deferred Security Roadmap
 
 - Distributed (Redis-backed) rate limiting for multi-worker / multi-replica deployments.
+- Durable/tamper-evident external SIEM or database audit ledger (subscribing to `SecurityAuditEvent`).
 - Strict Content-Security-Policy (CSP) with per-request nonces removing `script-src 'unsafe-inline'`.
 - OAuth/SSO, email verification, password-reset workflows, and MFA.
-- Structured security audit logging and admin diagnostics (Phase 2.5b).
 - User-controlled agent autonomy gates and tool execution sandboxing.

@@ -503,3 +503,11 @@ async def test_turns_rate_limit_and_concurrency_caps_preserve_upstream_503(
         )
         assert resp_503.status_code == 503
         assert resp_503.json()["error"]["code"] == "inference_provider_rate_limited"
+
+        # Phase 2.5b: verify bounded turn & concurrency throttle metrics recorded cleanly.
+        snap = app.state.metrics.snapshot()
+        assert snap.turns_completed == 2
+        assert snap.turns_failed == 1
+        assert snap.throttle_events["concurrent_turn_limit_per_user"] == 1
+        assert snap.throttle_events["concurrent_turn_limit_global"] == 1
+        assert snap.audit_events["security.concurrency_limit:throttled"] == 2

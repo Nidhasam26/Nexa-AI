@@ -1,5 +1,6 @@
 """Deterministic, idempotent application lifecycle coordinator."""
 
+import asyncio
 import logging
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Literal
@@ -112,7 +113,7 @@ class ApplicationLifecycle:
             self._task_manager.start()
 
             if self._db_manager.is_configured:
-                db_health = self._db_manager.check_connection()
+                db_health = await asyncio.to_thread(self._db_manager.check_connection)
                 if db_health.state == "healthy":
                     logger.info(
                         "Database connection verified at startup",

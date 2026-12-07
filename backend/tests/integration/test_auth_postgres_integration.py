@@ -20,7 +20,7 @@ from sqlalchemy import text
 from nexa_ai.api.dependencies import CSRF_HEADER_NAME
 from nexa_ai.core.config import Settings
 from nexa_ai.core.database import create_database_manager
-from nexa_ai.core.exceptions import AuthenticationError
+from nexa_ai.core.exceptions import AuthenticationError, ConflictError
 from nexa_ai.core.orm import utc_now
 from nexa_ai.core.unit_of_work import create_unit_of_work
 from nexa_ai.main import create_app
@@ -28,6 +28,7 @@ from nexa_ai.security import (
     AuthService,
     AuthSessionRepository,
     PasswordService,
+    SecurityAuditEvent,
     TokenService,
     UserService,
 )
@@ -600,5 +601,123 @@ async def test_postgres_production_startup_auth_hsts_and_refresh_family_limit(
                 },
             )
             assert reuse.status_code == 401
+    finally:
+        _cleanup_postgres_users(live_postgres_settings, created_user_ids)
+
+
+async def test_postgres_admin_diagnostics_pool_session_stats_and_post_commit_audit(
+    live_postgres_settings: Settings,
+    open_integration_app: Callable[..., Any],
+) -> None:
+    """Verify live PostgreSQL pool metrics, aggregate session stats, diagnostics, and audit."""
+    created_user_ids: list[uuid.UUID] = []
+    app_settings = Settings(
+        _env_file=None,
+        app_name="Nexa-AI-Obs-PG-IT",
+        env="testing",
+        secret_key=SecretStr(secrets.token_urlsafe(48)),
+        database_url=live_postgres_settings.database_url,
+        cors_origins="http://localhost:3000",
+        allowed_hosts="testserver",
+    )
+    admin_email = f"p25b-admin-{uuid.uuid4().hex[:10]}@example.com"
+    target_email = f"p25b-target-{uuid.uuid4().hex[:10]}@example.com"
+    pw = "PG-Observability-Test-2026!"
+
+    try:
+        async with open_integration_app(settings=app_settings) as (app, client):
+            captured_events: list[SecurityAuditEvent] = []
+
+            async def _capture(ev: SecurityAuditEvent) -> None:
+                captured_events.append(ev)
+
+            app.state.event_dispatcher.subscribe(SecurityAuditEvent, _capture)
+
+            # Register admin candidate + target user on live PostgreSQL.
+            admin_reg = (
+                await client.post(
+                    "/api/v1/auth/register",
+                    json={"email": admin_email, "display_name": "PG Admin", "password": pw},
+                )
+            ).json()
+            target_reg = (
+                await client.post(
+                    "/api/v1/auth/register",
+                    json={"email": target_email, "display_name": "PG Target", "password": pw},
+                )
+            ).json()
+            admin_id = uuid.UUID(admin_reg["user"]["id"])
+            target_id = uuid.UUID(target_reg["user"]["id"])
+            created_user_ids.extend([admin_id, target_id])
+
+            # 1. Standard user cannot access GET /api/v1/system/diagnostics (403).
+            assert (
+                await client.get(
+                    "/api/v1/system/diagnostics",
+                    headers={"Authorization": f"Bearer {admin_reg['access_token']}"},
+                )
+            ).status_code == 403
+
+            # 2. Promote admin via UserService (verifies post-commit admin.user_role_changed).
+            user_service = UserService(
+                db_manager=app.state.db_manager,
+                event_publisher=app.state.event_dispatcher,
+            )
+            captured_events.clear()
+            await user_service.set_user_role(admin_id, role="admin", actor_user_id=admin_id)
+            assert any(
+                e.action == "admin.user_role_changed"
+                and e.outcome == "success"
+                and e.actor_user_id == admin_id
+                and e.target_user_id == admin_id
+                and dict(e.metadata) == {"previous_role": "user", "new_role": "admin"}
+                for e in captured_events
+            )
+
+            # 3. Live PostgreSQL GET /api/v1/system/diagnostics returns 200 with real pool & stats.
+            diag = await client.get(
+                "/api/v1/system/diagnostics",
+                headers={"Authorization": f"Bearer {admin_reg['access_token']}"},
+            )
+            assert diag.status_code == 200
+            body = diag.json()
+            assert body["status"] == "ok"
+            assert body["database"]["state"] == "healthy"
+            assert body["database"]["pool"]["pool_class"] == "QueuePool"
+            assert body["database"]["pool"]["pool_size"] >= 1
+            assert body["database"]["pool"]["checked_in"] >= 0
+            assert body["sessions"]["available"] is True
+            assert body["sessions"]["active_sessions"] >= 2
+            assert body["sessions"]["total_sessions"] >= 2
+
+            # Zero direct secrets, emails, user IDs, or IPs in diagnostics response.
+            for forbidden in (admin_email, target_email, str(admin_id), str(target_id), pw):
+                assert forbidden not in diag.text
+
+            # 4. Soft-delete target user on live PG -> post-commit admin.user_deleted audit event.
+            captured_events.clear()
+            await user_service.soft_delete_user(target_id, actor_user_id=admin_id)
+            assert any(
+                e.action == "admin.user_deleted"
+                and e.outcome == "success"
+                and e.actor_user_id == admin_id
+                and e.target_user_id == target_id
+                and dict(e.metadata)["previous_status"] == "active"
+                and dict(e.metadata)["new_status"] == "deleted"
+                for e in captured_events
+            )
+
+            # 5. Re-deleting fails and emits ZERO success audit events (rollback integrity).
+            captured_events.clear()
+            with pytest.raises(ConflictError):
+                await user_service.soft_delete_user(target_id, actor_user_id=admin_id)
+            assert captured_events == []
+
+            # 6. Verify aggregate session stats reflect revoked session cleanly on live PG.
+            with create_unit_of_work(app.state.db_manager) as uow:
+                stats = AuthSessionRepository(uow.session).get_session_stats(now=utc_now())
+            assert stats.active_sessions >= 1
+            assert stats.expired_or_revoked_sessions >= 1
+            assert stats.total_sessions == stats.active_sessions + stats.expired_or_revoked_sessions
     finally:
         _cleanup_postgres_users(live_postgres_settings, created_user_ids)

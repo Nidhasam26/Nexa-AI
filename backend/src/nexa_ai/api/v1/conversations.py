@@ -12,6 +12,7 @@ from nexa_ai.api.dependencies import (
     get_active_turn_guard,
     get_actor_context,
     get_conversation_service,
+    get_event_dispatcher,
     get_turn_orchestrator,
     run_async_db_call,
     run_blocking_db_call,
@@ -28,10 +29,12 @@ from nexa_ai.api.v1.schemas import (
     UpdateConversationTitleRequest,
 )
 from nexa_ai.api.v1.sse import TurnStreamingResponse, serialize_turn_stream_event
-from nexa_ai.communication import ConversationService
-from nexa_ai.core.exceptions import NotFoundError
+from nexa_ai.communication import ConversationService, EventDispatcher
+from nexa_ai.core.exceptions import NotFoundError, RateLimitError
 from nexa_ai.core.repository import DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT, PageRequest
 from nexa_ai.intelligence import ActiveTurnGuard, TurnOrchestrator
+from nexa_ai.monitoring import publish_audit_event
+from nexa_ai.security import AuditReason, SecurityAuditEvent
 
 router = APIRouter(prefix="/conversations", tags=["conversations"])
 
@@ -232,6 +235,35 @@ async def create_user_message(
     return MessageResponse.from_model(message)
 
 
+async def _audit_concurrency_rejection(
+    dispatcher: EventDispatcher,
+    *,
+    actor_user_id: uuid.UUID,
+    exc: RateLimitError,
+) -> None:
+    reason: AuditReason = (
+        "concurrent_turn_limit_global"
+        if exc.error_code == "global_turn_capacity_exceeded"
+        else "concurrent_turn_limit_per_user"
+    )
+    meta = (
+        (("retry_after_seconds", exc.retry_after_seconds),)
+        if exc.retry_after_seconds is not None
+        else ()
+    )
+    await publish_audit_event(
+        dispatcher,
+        SecurityAuditEvent(
+            action="security.concurrency_limit",
+            outcome="throttled",
+            actor_user_id=actor_user_id,
+            reason=reason,
+            metadata=meta,
+            source="api",
+        ),
+    )
+
+
 @router.post(
     "/{conversation_id}/turns",
     response_model=TurnResponse,
@@ -244,19 +276,28 @@ async def create_conversation_turn(
     payload: CreateTurnRequest,
     actor: ActorContext = Depends(get_actor_context),  # noqa: B008
     orchestrator: TurnOrchestrator = Depends(get_turn_orchestrator),  # noqa: B008
+    dispatcher: EventDispatcher = Depends(get_event_dispatcher),  # noqa: B008
 ) -> TurnResponse:
     """Persist a user message, invoke the configured AI provider, and persist the reply."""
-    result = await run_async_db_call(
-        orchestrator.execute_turn(
-            conversation_id=conversation_id,
-            owner_id=actor.user_id,
-            content=payload.content,
-            metadata=payload.metadata,
-            temperature=payload.temperature,
-            max_output_tokens=payload.max_output_tokens,
-            top_p=payload.top_p,
+    try:
+        result = await run_async_db_call(
+            orchestrator.execute_turn(
+                conversation_id=conversation_id,
+                owner_id=actor.user_id,
+                content=payload.content,
+                metadata=payload.metadata,
+                temperature=payload.temperature,
+                max_output_tokens=payload.max_output_tokens,
+                top_p=payload.top_p,
+            )
         )
-    )
+    except RateLimitError as exc:
+        await _audit_concurrency_rejection(
+            dispatcher,
+            actor_user_id=actor.user_id,
+            exc=exc,
+        )
+        raise
     return TurnResponse.from_result(result)
 
 
@@ -271,19 +312,28 @@ async def stream_conversation_turn(
     request: Request,
     actor: ActorContext = Depends(get_actor_context),  # noqa: B008
     orchestrator: TurnOrchestrator = Depends(get_turn_orchestrator),  # noqa: B008
+    dispatcher: EventDispatcher = Depends(get_event_dispatcher),  # noqa: B008
 ) -> TurnStreamingResponse:
     """Validate and commit the user message first, then stream deltas over SSE."""
-    prepared = await run_async_db_call(
-        orchestrator.prepare_streaming_turn(
-            conversation_id=conversation_id,
-            owner_id=actor.user_id,
-            content=payload.content,
-            metadata=payload.metadata,
-            temperature=payload.temperature,
-            max_output_tokens=payload.max_output_tokens,
-            top_p=payload.top_p,
+    try:
+        prepared = await run_async_db_call(
+            orchestrator.prepare_streaming_turn(
+                conversation_id=conversation_id,
+                owner_id=actor.user_id,
+                content=payload.content,
+                metadata=payload.metadata,
+                temperature=payload.temperature,
+                max_output_tokens=payload.max_output_tokens,
+                top_p=payload.top_p,
+            )
         )
-    )
+    except RateLimitError as exc:
+        await _audit_concurrency_rejection(
+            dispatcher,
+            actor_user_id=actor.user_id,
+            exc=exc,
+        )
+        raise
 
     async def _sse_generator() -> AsyncIterator[str]:
         async for event in orchestrator.stream_prepared_turn(

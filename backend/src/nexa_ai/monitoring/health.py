@@ -1,5 +1,6 @@
 """Application health and readiness reporting service."""
 
+import asyncio
 from datetime import UTC, datetime
 from typing import Literal
 
@@ -72,11 +73,16 @@ class HealthService:
             else "not_configured"
         )
         detail = (
-            "NEXA_DATABASE_URL is configured; no DatabaseManager attached."
+            "Database is configured; no DatabaseManager attached."
             if self._settings.is_database_configured
-            else "NEXA_DATABASE_URL is not set."
+            else "Database is not configured."
         )
         return ComponentStatus(name="postgresql", state=state, detail=detail)
+
+    @property
+    def started_at(self) -> datetime:
+        """Return UTC startup timestamp used for uptime calculations."""
+        return self._started_at
 
     def get_health(self) -> HealthReport:
         """Build a live health report reflecting actual runtime connectivity."""
@@ -90,9 +96,9 @@ class HealthService:
             if self._settings.is_qdrant_configured
             else "not_configured",
             detail=(
-                "NEXA_QDRANT_URL is configured; live vector store ping is not yet enabled."
+                "Vector store is configured; live probe is not yet enabled."
                 if self._settings.is_qdrant_configured
-                else "NEXA_QDRANT_URL is not set."
+                else "Vector store is not configured."
             ),
         )
 
@@ -125,3 +131,11 @@ class HealthService:
             timestamp=now,
             database=postgres_component,
         )
+
+    async def get_health_async(self) -> HealthReport:
+        """Run the live health report off the asyncio event loop via ``asyncio.to_thread``."""
+        return await asyncio.to_thread(self.get_health)
+
+    async def get_readiness_async(self) -> ReadinessReport:
+        """Run the live readiness probe off the asyncio event loop via ``asyncio.to_thread``."""
+        return await asyncio.to_thread(self.get_readiness)

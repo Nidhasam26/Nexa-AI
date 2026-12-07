@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import io
+import json
+import logging
 import secrets
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -18,9 +22,10 @@ from sqlalchemy import event
 from nexa_ai.api.dependencies import CSRF_HEADER_NAME
 from nexa_ai.core.config import Settings
 from nexa_ai.core.exceptions import ConfigurationError
+from nexa_ai.core.logging import JsonLogFormatter
 from nexa_ai.core.orm import Base
 from nexa_ai.main import create_app
-from nexa_ai.security import UserService
+from nexa_ai.security import SecretRedactionFilter, UserService
 
 pytestmark = pytest.mark.api
 
@@ -647,3 +652,221 @@ async def test_auth_refresh_family_rate_limit_and_reuse_precedence(tmp_path: Pat
             },
         )
         assert after_reuse.status_code == 401
+
+
+async def test_auth_audit_logs_cover_jwt_csrf_rbac_admin_and_privacy_invariants(
+    tmp_path: Path,
+) -> None:
+    async with _open_auth_app(
+        tmp_path,
+        rate_limit_login_ip_requests=50,
+        rate_limit_login_account_requests=50,
+    ) as (app, client):
+        audit_stream = io.StringIO()
+        handler = logging.StreamHandler(audit_stream)
+        handler.setFormatter(JsonLogFormatter())
+        handler.addFilter(SecretRedactionFilter())
+        audit_log = logging.getLogger("nexa_ai.security.audit")
+        audit_log.addHandler(handler)
+
+        pw = "Audit-API-Strong-Pass-2026!"
+        alice_email = "audit-api-alice@example.com"
+        bob_email = "audit-api-bob@example.com"
+        try:
+            alice_reg = (
+                await client.post(
+                    "/api/v1/auth/register",
+                    json={"email": alice_email, "display_name": "Alice", "password": pw},
+                )
+            ).json()
+            bob_reg = (
+                await client.post(
+                    "/api/v1/auth/register",
+                    json={"email": bob_email, "display_name": "Bob", "password": pw},
+                )
+            ).json()
+            alice_id = uuid.UUID(alice_reg["user"]["id"])
+            bob_id = uuid.UUID(bob_reg["user"]["id"])
+            alice_token = alice_reg["access_token"]
+            bob_token = bob_reg["access_token"]
+
+            # 1. Unknown-email vs wrong-password login failures produce identical audit payload.
+            assert (
+                await client.post(
+                    "/api/v1/auth/login",
+                    json={"email": "ghost-user@example.com", "password": pw},
+                    headers={"X-Request-ID": "req-login-unknown"},
+                )
+            ).status_code == 401
+            assert (
+                await client.post(
+                    "/api/v1/auth/login",
+                    json={"email": bob_email, "password": "Wrong-Password-2026!"},
+                    headers={"X-Request-ID": "req-login-wrongpw"},
+                )
+            ).status_code == 401
+
+            # 2. JWT/Bearer authentication failure reasons: missing, invalid, expired.
+            assert (
+                await client.get(
+                    "/api/v1/users/me",
+                    headers={"X-Request-ID": "req-jwt-missing"},
+                )
+            ).status_code == 401
+            assert (
+                await client.get(
+                    "/api/v1/users/me",
+                    headers={
+                        "Authorization": "Bearer not.a.valid.jwt.token",
+                        "X-Request-ID": "req-jwt-invalid",
+                    },
+                )
+            ).status_code == 401
+
+            expired_token, _ = app.state.token_service.create_access_token(
+                user_id=bob_id,
+                role="user",
+                now=datetime.now(tz=UTC) - timedelta(hours=2),
+                ttl_seconds=60,
+            )
+            assert (
+                await client.get(
+                    "/api/v1/users/me",
+                    headers={
+                        "Authorization": f"Bearer {expired_token}",
+                        "X-Request-ID": "req-jwt-expired",
+                    },
+                )
+            ).status_code == 401
+
+            # 3. CSRF rejection (cross-site) emits security.csrf denied.
+            assert (
+                await client.post(
+                    "/api/v1/auth/refresh",
+                    headers={
+                        "Sec-Fetch-Site": "cross-site",
+                        "X-Request-ID": "req-csrf-cross",
+                    },
+                )
+            ).status_code == 403
+
+            # 4. RBAC denial + admin suspend & reactivate with actor attribution.
+            assert (
+                await client.post(
+                    f"/api/v1/users/{bob_id}/suspend",
+                    headers={
+                        "Authorization": f"Bearer {alice_token}",
+                        "X-Request-ID": "req-rbac-deny",
+                    },
+                )
+            ).status_code == 403
+
+            user_service = UserService(
+                db_manager=app.state.db_manager,
+                event_publisher=app.state.event_dispatcher,
+            )
+            await user_service.set_user_role(alice_id, role="admin", actor_user_id=alice_id)
+
+            # Admin self-suspend denied -> 409 + self_suspend_forbidden audit event.
+            assert (
+                await client.post(
+                    f"/api/v1/users/{alice_id}/suspend",
+                    headers={
+                        "Authorization": f"Bearer {alice_token}",
+                        "X-Request-ID": "req-self-susp",
+                    },
+                )
+            ).status_code == 409
+
+            # Admin suspends Bob -> Bob's JWT triggers account_suspended auth denial.
+            assert (
+                await client.post(
+                    f"/api/v1/users/{bob_id}/suspend",
+                    headers={
+                        "Authorization": f"Bearer {alice_token}",
+                        "X-Request-ID": "req-admin-susp",
+                    },
+                )
+            ).status_code == 200
+            assert (
+                await client.get(
+                    "/api/v1/users/me",
+                    headers={
+                        "Authorization": f"Bearer {bob_token}",
+                        "X-Request-ID": "req-jwt-suspended",
+                    },
+                )
+            ).status_code == 403
+
+            # Admin reactivates Bob -> actor_user_id == alice_id, target_user_id == bob_id.
+            assert (
+                await client.post(
+                    f"/api/v1/users/{bob_id}/reactivate",
+                    headers={
+                        "Authorization": f"Bearer {alice_token}",
+                        "X-Request-ID": "req-admin-react",
+                    },
+                )
+            ).status_code == 200
+        finally:
+            audit_log.removeHandler(handler)
+
+        raw_output = audit_stream.getvalue()
+        entries = [json.loads(line) for line in raw_output.strip().splitlines() if line.strip()]
+        by_req = {e.get("request_id"): e["context"] for e in entries if e.get("request_id")}
+
+        # Unknown email vs wrong password have identical security-relevant audit fields.
+        def _sec_fields(ctx: dict[str, Any]) -> dict[str, Any]:
+            return {
+                k: ctx.get(k)
+                for k in (
+                    "audit_action",
+                    "audit_outcome",
+                    "audit_reason",
+                    "actor_user_id",
+                    "target_user_id",
+                    "audit_metadata",
+                )
+            }
+
+        assert _sec_fields(by_req["req-login-unknown"]) == _sec_fields(
+            by_req["req-login-wrongpw"]
+        )
+        assert by_req["req-login-unknown"]["audit_reason"] == "invalid_credentials"
+
+        # JWT/Bearer auth failure reasons verified.
+        assert by_req["req-jwt-missing"]["audit_reason"] == "missing_credentials"
+        assert by_req["req-jwt-invalid"]["audit_reason"] == "invalid_token"
+        assert by_req["req-jwt-expired"]["audit_reason"] == "expired_token"
+        assert by_req["req-jwt-suspended"]["audit_reason"] == "account_suspended"
+        assert by_req["req-jwt-suspended"]["actor_user_id"] == str(bob_id)
+
+        # CSRF, RBAC, self-suspend, and admin suspend/reactivate actor attribution verified.
+        assert by_req["req-csrf-cross"]["audit_action"] == "security.csrf"
+        assert by_req["req-csrf-cross"]["audit_reason"] == "cross_site_fetch"
+        assert by_req["req-rbac-deny"]["audit_action"] == "security.rbac"
+        assert by_req["req-rbac-deny"]["audit_reason"] == "admin_required"
+        assert by_req["req-self-susp"]["audit_reason"] == "self_suspend_forbidden"
+
+        assert by_req["req-admin-susp"]["audit_action"] == "admin.user_suspended"
+        assert by_req["req-admin-susp"]["actor_user_id"] == str(alice_id)
+        assert by_req["req-admin-susp"]["target_user_id"] == str(bob_id)
+
+        assert by_req["req-admin-react"]["audit_action"] == "admin.user_reactivated"
+        assert by_req["req-admin-react"]["actor_user_id"] == str(alice_id)
+        assert by_req["req-admin-react"]["target_user_id"] == str(bob_id)
+
+        # Strict privacy check: zero raw emails, acct_hash, IPs, passwords, or raw JWTs.
+        for forbidden in (
+            alice_email,
+            bob_email,
+            "ghost-user@example.com",
+            pw,
+            alice_token,
+            bob_token,
+            expired_token,
+            "acct_hash",
+            "client_ip",
+            "127.0.0.1",
+        ):
+            assert forbidden not in raw_output

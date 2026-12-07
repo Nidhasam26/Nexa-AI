@@ -31,12 +31,18 @@ from nexa_ai.core.logging import (
 )
 from nexa_ai.inference import create_inference_provider
 from nexa_ai.intelligence import ActiveTurnGuard
-from nexa_ai.monitoring.health import HealthService
+from nexa_ai.monitoring import (
+    AdminDiagnosticsService,
+    HealthService,
+    OperationalMetrics,
+    SecurityAuditSubscriber,
+)
 from nexa_ai.security import (
     InMemoryRateLimiter,
     PasswordService,
     RequestSizeLimitMiddleware,
     SecretRedactionFilter,
+    SecurityAuditEvent,
     SecurityHeadersMiddleware,
     TokenService,
     parse_ip_networks,
@@ -77,6 +83,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         max_concurrent_turns_global=runtime_settings.inference_max_concurrent_turns_global,
     )
     event_dispatcher = EventDispatcher()
+    metrics = OperationalMetrics()
+    audit_subscriber = SecurityAuditSubscriber(metrics=metrics)
+    event_dispatcher.subscribe(SecurityAuditEvent, audit_subscriber.handle)
     task_manager = BackgroundTaskManager(
         max_concurrent_tasks=runtime_settings.max_background_tasks,
         shutdown_timeout_seconds=runtime_settings.task_shutdown_timeout_seconds,
@@ -96,6 +105,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         event_dispatcher=event_dispatcher,
         task_manager=task_manager,
         shutdown_hooks=tuple(shutdown_hooks_list),
+    )
+    diagnostics_service = AdminDiagnosticsService(
+        settings=runtime_settings,
+        db_manager=db_manager,
+        lifecycle=lifecycle,
+        task_manager=task_manager,
+        active_turn_guard=active_turn_guard,
+        rate_limiter=rate_limiter,
+        metrics=metrics,
+        inference_provider=inference_provider,
+        started_at=health_service.started_at,
     )
 
     @asynccontextmanager
@@ -142,6 +162,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.state.inference_provider = inference_provider
     application.state.active_turn_guard = active_turn_guard
     application.state.event_dispatcher = event_dispatcher
+    application.state.metrics = metrics
+    application.state.audit_subscriber = audit_subscriber
+    application.state.diagnostics_service = diagnostics_service
     application.state.task_manager = task_manager
     application.state.lifecycle = lifecycle
 
@@ -152,6 +175,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.add_middleware(
         RequestSizeLimitMiddleware,
         max_body_bytes=runtime_settings.max_request_body_bytes,
+        on_payload_too_large=metrics.record_payload_too_large,
+        on_invalid_content_length=metrics.record_invalid_content_length,
     )
     application.add_middleware(
         UnhandledExceptionMiddleware,
@@ -181,9 +206,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         hsts_max_age=runtime_settings.security_hsts_max_age,
         trust_proxy_proto=runtime_settings.security_trust_proxy_proto,
     )
-    application.add_middleware(RequestContextMiddleware)
+    application.add_middleware(
+        RequestContextMiddleware,
+        on_request_complete=lambda method, route, status_code: metrics.record_http_request(
+            method=method,
+            route_template=route,
+            status_code=status_code,
+        ),
+    )
 
-    register_exception_handlers(application)
+    register_exception_handlers(
+        application,
+        on_validation_error=metrics.record_validation_error,
+    )
     application.include_router(api_router)
 
     return application

@@ -1,10 +1,25 @@
 """Pure ASGI HTTP security headers and request payload size protection middleware."""
 
+import contextlib
 import json
+import logging
+import re
+from collections.abc import Callable
 from typing import Any
 
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
+logger = logging.getLogger("nexa_ai.security.middleware")
+
+_UUID_SEGMENT_RE = re.compile(
+    r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
+)
+
+
+def normalize_logged_path(raw_path: str) -> str:
+    """Replace raw UUID segments with ``:uuid`` so logs do not expose entity IDs."""
+    return _UUID_SEGMENT_RE.sub(":uuid", raw_path)
 
 
 class _PayloadTooLargeError(Exception):
@@ -112,9 +127,40 @@ class SecurityHeadersMiddleware:
 class RequestSizeLimitMiddleware:
     """Rejects oversized or malformed-length HTTP request bodies with HTTP 413/400."""
 
-    def __init__(self, app: ASGIApp, *, max_body_bytes: int) -> None:
+    def __init__(
+        self,
+        app: ASGIApp,
+        *,
+        max_body_bytes: int,
+        on_payload_too_large: Callable[[], None] | None = None,
+        on_invalid_content_length: Callable[[], None] | None = None,
+    ) -> None:
         self.app = app
         self._max_body_bytes = max_body_bytes
+        self._on_payload_too_large = on_payload_too_large
+        self._on_invalid_content_length = on_invalid_content_length
+
+    def _record_payload_too_large(self, *, method: str, path: str) -> None:
+        logger.warning(
+            "Request body rejected: payload too large",
+            extra={
+                "method": method,
+                "path": normalize_logged_path(path),
+                "max_body_bytes": self._max_body_bytes,
+            },
+        )
+        if self._on_payload_too_large is not None:
+            with contextlib.suppress(Exception):
+                self._on_payload_too_large()
+
+    def _record_invalid_content_length(self, *, method: str, path: str) -> None:
+        logger.warning(
+            "Request rejected: invalid Content-Length header",
+            extra={"method": method, "path": normalize_logged_path(path)},
+        )
+        if self._on_invalid_content_length is not None:
+            with contextlib.suppress(Exception):
+                self._on_invalid_content_length()
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -122,6 +168,8 @@ class RequestSizeLimitMiddleware:
             return
 
         request_id: str | None = scope.get("state", {}).get("request_id")
+        method = str(scope.get("method", ""))
+        path = str(scope.get("path", ""))
         headers = Headers(scope=scope)
         raw_content_length = headers.get("content-length")
 
@@ -129,6 +177,7 @@ class RequestSizeLimitMiddleware:
             try:
                 content_length = int(raw_content_length)
             except ValueError:
+                self._record_invalid_content_length(method=method, path=path)
                 await _send_json_error(
                     send,
                     status_code=400,
@@ -139,6 +188,7 @@ class RequestSizeLimitMiddleware:
                 return
 
             if content_length < 0:
+                self._record_invalid_content_length(method=method, path=path)
                 await _send_json_error(
                     send,
                     status_code=400,
@@ -149,6 +199,7 @@ class RequestSizeLimitMiddleware:
                 return
 
             if content_length > self._max_body_bytes:
+                self._record_payload_too_large(method=method, path=path)
                 await _send_json_error(
                     send,
                     status_code=413,
@@ -190,6 +241,7 @@ class RequestSizeLimitMiddleware:
             limit_exceeded = True
 
         if limit_exceeded and not response_started:
+            self._record_payload_too_large(method=method, path=path)
             await _send_json_error(
                 send,
                 status_code=413,

@@ -144,6 +144,16 @@ class ActiveTurnGuard:
         """Return the number of currently active in-process turns."""
         return len(self._active)
 
+    @property
+    def max_concurrent_turns_per_user(self) -> int:
+        """Return the configured per-user concurrent turn cap."""
+        return self._max_per_user
+
+    @property
+    def max_concurrent_turns_global(self) -> int:
+        """Return the configured process-wide concurrent turn cap."""
+        return self._max_global
+
     def active_count_for_user(self, owner_id: uuid.UUID) -> int:
         """Return the number of active in-process turns currently held by ``owner_id``."""
         return sum(1 for (uid, _) in self._active if uid == owner_id)
@@ -436,6 +446,10 @@ class TurnOrchestrator:
         stream_idle_timeout_seconds: float = 30.0,
         stream_max_duration_seconds: float = 180.0,
         default_system_prompt: str | None = None,
+        on_turn_outcome: (
+            Callable[[Literal["turn", "stream"], Literal["completed", "failed", "cancelled"]], None]
+            | None
+        ) = None,
     ) -> None:
         self._conversation_service = conversation_service
         self._inference_provider = inference_provider
@@ -451,6 +465,16 @@ class TurnOrchestrator:
             if default_system_prompt and default_system_prompt.strip()
             else None
         )
+        self._on_turn_outcome = on_turn_outcome
+
+    def _record_outcome(
+        self,
+        kind: Literal["turn", "stream"],
+        outcome: Literal["completed", "failed", "cancelled"],
+    ) -> None:
+        if self._on_turn_outcome is not None:
+            with contextlib.suppress(Exception):
+                self._on_turn_outcome(kind, outcome)
 
     def _build_generation_config(
         self,
@@ -527,6 +551,15 @@ class TurnOrchestrator:
         )
 
         handle = self._active_turn_guard.acquire(owner_id, conversation_id)
+        outcome_recorded = False
+
+        def _record_turn_outcome(outcome: Literal["completed", "failed", "cancelled"]) -> None:
+            nonlocal outcome_recorded
+            if outcome_recorded:
+                return
+            outcome_recorded = True
+            self._record_outcome("turn", outcome)
+
         try:
             # Phase 1 (Short DB Tx A): Validate owner & conversation, persist user
             # message, load bounded recent history, commit and release DB connection.
@@ -551,76 +584,85 @@ class TurnOrchestrator:
                 timeout_seconds=self._timeout_seconds,
             )
 
-            # Phase 2 (External Inference — ZERO database connections held).
             try:
-                response = await self._inference_provider.generate(inference_request)
-                if not response.content or not response.content.strip():
-                    raise InferenceResponseError(
-                        provider=self._inference_provider.provider_name,
-                        reason="empty_or_blocked_content",
+                # Phase 2 (External Inference — ZERO database connections held).
+                try:
+                    response = await self._inference_provider.generate(inference_request)
+                    if not response.content or not response.content.strip():
+                        raise InferenceResponseError(
+                            provider=self._inference_provider.provider_name,
+                            reason="empty_or_blocked_content",
+                        )
+                    if len(response.content) > MAX_MESSAGE_CONTENT_LENGTH:
+                        raise InferenceResponseError(
+                            provider=self._inference_provider.provider_name,
+                            reason="output_too_large",
+                        )
+                except InferenceError as exc:
+                    _record_turn_outcome("failed")
+                    exc.details["user_message_id"] = str(user_message.id)
+                    logger.warning(
+                        "Inference failed after user message persisted; user message preserved",
+                        extra={
+                            "conversation_id": str(conversation_id),
+                            "user_message_id": str(user_message.id),
+                            "provider": exc.provider,
+                            "error_code": exc.error_code,
+                            "retryable": exc.retryable,
+                        },
                     )
-                if len(response.content) > MAX_MESSAGE_CONTENT_LENGTH:
-                    raise InferenceResponseError(
-                        provider=self._inference_provider.provider_name,
-                        reason="output_too_large",
-                    )
-            except InferenceError as exc:
-                exc.details["user_message_id"] = str(user_message.id)
-                logger.warning(
-                    "Inference failed after user message persisted; user message preserved",
+                    raise
+
+                # Phase 3 (Short DB Tx B): Revalidate user status, ownership, and active
+                # conversation status under FOR UPDATE before persisting assistant reply.
+                handle.mark_persisting()
+                assistant_metadata = self._build_assistant_metadata(
+                    provider=response.provider,
+                    model=response.model,
+                    user_message_id=user_message.id,
+                    finish_reason=response.finish_reason,
+                    latency_ms=response.latency_ms,
+                    usage=response.usage,
+                )
+
+                assistant_message = await self._conversation_service.append_generated_message(
+                    conversation_id=conversation_id,
+                    owner_id=owner_id,
+                    role="assistant",
+                    content=response.content,
+                    metadata=assistant_metadata,
+                )
+
+                logger.info(
+                    "Conversation turn completed",
                     extra={
                         "conversation_id": str(conversation_id),
                         "user_message_id": str(user_message.id),
-                        "provider": exc.provider,
-                        "error_code": exc.error_code,
-                        "retryable": exc.retryable,
+                        "assistant_message_id": str(assistant_message.id),
+                        "provider": response.provider,
+                        "model": response.model,
+                        "finish_reason": response.finish_reason,
+                        "latency_ms": response.latency_ms,
                     },
                 )
+
+                _record_turn_outcome("completed")
+                return TurnResult(
+                    conversation_id=conversation_id,
+                    user_message=user_message,
+                    assistant_message=assistant_message,
+                    provider=response.provider,
+                    model=response.model,
+                    finish_reason=response.finish_reason,
+                    usage=response.usage,
+                    latency_ms=response.latency_ms,
+                )
+            except asyncio.CancelledError:
+                _record_turn_outcome("cancelled")
                 raise
-
-            # Phase 3 (Short DB Tx B): Revalidate user status, ownership, and active
-            # conversation status under FOR UPDATE before persisting assistant reply.
-            handle.mark_persisting()
-            assistant_metadata = self._build_assistant_metadata(
-                provider=response.provider,
-                model=response.model,
-                user_message_id=user_message.id,
-                finish_reason=response.finish_reason,
-                latency_ms=response.latency_ms,
-                usage=response.usage,
-            )
-
-            assistant_message = await self._conversation_service.append_generated_message(
-                conversation_id=conversation_id,
-                owner_id=owner_id,
-                role="assistant",
-                content=response.content,
-                metadata=assistant_metadata,
-            )
-
-            logger.info(
-                "Conversation turn completed",
-                extra={
-                    "conversation_id": str(conversation_id),
-                    "user_message_id": str(user_message.id),
-                    "assistant_message_id": str(assistant_message.id),
-                    "provider": response.provider,
-                    "model": response.model,
-                    "finish_reason": response.finish_reason,
-                    "latency_ms": response.latency_ms,
-                },
-            )
-
-            return TurnResult(
-                conversation_id=conversation_id,
-                user_message=user_message,
-                assistant_message=assistant_message,
-                provider=response.provider,
-                model=response.model,
-                finish_reason=response.finish_reason,
-                usage=response.usage,
-                latency_ms=response.latency_ms,
-            )
+            except Exception:
+                _record_turn_outcome("failed")
+                raise
         finally:
             self._active_turn_guard.release(
                 owner_id,
@@ -740,6 +782,17 @@ class TurnOrchestrator:
                         timeout=2.0,
                     )
 
+        outcome_recorded = False
+
+        def _record_stream_outcome(
+            outcome: Literal["completed", "failed", "cancelled"],
+        ) -> None:
+            nonlocal outcome_recorded
+            if outcome_recorded:
+                return
+            outcome_recorded = True
+            self._record_outcome("stream", outcome)
+
         try:
             yield TurnStartedEvent(
                 turn_id=handle.turn_id,
@@ -777,6 +830,7 @@ class TurnOrchestrator:
                             "chunk_count": chunk_index,
                         },
                     )
+                    _record_stream_outcome("cancelled")
                     if reason != "client_disconnected" and not await _check_disconnected():
                         yield TurnCancelledEvent(
                             turn_id=handle.turn_id,
@@ -802,6 +856,7 @@ class TurnOrchestrator:
                             "chunk_count": chunk_index,
                         },
                     )
+                    _record_stream_outcome("failed")
                     yield TurnErrorEvent(
                         turn_id=handle.turn_id,
                         conversation_id=prepared.conversation_id,
@@ -864,6 +919,7 @@ class TurnOrchestrator:
                             "chunk_count": chunk_index,
                         },
                     )
+                    _record_stream_outcome("failed")
                     yield TurnErrorEvent(
                         turn_id=handle.turn_id,
                         conversation_id=prepared.conversation_id,
@@ -889,6 +945,7 @@ class TurnOrchestrator:
                             "error_type": type(unexpected_exc).__name__,
                         },
                     )
+                    _record_stream_outcome("failed")
                     yield TurnErrorEvent(
                         turn_id=handle.turn_id,
                         conversation_id=prepared.conversation_id,
@@ -929,6 +986,7 @@ class TurnOrchestrator:
                                 "chunk_count": chunk_index,
                             },
                         )
+                        _record_stream_outcome("failed")
                         yield TurnErrorEvent(
                             turn_id=handle.turn_id,
                             conversation_id=prepared.conversation_id,
@@ -955,6 +1013,7 @@ class TurnOrchestrator:
                 if not handle.is_cancelled:
                     handle.request_cancel("client_disconnected")
                 reason = handle.cancel_reason or "user_cancelled"
+                _record_stream_outcome("cancelled")
                 if reason != "client_disconnected" and not await _check_disconnected():
                     yield TurnCancelledEvent(
                         turn_id=handle.turn_id,
@@ -967,6 +1026,7 @@ class TurnOrchestrator:
 
             combined_text = "".join(chunks)
             if not combined_text or not combined_text.strip():
+                _record_stream_outcome("failed")
                 empty_exc = InferenceResponseError(
                     provider=provider.provider_name,
                     reason="empty_or_blocked_content",
@@ -1027,6 +1087,7 @@ class TurnOrchestrator:
                 )
                 details = dict(exc.details)
                 details["user_message_id"] = str(prepared.user_message.id)
+                _record_stream_outcome("failed")
                 yield TurnErrorEvent(
                     turn_id=handle.turn_id,
                     conversation_id=prepared.conversation_id,
@@ -1048,6 +1109,7 @@ class TurnOrchestrator:
                         "error_type": type(exc).__name__,
                     },
                 )
+                _record_stream_outcome("failed")
                 yield TurnErrorEvent(
                     turn_id=handle.turn_id,
                     conversation_id=prepared.conversation_id,
@@ -1084,6 +1146,7 @@ class TurnOrchestrator:
                     "latency_ms": latency_ms,
                 },
             )
+            _record_stream_outcome("completed")
             yield TurnCompletedEvent(
                 turn_id=handle.turn_id,
                 conversation_id=prepared.conversation_id,
@@ -1091,8 +1154,17 @@ class TurnOrchestrator:
                 request_id=prepared.request_id,
             )
         except asyncio.CancelledError:
+            _record_stream_outcome("cancelled")
             if not handle.is_cancelled and not handle.is_persisting:
                 handle.request_cancel("client_disconnected")
+            raise
+        except GeneratorExit:
+            _record_stream_outcome("cancelled")
+            if not handle.is_cancelled and not handle.is_persisting:
+                handle.request_cancel("client_disconnected")
+            raise
+        except Exception:
+            _record_stream_outcome("failed")
             raise
         finally:
             await _stop_producer()

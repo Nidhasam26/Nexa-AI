@@ -1,15 +1,92 @@
-"""Privacy-safe domain events for the Nexa-AI identity domain.
+"""Typed domain and security audit events for the Nexa-AI identity domain.
 
-Events carry only identifiers and lifecycle state transitions — never raw email
-addresses or other personally identifiable information.
+Privacy boundary:
+    ``actor_user_id``, ``target_user_id``, ``session_id``, and ``family_id`` are
+    pseudonymous internal identifiers that may be linkable to individuals via
+    the identity store. They are emitted strictly for operational security
+    triage, administrative accountability, and refresh-family correlation under
+    restricted operator log access. Events NEVER contain raw email addresses,
+    deterministic email hashes (``acct_hash``), IP addresses, passwords, JWTs,
+    refresh tokens, CSRF tokens, token hashes, prompts, or request bodies.
 """
 
 import uuid
 from dataclasses import dataclass
-from typing import ClassVar
+from typing import ClassVar, Literal, get_args
 
 from nexa_ai.core.events import BaseEvent
 from nexa_ai.security.models import UserStatus
+
+AuditAction = Literal[
+    "auth.register",
+    "auth.login",
+    "auth.password_rehash",
+    "auth.refresh",
+    "auth.refresh_reuse_detected",
+    "auth.logout",
+    "auth.logout_all",
+    "auth.session_evicted",
+    "auth.sessions_pruned",
+    "admin.user_suspended",
+    "admin.user_reactivated",
+    "admin.user_deleted",
+    "admin.user_role_changed",
+    "security.authentication",
+    "security.rbac",
+    "security.csrf",
+    "security.rate_limit",
+    "security.concurrency_limit",
+]
+
+AuditOutcome = Literal["success", "failure", "denied", "throttled"]
+
+AuditReason = Literal[
+    "duplicate_email",
+    "invalid_credentials",
+    "account_suspended",
+    "account_deleted",
+    "missing_credentials",
+    "invalid_token",
+    "expired_token",
+    "missing_refresh_cookie",
+    "token_reuse_detected",
+    "session_cap_exceeded",
+    "retention_expired",
+    "admin_required",
+    "cross_site_fetch",
+    "untrusted_origin",
+    "csrf_mismatch",
+    "login_rate_limited",
+    "register_rate_limited",
+    "refresh_ip_rate_limited",
+    "refresh_family_rate_limited",
+    "turn_rate_limited",
+    "rate_limiter_saturated",
+    "concurrent_turn_limit_per_user",
+    "concurrent_turn_limit_global",
+    "self_suspend_forbidden",
+]
+
+AuditMetadataValue = str | int | bool
+
+ALLOWED_AUDIT_ACTIONS: frozenset[str] = frozenset(get_args(AuditAction))
+ALLOWED_AUDIT_OUTCOMES: frozenset[str] = frozenset(get_args(AuditOutcome))
+ALLOWED_AUDIT_REASONS: frozenset[str] = frozenset(get_args(AuditReason))
+
+ALLOWED_AUDIT_METADATA_KEYS: frozenset[str] = frozenset(
+    {
+        "family_id",
+        "session_id",
+        "revoked_count",
+        "evicted_count",
+        "pruned_count",
+        "previous_status",
+        "new_status",
+        "previous_role",
+        "new_role",
+        "retry_after_seconds",
+    }
+)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -33,4 +110,47 @@ class UserStatusChangedEvent(BaseEvent):
     new_status: UserStatus
 
 
-__all__ = ["UserCreatedEvent", "UserStatusChangedEvent"]
+@dataclass(frozen=True, slots=True, kw_only=True)
+class SecurityAuditEvent(BaseEvent):
+    """Typed in-process security audit event for log-backed operational auditing.
+
+    Durability boundary:
+        Dispatched through ``EventDispatcher`` to a structured logging subscriber.
+        This is an in-process, log-backed audit mechanism rather than a durable
+        database audit ledger or tamper-proof SIEM.
+    """
+
+    event_type: ClassVar[str] = "security.audit"
+
+    action: AuditAction
+    outcome: AuditOutcome
+    actor_user_id: uuid.UUID | None = None
+    target_user_id: uuid.UUID | None = None
+    reason: AuditReason | None = None
+    metadata: tuple[tuple[str, AuditMetadataValue], ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.action not in ALLOWED_AUDIT_ACTIONS:
+            raise ValueError(f"Invalid SecurityAuditEvent action: {self.action!r}")
+        if self.outcome not in ALLOWED_AUDIT_OUTCOMES:
+            raise ValueError(f"Invalid SecurityAuditEvent outcome: {self.outcome!r}")
+        if self.reason is not None and self.reason not in ALLOWED_AUDIT_REASONS:
+            raise ValueError(f"Invalid SecurityAuditEvent reason: {self.reason!r}")
+        for key, _ in self.metadata:
+            if key not in ALLOWED_AUDIT_METADATA_KEYS:
+                raise ValueError(f"Disallowed SecurityAuditEvent metadata key: {key!r}")
+
+
+__all__ = [
+    "ALLOWED_AUDIT_ACTIONS",
+    "ALLOWED_AUDIT_METADATA_KEYS",
+    "ALLOWED_AUDIT_OUTCOMES",
+    "ALLOWED_AUDIT_REASONS",
+    "AuditAction",
+    "AuditMetadataValue",
+    "AuditOutcome",
+    "AuditReason",
+    "SecurityAuditEvent",
+    "UserCreatedEvent",
+    "UserStatusChangedEvent",
+]

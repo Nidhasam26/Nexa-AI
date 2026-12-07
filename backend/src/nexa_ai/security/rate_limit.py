@@ -54,6 +54,18 @@ class ClientIpResolution:
     malformed_forwarded_for: bool = False
 
 
+@dataclass(frozen=True, slots=True)
+class RateLimiterSnapshot:
+    """Atomic, strictly aggregate snapshot of in-memory rate-limiter capacity."""
+
+    enabled: bool
+    tracked_keys: int
+    max_keys: int
+    total_entries: int
+    max_total_entries: int
+    full_sweep_count: int
+
+
 class _Bucket:
     __slots__ = ("timestamps", "window_seconds")
 
@@ -215,10 +227,32 @@ class InMemoryRateLimiter:
             return self._total_entries
 
     @property
+    def max_keys(self) -> int:
+        """Return the configured maximum number of tracked rate-limit keys."""
+        return self._max_keys
+
+    @property
+    def max_total_entries(self) -> int:
+        """Return the configured maximum total stored timestamps across all buckets."""
+        return self._max_total_entries
+
+    @property
     def full_sweep_count(self) -> int:
         """Return how many full-table expired sweeps have been executed."""
         with self._lock:
             return self._full_sweep_count
+
+    def snapshot(self) -> RateLimiterSnapshot:
+        """Return an atomic, aggregate-only snapshot under the internal lock."""
+        with self._lock:
+            return RateLimiterSnapshot(
+                enabled=self._enabled,
+                tracked_keys=len(self._buckets),
+                max_keys=self._max_keys,
+                total_entries=self._total_entries,
+                max_total_entries=self._max_total_entries,
+                full_sweep_count=self._full_sweep_count,
+            )
 
     def _prune_bucket_locked(self, key: str, bucket: _Bucket, now: float) -> int:
         cutoff = now - bucket.window_seconds
@@ -323,6 +357,7 @@ class InMemoryRateLimiter:
                     raise RateLimitError(
                         "Rate limiter capacity is temporarily saturated. Please retry shortly.",
                         retry_after_seconds=_SATURATION_RETRY_AFTER_SECONDS,
+                        details={"saturated": True},
                     )
 
             # Phase 2: All checks passed — commit all timestamps atomically.
@@ -351,6 +386,7 @@ __all__ = [
     "IPNetwork",
     "InMemoryRateLimiter",
     "RateLimitPolicy",
+    "RateLimiterSnapshot",
     "hash_rate_limit_identifier",
     "parse_ip_networks",
     "resolve_client_ip",

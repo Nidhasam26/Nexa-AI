@@ -5,14 +5,24 @@ to the calling service / ``UnitOfWork``.
 """
 
 import uuid
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, cast
 
-from sqlalchemy import CursorResult, and_, delete, literal, or_, select, update
+from sqlalchemy import CursorResult, and_, case, delete, func, literal, or_, select, update
 from sqlalchemy.orm import aliased
 
 from nexa_ai.core.repository import BaseRepository, Page, PageRequest
 from nexa_ai.security.models import AuthCredential, AuthSession, User, UserStatus
+
+
+@dataclass(frozen=True, slots=True)
+class SessionStats:
+    """Strictly aggregate counts of ``auth_sessions`` rows (no user/session IDs)."""
+
+    active_sessions: int
+    expired_or_revoked_sessions: int
+    total_sessions: int
 
 
 class UserRepository(BaseRepository[User, uuid.UUID]):
@@ -222,5 +232,32 @@ class AuthSessionRepository(BaseRepository[AuthSession, uuid.UUID]):
         result = cast(CursorResult[Any], self._session.execute(stmt))
         return int(result.rowcount or 0)
 
+    def get_session_stats(self, *, now: datetime) -> SessionStats:
+        """Return aggregate active vs. expired/revoked session counts in one SQL query."""
+        active_expr = func.coalesce(
+            func.sum(
+                case(
+                    (
+                        and_(
+                            AuthSession.revoked_at.is_(None),
+                            AuthSession.expires_at > now,
+                        ),
+                        1,
+                    ),
+                    else_=0,
+                )
+            ),
+            0,
+        )
+        total_expr = func.count(AuthSession.id)
+        row = self._session.execute(select(total_expr, active_expr)).one()
+        total = int(row[0] or 0)
+        active = int(row[1] or 0)
+        return SessionStats(
+            active_sessions=active,
+            expired_or_revoked_sessions=max(0, total - active),
+            total_sessions=total,
+        )
 
-__all__ = ["AuthCredentialRepository", "AuthSessionRepository", "UserRepository"]
+
+__all__ = ["AuthCredentialRepository", "AuthSessionRepository", "SessionStats", "UserRepository"]

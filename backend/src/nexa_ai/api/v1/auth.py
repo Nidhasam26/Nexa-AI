@@ -6,6 +6,7 @@ from nexa_ai.api.dependencies import (
     ActorContext,
     get_actor_context,
     get_auth_service,
+    get_event_dispatcher,
     get_rate_limiter,
     get_settings_dep,
     resolve_request_client_ip,
@@ -19,12 +20,16 @@ from nexa_ai.api.v1.schemas import (
     LogoutResponse,
     UserResponse,
 )
+from nexa_ai.communication import EventDispatcher
 from nexa_ai.core.config import Settings
-from nexa_ai.core.exceptions import AuthenticationError
+from nexa_ai.core.exceptions import AuthenticationError, RateLimitError
+from nexa_ai.monitoring import publish_audit_event
 from nexa_ai.security import (
+    AuditReason,
     AuthService,
     InMemoryRateLimiter,
     RateLimitPolicy,
+    SecurityAuditEvent,
     generate_opaque_token,
     hash_rate_limit_identifier,
 )
@@ -97,6 +102,7 @@ async def register(
     settings: Settings = Depends(get_settings_dep),  # noqa: B008
     auth_service: AuthService = Depends(get_auth_service),  # noqa: B008
     rate_limiter: InMemoryRateLimiter = Depends(get_rate_limiter),  # noqa: B008
+    dispatcher: EventDispatcher = Depends(get_event_dispatcher),  # noqa: B008
 ) -> AuthTokenResponse:
     """Create a new user account with password credentials and issue initial tokens."""
     client = resolve_request_client_ip(request)
@@ -108,21 +114,44 @@ async def register(
         if client.is_shared_proxy
         else settings.rate_limit_register_ip_requests
     )
-    rate_limiter.check_many(
-        (
+    try:
+        rate_limiter.check_many(
             (
-                f"register:acct:{acct_hash}",
-                RateLimitPolicy(
-                    max_requests=settings.rate_limit_register_account_requests,
-                    window_seconds=window,
+                (
+                    f"register:acct:{acct_hash}",
+                    RateLimitPolicy(
+                        max_requests=settings.rate_limit_register_account_requests,
+                        window_seconds=window,
+                    ),
                 ),
-            ),
-            (
-                ip_key,
-                RateLimitPolicy(max_requests=ip_limit, window_seconds=window),
+                (
+                    ip_key,
+                    RateLimitPolicy(max_requests=ip_limit, window_seconds=window),
+                ),
+            )
+        )
+    except RateLimitError as exc:
+        rl_reason: AuditReason = (
+            "rate_limiter_saturated"
+            if exc.details.get("saturated") is True
+            else "register_rate_limited"
+        )
+        rl_meta = (
+            (("retry_after_seconds", exc.retry_after_seconds),)
+            if exc.retry_after_seconds is not None
+            else ()
+        )
+        await publish_audit_event(
+            dispatcher,
+            SecurityAuditEvent(
+                action="security.rate_limit",
+                outcome="throttled",
+                reason=rl_reason,
+                metadata=rl_meta,
+                source="api",
             ),
         )
-    )
+        raise
 
     result = await run_async_db_call(
         auth_service.register(
@@ -153,6 +182,7 @@ async def login(
     settings: Settings = Depends(get_settings_dep),  # noqa: B008
     auth_service: AuthService = Depends(get_auth_service),  # noqa: B008
     rate_limiter: InMemoryRateLimiter = Depends(get_rate_limiter),  # noqa: B008
+    dispatcher: EventDispatcher = Depends(get_event_dispatcher),  # noqa: B008
 ) -> AuthTokenResponse:
     """Verify credentials and issue a signed JWT access token + HttpOnly refresh cookie."""
     client = resolve_request_client_ip(request)
@@ -164,21 +194,44 @@ async def login(
         if client.is_shared_proxy
         else settings.rate_limit_login_ip_requests
     )
-    rate_limiter.check_many(
-        (
+    try:
+        rate_limiter.check_many(
             (
-                f"login:acct:{acct_hash}",
-                RateLimitPolicy(
-                    max_requests=settings.rate_limit_login_account_requests,
-                    window_seconds=window,
+                (
+                    f"login:acct:{acct_hash}",
+                    RateLimitPolicy(
+                        max_requests=settings.rate_limit_login_account_requests,
+                        window_seconds=window,
+                    ),
                 ),
-            ),
-            (
-                ip_key,
-                RateLimitPolicy(max_requests=ip_limit, window_seconds=window),
+                (
+                    ip_key,
+                    RateLimitPolicy(max_requests=ip_limit, window_seconds=window),
+                ),
+            )
+        )
+    except RateLimitError as exc:
+        rl_reason: AuditReason = (
+            "rate_limiter_saturated"
+            if exc.details.get("saturated") is True
+            else "login_rate_limited"
+        )
+        rl_meta = (
+            (("retry_after_seconds", exc.retry_after_seconds),)
+            if exc.retry_after_seconds is not None
+            else ()
+        )
+        await publish_audit_event(
+            dispatcher,
+            SecurityAuditEvent(
+                action="security.rate_limit",
+                outcome="throttled",
+                reason=rl_reason,
+                metadata=rl_meta,
+                source="api",
             ),
         )
-    )
+        raise
 
     result = await run_async_db_call(
         auth_service.login(
@@ -208,6 +261,7 @@ async def refresh_session(
     settings: Settings = Depends(get_settings_dep),  # noqa: B008
     auth_service: AuthService = Depends(get_auth_service),  # noqa: B008
     rate_limiter: InMemoryRateLimiter = Depends(get_rate_limiter),  # noqa: B008
+    dispatcher: EventDispatcher = Depends(get_event_dispatcher),  # noqa: B008
 ) -> AuthTokenResponse:
     """Atomically rotate the HttpOnly refresh token with reuse detection."""
     client = resolve_request_client_ip(request)
@@ -218,13 +272,45 @@ async def refresh_session(
         if client.is_shared_proxy
         else settings.rate_limit_refresh_ip_requests
     )
-    rate_limiter.check(
-        ip_key,
-        RateLimitPolicy(max_requests=ip_limit, window_seconds=window),
-    )
+    try:
+        rate_limiter.check(
+            ip_key,
+            RateLimitPolicy(max_requests=ip_limit, window_seconds=window),
+        )
+    except RateLimitError as exc:
+        rl_reason: AuditReason = (
+            "rate_limiter_saturated"
+            if exc.details.get("saturated") is True
+            else "refresh_ip_rate_limited"
+        )
+        rl_meta = (
+            (("retry_after_seconds", exc.retry_after_seconds),)
+            if exc.retry_after_seconds is not None
+            else ()
+        )
+        await publish_audit_event(
+            dispatcher,
+            SecurityAuditEvent(
+                action="security.rate_limit",
+                outcome="throttled",
+                reason=rl_reason,
+                metadata=rl_meta,
+                source="api",
+            ),
+        )
+        raise
 
     raw_refresh = request.cookies.get(settings.auth_refresh_cookie_name)
     if not raw_refresh:
+        await publish_audit_event(
+            dispatcher,
+            SecurityAuditEvent(
+                action="auth.refresh",
+                outcome="failure",
+                reason="missing_refresh_cookie",
+                source="api",
+            ),
+        )
         raise AuthenticationError("Refresh token cookie is missing.")
 
     result = await run_async_db_call(

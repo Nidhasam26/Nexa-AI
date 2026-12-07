@@ -10,6 +10,7 @@ from typing import cast
 from urllib.parse import urlparse
 
 from fastapi import Depends, Request
+from jwt import ExpiredSignatureError
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -21,16 +22,24 @@ from nexa_ai.core.exceptions import (
     ConfigurationError,
     NotFoundError,
     PermissionDeniedError,
+    RateLimitError,
     ServiceUnavailableError,
 )
 from nexa_ai.inference import InferenceProvider
 from nexa_ai.intelligence import ActiveTurnGuard, TurnOrchestrator
+from nexa_ai.monitoring import (
+    AdminDiagnosticsService,
+    OperationalMetrics,
+    publish_audit_event,
+)
 from nexa_ai.security import (
+    AuditReason,
     AuthService,
     ClientIpResolution,
     InMemoryRateLimiter,
     PasswordService,
     RateLimitPolicy,
+    SecurityAuditEvent,
     TokenService,
     UserRole,
     UserService,
@@ -108,6 +117,18 @@ def get_rate_limiter(request: Request) -> InMemoryRateLimiter:
     return limiter
 
 
+def get_metrics(request: Request) -> OperationalMetrics:
+    """Return the application's instance-scoped bounded operational metrics store."""
+    metrics: OperationalMetrics = request.app.state.metrics
+    return metrics
+
+
+def get_diagnostics_service(request: Request) -> AdminDiagnosticsService:
+    """Return the application's admin diagnostics service."""
+    service: AdminDiagnosticsService = request.app.state.diagnostics_service
+    return service
+
+
 def resolve_request_client_ip(request: Request) -> ClientIpResolution:
     """Resolve client IP using configured trusted-proxy and shared-BFF policies."""
     trusted: tuple[IPNetwork, ...] = getattr(request.app.state, "trusted_proxies", ())
@@ -170,6 +191,7 @@ def get_turn_orchestrator(
     conversation_service: ConversationService = Depends(get_conversation_service),  # noqa: B008
     inference_provider: InferenceProvider = Depends(get_inference_provider),  # noqa: B008
     active_turn_guard: ActiveTurnGuard = Depends(get_active_turn_guard),  # noqa: B008
+    metrics: OperationalMetrics = Depends(get_metrics),  # noqa: B008
 ) -> TurnOrchestrator:
     """Provide a request-wired ``TurnOrchestrator`` sharing the app's active-turn guard."""
     return TurnOrchestrator(
@@ -183,6 +205,10 @@ def get_turn_orchestrator(
         stream_idle_timeout_seconds=settings.inference_stream_idle_timeout_seconds,
         stream_max_duration_seconds=settings.inference_stream_max_duration_seconds,
         default_system_prompt=settings.inference_system_prompt,
+        on_turn_outcome=lambda kind, outcome: metrics.record_turn_outcome(
+            kind=kind,
+            outcome=outcome,
+        ),
     )
 
 
@@ -237,14 +263,71 @@ async def get_actor_context(
     dispatcher: EventDispatcher = Depends(get_event_dispatcher),  # noqa: B008
 ) -> ActorContext:
     """Authenticate Bearer JWT and verify live active user & role in all environments."""
-    raw_token = _extract_bearer_token(request)
-    claims = token_service.verify_access_token(raw_token)
+    try:
+        raw_token = _extract_bearer_token(request)
+    except AuthenticationError as exc:
+        reason: AuditReason = (
+            "missing_credentials"
+            if "not provided" in exc.message
+            else "invalid_token"
+        )
+        await publish_audit_event(
+            dispatcher,
+            SecurityAuditEvent(
+                action="security.authentication",
+                outcome="failure",
+                reason=reason,
+                source="api",
+            ),
+        )
+        raise
+
+    try:
+        claims = token_service.verify_access_token(raw_token)
+    except AuthenticationError as exc:
+        token_reason: AuditReason = (
+            "expired_token"
+            if isinstance(exc.__cause__, ExpiredSignatureError)
+            else "invalid_token"
+        )
+        await publish_audit_event(
+            dispatcher,
+            SecurityAuditEvent(
+                action="security.authentication",
+                outcome="failure",
+                reason=token_reason,
+                source="api",
+            ),
+        )
+        raise
 
     user_service = get_user_service(db_manager=db_manager, dispatcher=dispatcher)
     try:
         active_user = await run_blocking_db_call(user_service.get_active_user, claims.user_id)
     except NotFoundError as exc:
+        await publish_audit_event(
+            dispatcher,
+            SecurityAuditEvent(
+                action="security.authentication",
+                outcome="failure",
+                actor_user_id=claims.user_id,
+                reason="account_deleted",
+                source="api",
+            ),
+        )
         raise AuthenticationError("Authentication credentials are no longer valid.") from exc
+    except PermissionDeniedError:
+        await publish_audit_event(
+            dispatcher,
+            SecurityAuditEvent(
+                action="security.authentication",
+                outcome="denied",
+                actor_user_id=claims.user_id,
+                reason="account_suspended",
+                source="api",
+            ),
+        )
+        raise
 
     return ActorContext(
         user_id=active_user.id,
@@ -255,9 +338,20 @@ async def get_actor_context(
 
 async def require_admin(
     actor: ActorContext = Depends(get_actor_context),  # noqa: B008
+    dispatcher: EventDispatcher = Depends(get_event_dispatcher),  # noqa: B008
 ) -> ActorContext:
     """Enforce administrator role authorization on privileged endpoints."""
     if actor.role != "admin":
+        await publish_audit_event(
+            dispatcher,
+            SecurityAuditEvent(
+                action="security.rbac",
+                outcome="denied",
+                actor_user_id=actor.user_id,
+                reason="admin_required",
+                source="api",
+            ),
+        )
         raise PermissionDeniedError("Administrator privileges are required.")
     return actor
 
@@ -266,15 +360,40 @@ async def enforce_turn_rate_limit(
     actor: ActorContext = Depends(get_actor_context),  # noqa: B008
     settings: Settings = Depends(get_settings_dep),  # noqa: B008
     rate_limiter: InMemoryRateLimiter = Depends(get_rate_limiter),  # noqa: B008
+    dispatcher: EventDispatcher = Depends(get_event_dispatcher),  # noqa: B008
 ) -> None:
     """Enforce per-user rate limiting across streaming and non-streaming AI turn endpoints."""
-    rate_limiter.check(
-        f"turns:user:{actor.user_id}",
-        RateLimitPolicy(
-            max_requests=settings.rate_limit_turns_requests,
-            window_seconds=float(settings.rate_limit_turns_window_seconds),
-        ),
-    )
+    try:
+        rate_limiter.check(
+            f"turns:user:{actor.user_id}",
+            RateLimitPolicy(
+                max_requests=settings.rate_limit_turns_requests,
+                window_seconds=float(settings.rate_limit_turns_window_seconds),
+            ),
+        )
+    except RateLimitError as exc:
+        rl_reason: AuditReason = (
+            "rate_limiter_saturated"
+            if exc.details.get("saturated") is True
+            else "turn_rate_limited"
+        )
+        rl_meta = (
+            (("retry_after_seconds", exc.retry_after_seconds),)
+            if exc.retry_after_seconds is not None
+            else ()
+        )
+        await publish_audit_event(
+            dispatcher,
+            SecurityAuditEvent(
+                action="security.rate_limit",
+                outcome="throttled",
+                actor_user_id=actor.user_id,
+                reason=rl_reason,
+                metadata=rl_meta,
+                source="api",
+            ),
+        )
+        raise
 
 
 def _extract_origin_from_referer(referer: str) -> str | None:
@@ -284,9 +403,10 @@ def _extract_origin_from_referer(referer: str) -> str | None:
     return f"{parsed.scheme}://{parsed.netloc}".lower()
 
 
-def verify_refresh_csrf(
+async def verify_refresh_csrf(
     request: Request,
     settings: Settings = Depends(get_settings_dep),  # noqa: B008
+    dispatcher: EventDispatcher = Depends(get_event_dispatcher),  # noqa: B008
 ) -> None:
     """Defense-in-depth CSRF validation for cookie-authenticated auth endpoints.
 
@@ -298,6 +418,15 @@ def verify_refresh_csrf(
     """
     fetch_site = request.headers.get("sec-fetch-site")
     if fetch_site and fetch_site.strip().lower() == "cross-site":
+        await publish_audit_event(
+            dispatcher,
+            SecurityAuditEvent(
+                action="security.csrf",
+                outcome="denied",
+                reason="cross_site_fetch",
+                source="api",
+            ),
+        )
         raise PermissionDeniedError("Cross-site authentication request rejected.")
 
     origin = request.headers.get("origin")
@@ -312,6 +441,15 @@ def verify_refresh_csrf(
         if host_header:
             allowed_origins.add(f"{request.url.scheme}://{host_header}".lower())
         if normalized_origin not in allowed_origins:
+            await publish_audit_event(
+                dispatcher,
+                SecurityAuditEvent(
+                    action="security.csrf",
+                    outcome="denied",
+                    reason="untrusted_origin",
+                    source="api",
+                ),
+            )
             raise PermissionDeniedError("Untrusted request origin.")
 
     cookie_csrf = request.cookies.get(settings.auth_csrf_cookie_name)
@@ -321,6 +459,15 @@ def verify_refresh_csrf(
         or not header_csrf
         or not hmac.compare_digest(cookie_csrf.strip(), header_csrf.strip())
     ):
+        await publish_audit_event(
+            dispatcher,
+            SecurityAuditEvent(
+                action="security.csrf",
+                outcome="denied",
+                reason="csrf_mismatch",
+                source="api",
+            ),
+        )
         raise PermissionDeniedError("Missing or invalid CSRF token.")
 
 
