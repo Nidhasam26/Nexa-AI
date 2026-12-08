@@ -69,9 +69,12 @@ NEXA-AI/
 ├── infrastructure/
 │   └── docker/                   # Multi-stage Dockerfiles for backend & frontend
 ├── docs/
-│   └── architecture/             # System architecture, module matrix, and ADRs
+│   ├── architecture/             # System architecture, module matrix, and ADRs
+│   └── operations/               # Production deployment & operations runbook
 ├── docker-compose.yml            # Profile-gated, memory-capped local backing stores
-├── .env.example                  # Secret-free environment variable template
+├── docker-compose.prod.yml       # Hardened single-worker production Compose stack
+├── .env.example                  # Secret-free local environment variable template
+├── .env.production.example       # Secret-free production environment template
 └── .gitignore
 ```
 
@@ -181,4 +184,5 @@ npm run test:e2e
 - [Repository Layer & Transaction Architecture](docs/architecture/repository.md)
 - [Security Foundation Architecture](docs/architecture/security.md)
 - [Communication Foundation Architecture](docs/architecture/communication.md)
+- [Production Operations Runbook](docs/operations/production-runbook.md)
 - [ADR-0001: Modular Monolith & Resource-Conscious Infrastructure](docs/architecture/adr-0001-modular-monolith.md)
