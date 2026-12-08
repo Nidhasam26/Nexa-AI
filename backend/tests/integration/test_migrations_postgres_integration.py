@@ -48,7 +48,7 @@ def test_production_alembic_commands_and_empty_autogenerate_guard(
     _load_live_postgres_settings()
 
     prod_cfg = build_alembic_config()
-    assert get_migration_heads(prod_cfg) == ("769402d4c71c",)
+    assert get_migration_heads(prod_cfg) == ("4903dcfd6486",)
     command.heads(prod_cfg)
     command.current(prod_cfg)
     command.history(prod_cfg)
@@ -61,7 +61,7 @@ def test_production_alembic_commands_and_empty_autogenerate_guard(
     for migration_file in (script_location / "versions").glob("*.py"):
         shutil.copy2(migration_file, isolated_versions / migration_file.name)
     initial_count = len(list(isolated_versions.glob("*.py")))
-    assert initial_count == 2
+    assert initial_count == 3
 
     empty_check_cfg = build_alembic_config(version_locations=str(isolated_versions))
     command.revision(empty_check_cfg, message="should be skipped", autogenerate=True)

@@ -1,10 +1,101 @@
-"""Agents module (scaffolded).
+"""Agents module (domain & persistence active in Phase 3.0a; API pending Phase 3.0c).
 
-Planned responsibility: Agent role definitions, lifecycle supervision,
-and multi-agent collaboration protocols.
-Status: Not yet implemented in Phase 0 (foundation).
+Status remains ``"scaffolded"`` in module metadata until orchestration and HTTP
+endpoints land in Phases 3.0b-3.0c.
 """
+
+from nexa_ai.agents.builtins import (
+    AGENT_BUILTIN_NAMESPACE,
+    BUILTIN_GENERAL_ASSISTANT,
+    BUILTIN_SYSTEM_AGENTS,
+    DEFAULT_GENERAL_ASSISTANT_ID,
+    DEFAULT_GENERAL_ASSISTANT_SLUG,
+    BuiltinAgentInitResult,
+    ensure_builtin_agents,
+)
+from nexa_ai.agents.contracts import (
+    AGENT_SCOPE_VALUES,
+    AGENT_SLUG_PATTERN,
+    AGENT_STATUS_VALUES,
+    MAX_AGENT_DESCRIPTION_LENGTH,
+    MAX_AGENT_INSTRUCTIONS_LENGTH,
+    MAX_AGENT_METADATA_BYTES,
+    MAX_AGENT_METADATA_DEPTH,
+    MAX_AGENT_METADATA_KEYS,
+    MAX_AGENT_MODEL_NAME_LENGTH,
+    MAX_AGENT_NAME_LENGTH,
+    MAX_AGENT_OUTPUT_TOKENS,
+    MAX_AGENT_SLUG_LENGTH,
+    MAX_AGENT_TEMPERATURE,
+    MAX_AGENT_TOP_P,
+    MIN_AGENT_OUTPUT_TOKENS,
+    MIN_AGENT_TEMPERATURE,
+    MIN_AGENT_TOP_P,
+    AgentExecutionSnapshot,
+    AgentScope,
+    AgentSpec,
+    AgentStatus,
+    BuiltinAgentDefinition,
+    freeze_json_value,
+    freeze_metadata,
+    normalize_agent_description,
+    normalize_agent_name,
+    normalize_agent_slug,
+    thaw_json_value,
+    validate_agent_generation_params,
+    validate_agent_instructions,
+    validate_agent_metadata,
+    validate_agent_model_name,
+)
+from nexa_ai.agents.models import Agent
+from nexa_ai.agents.policy import AgentPolicyResolver, ValidatedAgentConfiguration
+from nexa_ai.agents.repositories import AgentRepository
 
 MODULE_STATUS = "scaffolded"
 
-__all__ = ["MODULE_STATUS"]
+__all__ = [
+    "AGENT_BUILTIN_NAMESPACE",
+    "AGENT_SCOPE_VALUES",
+    "AGENT_SLUG_PATTERN",
+    "AGENT_STATUS_VALUES",
+    "BUILTIN_GENERAL_ASSISTANT",
+    "BUILTIN_SYSTEM_AGENTS",
+    "DEFAULT_GENERAL_ASSISTANT_ID",
+    "DEFAULT_GENERAL_ASSISTANT_SLUG",
+    "MAX_AGENT_DESCRIPTION_LENGTH",
+    "MAX_AGENT_INSTRUCTIONS_LENGTH",
+    "MAX_AGENT_METADATA_BYTES",
+    "MAX_AGENT_METADATA_DEPTH",
+    "MAX_AGENT_METADATA_KEYS",
+    "MAX_AGENT_MODEL_NAME_LENGTH",
+    "MAX_AGENT_NAME_LENGTH",
+    "MAX_AGENT_OUTPUT_TOKENS",
+    "MAX_AGENT_SLUG_LENGTH",
+    "MAX_AGENT_TEMPERATURE",
+    "MAX_AGENT_TOP_P",
+    "MIN_AGENT_OUTPUT_TOKENS",
+    "MIN_AGENT_TEMPERATURE",
+    "MIN_AGENT_TOP_P",
+    "MODULE_STATUS",
+    "Agent",
+    "AgentExecutionSnapshot",
+    "AgentPolicyResolver",
+    "AgentRepository",
+    "AgentScope",
+    "AgentSpec",
+    "AgentStatus",
+    "BuiltinAgentDefinition",
+    "BuiltinAgentInitResult",
+    "ValidatedAgentConfiguration",
+    "ensure_builtin_agents",
+    "freeze_json_value",
+    "freeze_metadata",
+    "normalize_agent_description",
+    "normalize_agent_name",
+    "normalize_agent_slug",
+    "thaw_json_value",
+    "validate_agent_generation_params",
+    "validate_agent_instructions",
+    "validate_agent_metadata",
+    "validate_agent_model_name",
+]

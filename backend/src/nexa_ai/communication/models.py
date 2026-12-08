@@ -19,6 +19,10 @@ from sqlalchemy import (
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
+# Ensure the referenced `agents` table is registered on `Base.metadata` whenever
+# `Conversation` (`conversations.agent_id -> agents.id`) is imported directly, e.g.
+# in isolated `Base.metadata.create_all()` test runs without `discover_models()`.
+import nexa_ai.agents.models  # noqa: F401
 from nexa_ai.core.orm import EntityBase
 
 ConversationStatus = Literal["active", "archived", "deleted"]
@@ -57,11 +61,16 @@ class Conversation(EntityBase):
         Index(None, "owner_id"),
         Index(None, "owner_id", "status"),
         Index(None, "owner_id", "last_message_at"),
+        Index(None, "agent_id"),
     )
 
     owner_id: Mapped[uuid.UUID] = mapped_column(
         ForeignKey("users.id", ondelete="RESTRICT"),
         nullable=False,
+    )
+    agent_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("agents.id", ondelete="SET NULL"),
+        nullable=True,
     )
     title: Mapped[str] = mapped_column(
         String(200),

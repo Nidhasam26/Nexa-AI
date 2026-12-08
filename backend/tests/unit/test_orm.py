@@ -56,8 +56,13 @@ def test_production_base_reexports_and_registers_phase2_core_tables() -> None:
     assert uuid.UUID in Base.type_annotation_map
     assert datetime in Base.type_annotation_map
     discovered = discover_models()
-    assert discovered == ("nexa_ai.communication.models", "nexa_ai.security.models")
+    assert discovered == (
+        "nexa_ai.agents.models",
+        "nexa_ai.communication.models",
+        "nexa_ai.security.models",
+    )
     assert set(Base.metadata.tables.keys()) == {
+        "agents",
         "users",
         "auth_credentials",
         "auth_sessions",
@@ -197,11 +202,15 @@ def test_discover_models_skips_missing_and_imports_present_modules(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Phase 2.0a registers ORM models in communication and security.
+    # Phase 3.0a registers ORM models in agents, communication, and security.
     candidates = iter_candidate_model_modules()
     assert len(candidates) == 19
     discovered_default = discover_models()
-    assert discovered_default == ("nexa_ai.communication.models", "nexa_ai.security.models")
+    assert discovered_default == (
+        "nexa_ai.agents.models",
+        "nexa_ai.communication.models",
+        "nexa_ai.security.models",
+    )
 
     # Create a temporary synthetic module to prove dynamic discovery imports it cleanly
     # and repeated discovery is idempotent without duplicate registrations.
@@ -244,6 +253,7 @@ def test_discover_models_skips_missing_and_imports_present_modules(
         assert second_found == ("synthetic_domain_pkg.models",)
         assert sys.modules["synthetic_domain_pkg.models"] is first_module_obj
         assert set(Base.metadata.tables.keys()) == {
+            "agents",
             "users",
             "auth_credentials",
             "auth_sessions",

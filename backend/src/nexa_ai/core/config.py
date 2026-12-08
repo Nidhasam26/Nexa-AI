@@ -447,6 +447,25 @@ class Settings(BaseSettings):
         max_length=8192,
         description="Optional default system instruction prepended to inference turns.",
     )
+    inference_allowed_models: str = Field(
+        default="",
+        description=(
+            "Comma-separated allowlist of inference model identifiers permitted for "
+            "system agent model overrides."
+        ),
+    )
+    agents_max_per_user: int = Field(
+        default=25,
+        ge=1,
+        le=500,
+        description="Maximum number of non-deleted private agents permitted per user.",
+    )
+    agent_max_instructions_length: int = Field(
+        default=8192,
+        ge=256,
+        le=8192,
+        description="Maximum permitted character length for agent system instructions.",
+    )
     gemini_api_key: SecretStr | None = Field(
         default=None,
         description="Google Gemini API key (required when NEXA_INFERENCE_PROVIDER='gemini').",
@@ -560,6 +579,17 @@ class Settings(BaseSettings):
         if self.inference_provider == "gemini":
             return "gemini-2.5-flash"
         return "nexa-mock-v1"
+
+    @property
+    def allowed_inference_model_set(self) -> frozenset[str]:
+        """Return the server-enforced allowlist of models permitted for system agents."""
+        models = {
+            entry.strip()
+            for entry in self.inference_allowed_models.split(",")
+            if entry.strip()
+        }
+        models.add(self.resolved_inference_model)
+        return frozenset(models)
 
 
 @lru_cache(maxsize=1)
