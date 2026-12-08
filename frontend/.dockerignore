@@ -1,0 +1,47 @@
+# ==============================================================================
+# Nexa-AI Frontend Docker Build Context Exclusions (Recursive Docker Patterns)
+# ==============================================================================
+
+# Version control & local secrets
+.git
+**/.git
+.gitignore
+**/.gitignore
+.env
+**/.env
+.env.*
+**/.env.*
+*.pem
+**/*.pem
+*.key
+**/*.key
+*.crt
+**/*.crt
+*.p12
+**/*.p12
+secrets
+**/secrets
+
+# Dependencies & build artifacts (installed/generated inside Linux builder stages)
+node_modules
+**/node_modules
+.next
+**/.next
+out
+.vercel
+**/*.tsbuildinfo
+**/npm-debug.log*
+
+# Tests & QA artifacts
+tests
+**/tests
+test-results
+playwright-report
+blob-report
+playwright.config.ts
+
+# IDE & OS metadata
+**/.vscode
+**/.idea
+**/.DS_Store
+**/Thumbs.db

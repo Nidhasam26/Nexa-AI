@@ -1,0 +1,65 @@
+# ==============================================================================
+# Nexa-AI Backend Docker Build Context Exclusions (Recursive Docker Patterns)
+# ==============================================================================
+
+# Version control & local secrets
+.git
+**/.git
+.gitignore
+**/.gitignore
+.env
+**/.env
+.env.*
+**/.env.*
+*.pem
+**/*.pem
+*.key
+**/*.key
+*.crt
+**/*.crt
+*.p12
+**/*.p12
+secrets
+**/secrets
+
+# Virtual environments & caches
+.venv
+**/.venv
+venv
+**/venv
+ENV
+env
+**/__pycache__
+**/*.py[cod]
+**/*$py.class
+**/*.egg-info
+.pytest_cache
+**/.pytest_cache
+.mypy_cache
+**/.mypy_cache
+.ruff_cache
+**/.ruff_cache
+.coverage
+**/.coverage
+.coverage.*
+**/.coverage.*
+htmlcov
+**/htmlcov
+coverage.xml
+**/coverage.xml
+
+# Tests, local databases, and logs
+tests
+**/tests
+**/*.db
+**/*.sqlite
+**/*.sqlite3
+logs
+**/logs
+**/*.log
+
+# IDE & OS metadata
+**/.vscode
+**/.idea
+**/.DS_Store
+**/Thumbs.db

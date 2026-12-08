@@ -1,0 +1,275 @@
+# ==============================================================================
+# Nexa-AI Production Docker Compose Topology (Single-Node / Single-Worker)
+# ==============================================================================
+# Usage (pass an ignored runtime env file — NEVER commit real secrets):
+#   1. Run migrations explicitly:
+#        docker compose -f docker-compose.prod.yml --env-file .env.production --profile migrate run --rm migrate
+#   2. Start core stack (postgres -> backend -> frontend):
+#        docker compose -f docker-compose.prod.yml --env-file .env.production up -d --build
+#   3. Optional Qdrant vector store:
+#        docker compose -f docker-compose.prod.yml --env-file .env.production --profile vector up -d
+# ==============================================================================
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: nexa-prod-postgres
+    restart: unless-stopped
+    init: true
+    stop_grace_period: 30s
+    networks:
+      - database
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-nexa}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env.production}
+      POSTGRES_DB: ${POSTGRES_DB:-nexa_ai}
+    command:
+      - "postgres"
+      - "-c"
+      - "shared_buffers=128MB"
+      - "-c"
+      - "work_mem=4MB"
+      - "-c"
+      - "maintenance_work_mem=32MB"
+      - "-c"
+      - "max_connections=50"
+    volumes:
+      - nexa_prod_postgres_data:/var/lib/postgresql/data
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+      - /var/run/postgresql:rw,noexec,nosuid,size=16m
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETGID
+      - SETUID
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-nexa} -d $${POSTGRES_DB:-nexa_ai}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  migrate:
+    image: nexa-ai-backend:prod
+    build:
+      context: ./backend
+      dockerfile: ../infrastructure/docker/backend.Dockerfile
+    profiles: ["migrate"]
+    restart: "no"
+    init: true
+    networks:
+      - database
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: ["alembic", "-c", "/app/alembic.ini", "upgrade", "head"]
+    environment:
+      NEXA_DATABASE_URL: ${NEXA_DATABASE_URL:?NEXA_DATABASE_URL must be set in .env.production}
+      NEXA_DB_CONNECT_TIMEOUT: ${NEXA_DB_CONNECT_TIMEOUT:-3}
+      NEXA_DB_MIGRATION_LOCK_TIMEOUT_MS: ${NEXA_DB_MIGRATION_LOCK_TIMEOUT_MS:-5000}
+      NEXA_DB_MIGRATION_STATEMENT_TIMEOUT_MS: ${NEXA_DB_MIGRATION_STATEMENT_TIMEOUT_MS:-60000}
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 256m
+
+  backend:
+    image: nexa-ai-backend:prod
+    build:
+      context: ./backend
+      dockerfile: ../infrastructure/docker/backend.Dockerfile
+    container_name: nexa-prod-backend
+    restart: unless-stopped
+    init: true
+    # Matches Uvicorn drain (10s) + Phase 2.5c-1 max validated lifespan budget (60s) + 5s margin.
+    stop_grace_period: 75s
+    deploy:
+      replicas: 1
+    networks:
+      - frontend_app
+      - database
+      - egress
+    expose:
+      - "8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      NEXA_APP_NAME: ${NEXA_APP_NAME:-Nexa-AI}
+      NEXA_ENV: ${NEXA_ENV:-production}
+      NEXA_DEBUG: "false"
+      NEXA_LOG_LEVEL: ${NEXA_LOG_LEVEL:-INFO}
+      NEXA_LOG_FORMAT: ${NEXA_LOG_FORMAT:-json}
+      NEXA_SECRET_KEY: ${NEXA_SECRET_KEY:?NEXA_SECRET_KEY must be set in .env.production}
+      NEXA_ALLOWED_HOSTS: ${NEXA_ALLOWED_HOSTS:-backend,127.0.0.1}
+      NEXA_CORS_ORIGINS: ${NEXA_CORS_ORIGINS:?NEXA_CORS_ORIGINS must be set in .env.production}
+      NEXA_MAX_REQUEST_BODY_BYTES: ${NEXA_MAX_REQUEST_BODY_BYTES:-1048576}
+      NEXA_SECURITY_HSTS_ENABLED: ${NEXA_SECURITY_HSTS_ENABLED:-true}
+      NEXA_SECURITY_HSTS_MAX_AGE: ${NEXA_SECURITY_HSTS_MAX_AGE:-31536000}
+      NEXA_SECURITY_TRUST_PROXY_PROTO: ${NEXA_SECURITY_TRUST_PROXY_PROTO:-true}
+      NEXA_SECURITY_TRUSTED_PROXIES: ${NEXA_SECURITY_TRUSTED_PROXIES:-}
+      NEXA_SECURITY_SHARED_BFF_PROXIES: ${NEXA_SECURITY_SHARED_BFF_PROXIES:-172.28.10.0/24}
+      NEXA_RATE_LIMIT_ENABLED: ${NEXA_RATE_LIMIT_ENABLED:-true}
+      NEXA_RATE_LIMIT_MAX_KEYS: ${NEXA_RATE_LIMIT_MAX_KEYS:-10000}
+      NEXA_RATE_LIMIT_MAX_TOTAL_ENTRIES: ${NEXA_RATE_LIMIT_MAX_TOTAL_ENTRIES:-200000}
+      NEXA_RATE_LIMIT_LOGIN_ACCOUNT_REQUESTS: ${NEXA_RATE_LIMIT_LOGIN_ACCOUNT_REQUESTS:-10}
+      NEXA_RATE_LIMIT_LOGIN_IP_REQUESTS: ${NEXA_RATE_LIMIT_LOGIN_IP_REQUESTS:-30}
+      NEXA_RATE_LIMIT_SHARED_BFF_LOGIN_REQUESTS: ${NEXA_RATE_LIMIT_SHARED_BFF_LOGIN_REQUESTS:-120}
+      NEXA_RATE_LIMIT_LOGIN_WINDOW_SECONDS: ${NEXA_RATE_LIMIT_LOGIN_WINDOW_SECONDS:-60}
+      NEXA_RATE_LIMIT_REGISTER_ACCOUNT_REQUESTS: ${NEXA_RATE_LIMIT_REGISTER_ACCOUNT_REQUESTS:-5}
+      NEXA_RATE_LIMIT_REGISTER_IP_REQUESTS: ${NEXA_RATE_LIMIT_REGISTER_IP_REQUESTS:-10}
+      NEXA_RATE_LIMIT_SHARED_BFF_REGISTER_REQUESTS: ${NEXA_RATE_LIMIT_SHARED_BFF_REGISTER_REQUESTS:-60}
+      NEXA_RATE_LIMIT_REGISTER_WINDOW_SECONDS: ${NEXA_RATE_LIMIT_REGISTER_WINDOW_SECONDS:-300}
+      NEXA_RATE_LIMIT_REFRESH_FAMILY_REQUESTS: ${NEXA_RATE_LIMIT_REFRESH_FAMILY_REQUESTS:-30}
+      NEXA_RATE_LIMIT_REFRESH_IP_REQUESTS: ${NEXA_RATE_LIMIT_REFRESH_IP_REQUESTS:-60}
+      NEXA_RATE_LIMIT_SHARED_BFF_REFRESH_REQUESTS: ${NEXA_RATE_LIMIT_SHARED_BFF_REFRESH_REQUESTS:-300}
+      NEXA_RATE_LIMIT_REFRESH_WINDOW_SECONDS: ${NEXA_RATE_LIMIT_REFRESH_WINDOW_SECONDS:-60}
+      NEXA_RATE_LIMIT_TURNS_REQUESTS: ${NEXA_RATE_LIMIT_TURNS_REQUESTS:-20}
+      NEXA_RATE_LIMIT_TURNS_WINDOW_SECONDS: ${NEXA_RATE_LIMIT_TURNS_WINDOW_SECONDS:-60}
+      NEXA_AUTH_ACCESS_TOKEN_TTL_SECONDS: ${NEXA_AUTH_ACCESS_TOKEN_TTL_SECONDS:-900}
+      NEXA_AUTH_REFRESH_TOKEN_TTL_SECONDS: ${NEXA_AUTH_REFRESH_TOKEN_TTL_SECONDS:-604800}
+      NEXA_AUTH_JWT_ISSUER: ${NEXA_AUTH_JWT_ISSUER:-nexa-ai}
+      NEXA_AUTH_JWT_AUDIENCE: ${NEXA_AUTH_JWT_AUDIENCE:-nexa-ai-api}
+      NEXA_AUTH_REFRESH_COOKIE_NAME: ${NEXA_AUTH_REFRESH_COOKIE_NAME:-nexa_refresh_token}
+      NEXA_AUTH_CSRF_COOKIE_NAME: ${NEXA_AUTH_CSRF_COOKIE_NAME:-nexa_csrf_token}
+      NEXA_AUTH_REFRESH_COOKIE_PATH: ${NEXA_AUTH_REFRESH_COOKIE_PATH:-/api/v1/auth}
+      NEXA_AUTH_CSRF_COOKIE_PATH: ${NEXA_AUTH_CSRF_COOKIE_PATH:-/}
+      NEXA_AUTH_REFRESH_COOKIE_SAMESITE: ${NEXA_AUTH_REFRESH_COOKIE_SAMESITE:-lax}
+      NEXA_AUTH_MAX_ACTIVE_SESSIONS_PER_USER: ${NEXA_AUTH_MAX_ACTIVE_SESSIONS_PER_USER:-10}
+      NEXA_AUTH_SESSION_PRUNE_RETENTION_SECONDS: ${NEXA_AUTH_SESSION_PRUNE_RETENTION_SECONDS:-86400}
+      NEXA_MAX_BACKGROUND_TASKS: ${NEXA_MAX_BACKGROUND_TASKS:-16}
+      NEXA_TASK_SHUTDOWN_TIMEOUT_SECONDS: ${NEXA_TASK_SHUTDOWN_TIMEOUT_SECONDS:-5.0}
+      NEXA_ACTIVE_TURN_SHUTDOWN_TIMEOUT_SECONDS: ${NEXA_ACTIVE_TURN_SHUTDOWN_TIMEOUT_SECONDS:-3.0}
+      NEXA_PROVIDER_SHUTDOWN_TIMEOUT_SECONDS: ${NEXA_PROVIDER_SHUTDOWN_TIMEOUT_SECONDS:-3.0}
+      NEXA_DATABASE_URL: ${NEXA_DATABASE_URL:?NEXA_DATABASE_URL must be set in .env.production}
+      NEXA_DB_POOL_SIZE: ${NEXA_DB_POOL_SIZE:-5}
+      NEXA_DB_MAX_OVERFLOW: ${NEXA_DB_MAX_OVERFLOW:-5}
+      NEXA_DB_POOL_TIMEOUT: ${NEXA_DB_POOL_TIMEOUT:-10}
+      NEXA_DB_POOL_RECYCLE: ${NEXA_DB_POOL_RECYCLE:-1800}
+      NEXA_DB_CONNECT_TIMEOUT: ${NEXA_DB_CONNECT_TIMEOUT:-3}
+      NEXA_DB_STATEMENT_TIMEOUT_MS: ${NEXA_DB_STATEMENT_TIMEOUT_MS:-15000}
+      NEXA_DB_LOCK_TIMEOUT_MS: ${NEXA_DB_LOCK_TIMEOUT_MS:-5000}
+      NEXA_DB_IDLE_IN_TRANSACTION_TIMEOUT_MS: ${NEXA_DB_IDLE_IN_TRANSACTION_TIMEOUT_MS:-30000}
+      NEXA_DB_HEALTH_CHECK_TIMEOUT_SECONDS: ${NEXA_DB_HEALTH_CHECK_TIMEOUT_SECONDS:-3.0}
+      NEXA_DB_ECHO: "false"
+      NEXA_QDRANT_URL: ${NEXA_QDRANT_URL:-}
+      NEXA_QDRANT_API_KEY: ${NEXA_QDRANT_API_KEY:-}
+      NEXA_INFERENCE_PROVIDER: ${NEXA_INFERENCE_PROVIDER:-none}
+      NEXA_INFERENCE_DEFAULT_MODEL: ${NEXA_INFERENCE_DEFAULT_MODEL:-}
+      NEXA_INFERENCE_TIMEOUT_SECONDS: ${NEXA_INFERENCE_TIMEOUT_SECONDS:-30.0}
+      NEXA_INFERENCE_STREAM_HEARTBEAT_SECONDS: ${NEXA_INFERENCE_STREAM_HEARTBEAT_SECONDS:-15.0}
+      NEXA_INFERENCE_STREAM_IDLE_TIMEOUT_SECONDS: ${NEXA_INFERENCE_STREAM_IDLE_TIMEOUT_SECONDS:-30.0}
+      NEXA_INFERENCE_STREAM_MAX_DURATION_SECONDS: ${NEXA_INFERENCE_STREAM_MAX_DURATION_SECONDS:-180.0}
+      NEXA_INFERENCE_MAX_HISTORY_MESSAGES: ${NEXA_INFERENCE_MAX_HISTORY_MESSAGES:-50}
+      NEXA_INFERENCE_MAX_OUTPUT_TOKENS: ${NEXA_INFERENCE_MAX_OUTPUT_TOKENS:-2048}
+      NEXA_INFERENCE_MAX_CONCURRENT_TURNS_PER_USER: ${NEXA_INFERENCE_MAX_CONCURRENT_TURNS_PER_USER:-2}
+      NEXA_INFERENCE_MAX_CONCURRENT_TURNS_GLOBAL: ${NEXA_INFERENCE_MAX_CONCURRENT_TURNS_GLOBAL:-20}
+      NEXA_INFERENCE_SYSTEM_PROMPT: ${NEXA_INFERENCE_SYSTEM_PROMPT:-}
+      NEXA_GEMINI_API_KEY: ${NEXA_GEMINI_API_KEY:-}
+      NEXA_GEMINI_BASE_URL: ${NEXA_GEMINI_BASE_URL:-https://generativelanguage.googleapis.com/v1beta}
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+
+  frontend:
+    image: nexa-ai-frontend:prod
+    build:
+      context: ./frontend
+      dockerfile: ../infrastructure/docker/frontend.Dockerfile
+    container_name: nexa-prod-frontend
+    restart: unless-stopped
+    init: true
+    stop_grace_period: 20s
+    networks:
+      - frontend_app
+    ports:
+      - "127.0.0.1:${FRONTEND_PORT:-3000}:3000"
+    depends_on:
+      backend:
+        condition: service_healthy
+    environment:
+      NEXA_INTERNAL_API_BASE_URL: http://backend:8000
+      NEXA_PROXY_TRUST_INCOMING_FORWARDED_FOR: ${NEXA_PROXY_TRUST_INCOMING_FORWARDED_FOR:-false}
+      NEXA_PROXY_UPSTREAM_CONNECT_TIMEOUT_MS: ${NEXA_PROXY_UPSTREAM_CONNECT_TIMEOUT_MS:-15000}
+      NEXA_PROXY_API_TIMEOUT_MS: ${NEXA_PROXY_API_TIMEOUT_MS:-30000}
+      NEXA_PROXY_TURN_TIMEOUT_MS: ${NEXA_PROXY_TURN_TIMEOUT_MS:-125000}
+      NEXA_FRONTEND_HSTS_ENABLED: ${NEXA_FRONTEND_HSTS_ENABLED:-true}
+      NEXA_FRONTEND_HSTS_MAX_AGE: ${NEXA_FRONTEND_HSTS_MAX_AGE:-31536000}
+      NEXA_FRONTEND_TRUST_PROXY_PROTO: ${NEXA_FRONTEND_TRUST_PROXY_PROTO:-true}
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+      - /app/.next/cache:rw,noexec,nosuid,size=32m,uid=10001,gid=10001
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+
+  qdrant:
+    image: qdrant/qdrant:v1.13.4
+    container_name: nexa-prod-qdrant
+    profiles: ["vector"]
+    restart: unless-stopped
+    init: true
+    stop_grace_period: 20s
+    networks:
+      - database
+    volumes:
+      - nexa_prod_qdrant_data:/qdrant/storage
+    environment:
+      QDRANT__SERVICE__API_KEY: ${NEXA_QDRANT_API_KEY:-}
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+      - /qdrant/snapshots:rw,noexec,nosuid,size=64m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:6333/readyz || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+networks:
+  frontend_app:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.28.10.0/24
+  database:
+    driver: bridge
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.28.20.0/24
+  egress:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.28.30.0/24
+
+volumes:
+  nexa_prod_postgres_data:
+  nexa_prod_qdrant_data:
