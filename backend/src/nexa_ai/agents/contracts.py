@@ -59,6 +59,16 @@ def _has_ascii_control_chars(value: str) -> bool:
     return any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
 
 
+def _require_valid_utf8(value: str, *, field: str) -> None:
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValidationError(
+            f"Agent {field} contains invalid UTF-8 characters.",
+            details={"field": field},
+        ) from exc
+
+
 def freeze_json_value(value: Any) -> Any:
     """Recursively copy and deep-freeze JSON-compatible structures.
 
@@ -203,6 +213,7 @@ def normalize_agent_name(raw_name: str) -> str:
             "Agent name contains invalid control characters.",
             details={"field": "name"},
         )
+    _require_valid_utf8(normalized, field="name")
     return normalized
 
 
@@ -226,6 +237,7 @@ def normalize_agent_description(raw_description: str | None) -> str:
             "Agent description contains invalid control characters.",
             details={"field": "description"},
         )
+    _require_valid_utf8(normalized, field="description")
     return normalized
 
 
@@ -245,6 +257,7 @@ def validate_agent_instructions(
             "Agent system_instructions contains invalid NUL bytes.",
             details={"field": "system_instructions"},
         )
+    _require_valid_utf8(raw_instructions, field="system_instructions")
     effective_max = min(max_length, MAX_AGENT_INSTRUCTIONS_LENGTH)
     if len(raw_instructions) > effective_max:
         raise ValidationError(
@@ -270,6 +283,7 @@ def validate_agent_model_name(
             f"Agent {field} contains invalid control characters.",
             details={"field": field},
         )
+    _require_valid_utf8(raw_model, field=field)
     normalized = raw_model.strip()
     if not normalized or len(normalized) > MAX_AGENT_MODEL_NAME_LENGTH:
         raise ValidationError(
@@ -279,25 +293,82 @@ def validate_agent_model_name(
     return normalized
 
 
-def _to_finite_float(value: Any, *, field: str) -> float:
+def _to_finite_float(value: Any, *, field: str, prefix: str = "Agent ") -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValidationError(
-            f"Agent {field} must be a finite number.",
+            f"{prefix}{field} must be a finite number.",
             details={"field": field},
         )
     try:
         numeric = float(value)
     except OverflowError as exc:
         raise ValidationError(
-            f"Agent {field} exceeds representable finite float range.",
+            f"{prefix}{field} exceeds representable finite float range.",
             details={"field": field},
         ) from exc
     if not math.isfinite(numeric):
         raise ValidationError(
-            f"Agent {field} must be a finite number.",
+            f"{prefix}{field} must be a finite number.",
             details={"field": field},
         )
     return numeric
+
+
+def _validate_generation_params(
+    *,
+    temperature: Any,
+    max_output_tokens: Any,
+    top_p: Any,
+    max_output_tokens_ceiling: int,
+    prefix: str,
+    include_max_token_details: bool,
+) -> tuple[float | None, int | None, float | None]:
+    if isinstance(max_output_tokens_ceiling, bool) or not isinstance(
+        max_output_tokens_ceiling, int
+    ) or max_output_tokens_ceiling < MIN_AGENT_OUTPUT_TOKENS:
+        raise ValidationError(
+            f"max_output_tokens_ceiling must be an integer >= {MIN_AGENT_OUTPUT_TOKENS}.",
+            details={"field": "max_output_tokens_ceiling"},
+        )
+
+    normalized_temp: float | None = None
+    if temperature is not None:
+        normalized_temp = _to_finite_float(temperature, field="temperature", prefix=prefix)
+        if not (MIN_AGENT_TEMPERATURE <= normalized_temp <= MAX_AGENT_TEMPERATURE):
+            raise ValidationError(
+                f"{prefix}temperature must be between {MIN_AGENT_TEMPERATURE} "
+                f"and {MAX_AGENT_TEMPERATURE}.",
+                details={"field": "temperature"},
+            )
+
+    normalized_max_tokens: int | None = None
+    if max_output_tokens is not None:
+        token_details: dict[str, Any] = {"field": "max_output_tokens"}
+        if include_max_token_details:
+            token_details["max_output_tokens"] = max_output_tokens_ceiling
+        if isinstance(max_output_tokens, bool) or not isinstance(max_output_tokens, int):
+            raise ValidationError(
+                f"{prefix}max_output_tokens must be an integer.",
+                details=token_details,
+            )
+        if not (MIN_AGENT_OUTPUT_TOKENS <= max_output_tokens <= max_output_tokens_ceiling):
+            raise ValidationError(
+                f"{prefix}max_output_tokens must be between {MIN_AGENT_OUTPUT_TOKENS} and "
+                f"{max_output_tokens_ceiling}.",
+                details=token_details,
+            )
+        normalized_max_tokens = max_output_tokens
+
+    normalized_top_p: float | None = None
+    if top_p is not None:
+        normalized_top_p = _to_finite_float(top_p, field="top_p", prefix=prefix)
+        if not (MIN_AGENT_TOP_P < normalized_top_p <= MAX_AGENT_TOP_P):
+            raise ValidationError(
+                f"{prefix}top_p must be in the interval ({MIN_AGENT_TOP_P}, {MAX_AGENT_TOP_P}].",
+                details={"field": "top_p"},
+            )
+
+    return normalized_temp, normalized_max_tokens, normalized_top_p
 
 
 def validate_agent_generation_params(
@@ -307,35 +378,32 @@ def validate_agent_generation_params(
     top_p: float | None,
 ) -> None:
     """Validate bounded inference sampling and output length parameters."""
-    if temperature is not None:
-        numeric_temp = _to_finite_float(temperature, field="temperature")
-        if not (MIN_AGENT_TEMPERATURE <= numeric_temp <= MAX_AGENT_TEMPERATURE):
-            raise ValidationError(
-                f"Agent temperature must be between {MIN_AGENT_TEMPERATURE} "
-                f"and {MAX_AGENT_TEMPERATURE}.",
-                details={"field": "temperature"},
-            )
+    _validate_generation_params(
+        temperature=temperature,
+        max_output_tokens=max_output_tokens,
+        top_p=top_p,
+        max_output_tokens_ceiling=MAX_AGENT_OUTPUT_TOKENS,
+        prefix="Agent ",
+        include_max_token_details=False,
+    )
 
-    if max_output_tokens is not None:
-        if isinstance(max_output_tokens, bool) or not isinstance(max_output_tokens, int):
-            raise ValidationError(
-                "Agent max_output_tokens must be an integer.",
-                details={"field": "max_output_tokens"},
-            )
-        if not (MIN_AGENT_OUTPUT_TOKENS <= max_output_tokens <= MAX_AGENT_OUTPUT_TOKENS):
-            raise ValidationError(
-                f"Agent max_output_tokens must be between {MIN_AGENT_OUTPUT_TOKENS} and "
-                f"{MAX_AGENT_OUTPUT_TOKENS}.",
-                details={"field": "max_output_tokens"},
-            )
 
-    if top_p is not None:
-        numeric_top_p = _to_finite_float(top_p, field="top_p")
-        if not (MIN_AGENT_TOP_P < numeric_top_p <= MAX_AGENT_TOP_P):
-            raise ValidationError(
-                f"Agent top_p must be in the interval ({MIN_AGENT_TOP_P}, {MAX_AGENT_TOP_P}].",
-                details={"field": "top_p"},
-            )
+def validate_turn_generation_params(
+    *,
+    temperature: Any = None,
+    max_output_tokens: Any = None,
+    top_p: Any = None,
+    max_output_tokens_ceiling: int,
+) -> tuple[float | None, int | None, float | None]:
+    """Validate and normalize per-turn sampling overrides against a server token ceiling."""
+    return _validate_generation_params(
+        temperature=temperature,
+        max_output_tokens=max_output_tokens,
+        top_p=top_p,
+        max_output_tokens_ceiling=max_output_tokens_ceiling,
+        prefix="",
+        include_max_token_details=True,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -563,4 +631,5 @@ __all__ = [
     "validate_agent_instructions",
     "validate_agent_metadata",
     "validate_agent_model_name",
+    "validate_turn_generation_params",
 ]

@@ -15,6 +15,7 @@ from jwt import ExpiredSignatureError
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from nexa_ai.agents import AgentPolicyResolver
 from nexa_ai.communication import BackgroundTaskManager, ConversationService, EventDispatcher
 from nexa_ai.core.config import Settings
 from nexa_ai.core.database import DatabaseManager
@@ -188,10 +189,23 @@ def get_conversation_service(
     return ConversationService(db_manager=db_manager, event_publisher=dispatcher)
 
 
+def get_agent_policy_resolver(request: Request) -> AgentPolicyResolver:
+    """Return the application's ``AgentPolicyResolver`` instance."""
+    resolver: AgentPolicyResolver | None = getattr(
+        request.app.state,
+        "agent_policy_resolver",
+        None,
+    )
+    if resolver is not None:
+        return resolver
+    return AgentPolicyResolver(get_settings_dep(request))
+
+
 def get_turn_orchestrator(
     settings: Settings = Depends(get_settings_dep),  # noqa: B008
     conversation_service: ConversationService = Depends(get_conversation_service),  # noqa: B008
     inference_provider: InferenceProvider = Depends(get_inference_provider),  # noqa: B008
+    agent_policy_resolver: AgentPolicyResolver = Depends(get_agent_policy_resolver),  # noqa: B008
     active_turn_guard: ActiveTurnGuard = Depends(get_active_turn_guard),  # noqa: B008
     metrics: OperationalMetrics = Depends(get_metrics),  # noqa: B008
 ) -> TurnOrchestrator:
@@ -207,6 +221,7 @@ def get_turn_orchestrator(
         stream_idle_timeout_seconds=settings.inference_stream_idle_timeout_seconds,
         stream_max_duration_seconds=settings.inference_stream_max_duration_seconds,
         default_system_prompt=settings.inference_system_prompt,
+        agent_policy_resolver=agent_policy_resolver,
         on_turn_outcome=lambda kind, outcome: metrics.record_turn_outcome(
             kind=kind,
             outcome=outcome,

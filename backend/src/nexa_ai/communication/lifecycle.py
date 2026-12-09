@@ -19,14 +19,16 @@ from nexa_ai.core.database import DatabaseManager
 logger = logging.getLogger("nexa_ai.communication.lifecycle")
 
 LifecycleState = Literal["created", "starting", "running", "stopping", "stopped", "failed"]
-ShutdownHook = (
+HookPhase = Literal["startup", "shutdown"]
+LifecycleHook = (
     tuple[str, Callable[[], Awaitable[None]]]
     | tuple[str, Callable[[], Awaitable[None]], float | None]
 )
+ShutdownHook = LifecycleHook
 
 
 def _unpack_hook(
-    entry: ShutdownHook,
+    entry: LifecycleHook,
 ) -> tuple[str, Callable[[], Awaitable[None]], float | None]:
     if len(entry) == 2:
         name, hook = entry
@@ -38,9 +40,12 @@ class ApplicationLifecycle:
     """Coordinates ordered startup and reverse-order cleanup across app services.
 
     Startup order (rolls back already-started resources on failure):
-      1. Re-enable database admission and start ``BackgroundTaskManager``.
+      1. Re-enable database admission, invoke reset callbacks, and start
+         ``BackgroundTaskManager``.
       2. Verify PostgreSQL connectivity within ``db_health_check_timeout_seconds``
          (non-fatal telemetry if unavailable or timed out).
+      3. Run bounded ``post_db_ready_hooks`` non-fatally when the database is
+         configured and healthy (e.g., idempotent built-in agent seeding).
 
     Shutdown order (always executes all cleanup steps even on partial error):
       1. Run ``pre_shutdown_hooks`` (bounded, e.g., active inference turn cancellation).
@@ -61,8 +66,9 @@ class ApplicationLifecycle:
         db_manager: DatabaseManager,
         event_dispatcher: EventDispatcher,
         task_manager: BackgroundTaskManager,
-        pre_shutdown_hooks: Sequence[ShutdownHook] = (),
-        shutdown_hooks: Sequence[ShutdownHook] = (),
+        pre_shutdown_hooks: Sequence[LifecycleHook] = (),
+        shutdown_hooks: Sequence[LifecycleHook] = (),
+        post_db_ready_hooks: Sequence[LifecycleHook] = (),
         startup_reset_callbacks: Sequence[Callable[[], None]] = (),
         unfinished_persisting_turns_provider: Callable[[], int] | None = None,
     ) -> None:
@@ -70,8 +76,9 @@ class ApplicationLifecycle:
         self._db_manager = db_manager
         self._event_dispatcher = event_dispatcher
         self._task_manager = task_manager
-        self._pre_shutdown_hooks: tuple[ShutdownHook, ...] = tuple(pre_shutdown_hooks)
-        self._shutdown_hooks: tuple[ShutdownHook, ...] = tuple(shutdown_hooks)
+        self._pre_shutdown_hooks: tuple[LifecycleHook, ...] = tuple(pre_shutdown_hooks)
+        self._shutdown_hooks: tuple[LifecycleHook, ...] = tuple(shutdown_hooks)
+        self._post_db_ready_hooks: tuple[LifecycleHook, ...] = tuple(post_db_ready_hooks)
         self._startup_reset_callbacks: tuple[Callable[[], None], ...] = tuple(
             startup_reset_callbacks
         )
@@ -87,8 +94,10 @@ class ApplicationLifecycle:
     def _attach_abandoned_task_callback(
         task: asyncio.Task[None],
         hook_name: str,
+        *,
+        phase: HookPhase = "shutdown",
     ) -> None:
-        """Retrieve late exceptions from abandoned hook tasks without blocking shutdown."""
+        """Retrieve late exceptions from abandoned hook tasks without blocking progress."""
 
         def _consume_exception(done_task: asyncio.Task[None]) -> None:
             if done_task.cancelled():
@@ -97,8 +106,12 @@ class ApplicationLifecycle:
                 exc = done_task.exception()
                 if exc is not None:
                     logger.error(
-                        "Abandoned lifecycle shutdown hook terminated with error",
-                        extra={"hook_name": hook_name, "error_type": type(exc).__name__},
+                        f"Abandoned lifecycle {phase} hook terminated with error",
+                        extra={
+                            "hook_name": hook_name,
+                            "phase": phase,
+                            "error_type": type(exc).__name__,
+                        },
                     )
 
         task.add_done_callback(_consume_exception)
@@ -108,13 +121,15 @@ class ApplicationLifecycle:
         hook_name: str,
         hook: Callable[[], Awaitable[None]],
         timeout_seconds: float | None,
+        *,
+        phase: HookPhase = "shutdown",
     ) -> None:
-        """Execute one shutdown hook with optional timeout and bounded cancellation grace.
+        """Execute one lifecycle hook with optional timeout and bounded cancellation grace.
 
         Unlike raw ``asyncio.wait_for()``, an unresponsive hook that suppresses
-        ``asyncio.CancelledError`` cannot hang shutdown indefinitely: after
-        ``timeout_seconds`` + ``min(1.0, timeout_seconds)`` cancel grace (or on
-        outer cancellation), an error is logged and shutdown continues cleanly.
+        ``asyncio.CancelledError`` cannot hang startup or shutdown indefinitely:
+        after ``timeout_seconds`` + ``min(1.0, timeout_seconds)`` cancel grace
+        (or on outer cancellation), an error is logged and lifecycle continues.
         """
         if timeout_seconds is None:
             await hook()
@@ -122,18 +137,19 @@ class ApplicationLifecycle:
 
         budget = max(0.0, float(timeout_seconds))
         cancel_grace = min(HOOK_CANCEL_GRACE_MAX_SECONDS, budget)
+        phase_label = "Startup" if phase == "startup" else "Shutdown"
 
         async def _invoke() -> None:
             await hook()
 
         task: asyncio.Task[None] = asyncio.create_task(
             _invoke(),
-            name=f"nexa-shutdown-hook:{hook_name}",
+            name=f"nexa-{phase}-hook:{hook_name}",
         )
         try:
             done, pending = await asyncio.wait((task,), timeout=budget)
         except asyncio.CancelledError:
-            self._attach_abandoned_task_callback(task, hook_name)
+            self._attach_abandoned_task_callback(task, hook_name, phase=phase)
             if not task.done():
                 task.cancel()
                 await asyncio.wait((task,), timeout=cancel_grace)
@@ -148,37 +164,42 @@ class ApplicationLifecycle:
             try:
                 cancel_done, still_pending = await asyncio.wait((task,), timeout=cancel_grace)
             except asyncio.CancelledError:
-                self._attach_abandoned_task_callback(task, hook_name)
+                self._attach_abandoned_task_callback(task, hook_name, phase=phase)
                 if not task.done():
                     await asyncio.wait((task,), timeout=cancel_grace)
                 raise
 
             if still_pending:
-                self._attach_abandoned_task_callback(task, hook_name)
+                self._attach_abandoned_task_callback(task, hook_name, phase=phase)
                 logger.error(
-                    "Lifecycle shutdown hook did not terminate after cancellation",
+                    f"Lifecycle {phase} hook did not terminate after cancellation",
                     extra={
                         "hook_name": hook_name,
+                        "phase": phase,
                         "timeout_seconds": budget,
                         "cancel_grace_seconds": cancel_grace,
                     },
                 )
                 raise TimeoutError(
-                    f"Shutdown hook '{hook_name}' timed out after {budget}s and remained "
+                    f"{phase_label} hook '{hook_name}' timed out after {budget}s and remained "
                     "unresponsive."
                 )
             if cancel_done:
                 with contextlib.suppress(asyncio.CancelledError):
                     task.result()
                 logger.warning(
-                    "Lifecycle shutdown hook timed out and was cancelled",
-                    extra={"hook_name": hook_name, "timeout_seconds": budget},
+                    f"Lifecycle {phase} hook timed out and was cancelled",
+                    extra={
+                        "hook_name": hook_name,
+                        "phase": phase,
+                        "timeout_seconds": budget,
+                    },
                 )
-                raise TimeoutError(f"Shutdown hook '{hook_name}' timed out after {budget}s.")
+                raise TimeoutError(f"{phase_label} hook '{hook_name}' timed out after {budget}s.")
 
     async def _run_hook_group(
         self,
-        hooks: tuple[ShutdownHook, ...],
+        hooks: tuple[LifecycleHook, ...],
         errors: list[Exception],
     ) -> None:
         for entry in hooks:
@@ -314,6 +335,23 @@ class ApplicationLifecycle:
                             "Database connection verified at startup",
                             extra={"latency_ms": db_health.latency_ms},
                         )
+                        for entry in self._post_db_ready_hooks:
+                            hook_name, hook, timeout_seconds = _unpack_hook(entry)
+                            try:
+                                await self._run_bounded_hook(
+                                    hook_name,
+                                    hook,
+                                    timeout_seconds,
+                                    phase="startup",
+                                )
+                            except Exception as exc:
+                                logger.warning(
+                                    "Non-fatal post-DB startup hook failed",
+                                    extra={
+                                        "hook_name": hook_name,
+                                        "error_type": type(exc).__name__,
+                                    },
+                                )
                     else:
                         logger.warning(
                             "Database unavailable at startup",

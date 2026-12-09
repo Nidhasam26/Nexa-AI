@@ -5,7 +5,7 @@ import json
 import logging
 import uuid
 from collections.abc import Mapping
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -133,6 +133,11 @@ class ConversationService:
     ) -> None:
         self._db_manager = db_manager
         self._event_publisher = event_publisher
+
+    @property
+    def db_manager(self) -> DatabaseManager:
+        """Return the ``DatabaseManager`` backing this service's unit-of-work boundaries."""
+        return self._db_manager
 
     @staticmethod
     def _require_active_owner(session: Session, owner_id: uuid.UUID) -> None:
@@ -474,6 +479,99 @@ class ConversationService:
             metadata=metadata,
         )
 
+    def lock_active_conversation_in_session(
+        self,
+        session: Session,
+        *,
+        conversation_id: uuid.UUID,
+        owner_id: uuid.UUID,
+    ) -> Conversation:
+        """Lock an owned active conversation inside an active caller ``Session``."""
+        self._require_active_owner(session, owner_id)
+        conversation = ConversationRepository(session).get_for_owner(
+            conversation_id,
+            owner_id,
+            for_update=True,
+        )
+        if conversation is None:
+            raise NotFoundError(
+                "Conversation was not found.",
+                details={"entity": "Conversation"},
+            )
+        if conversation.status != "active":
+            raise ConflictError("Messages can only be added to active conversations.")
+        return conversation
+
+    def append_user_message_and_load_history_in_session(
+        self,
+        session: Session,
+        *,
+        conversation: Conversation,
+        owner_id: uuid.UUID,
+        validated_content: str,
+        validated_metadata: dict[str, Any],
+        history_limit: int = 50,
+    ) -> tuple[Message, tuple[Message, ...]]:
+        """Persist a validated user message and load bounded history inside ``session``.
+
+        Preconditions:
+            - ``session`` is an active SQLAlchemy session managed by the caller.
+            - The caller has verified active ownership and row-locked ``conversation``
+              in the same transaction via ``lock_active_conversation_in_session()``.
+        """
+        if conversation.owner_id != owner_id:
+            raise NotFoundError(
+                "Conversation was not found.",
+                details={"entity": "Conversation"},
+            )
+        if conversation.status != "active":
+            raise ConflictError("Messages can only be added to active conversations.")
+        if history_limit < 1:
+            raise ValidationError(
+                "History limit must be at least 1.",
+                details={"field": "history_limit"},
+            )
+        msg_repo = MessageRepository(session)
+        next_seq = msg_repo.get_next_sequence_number(conversation.id)
+        created = msg_repo.add(
+            Message(
+                conversation_id=conversation.id,
+                sender_user_id=owner_id,
+                role="user",
+                content=validated_content,
+                sequence_number=next_seq,
+                metadata_json=validated_metadata,
+            ),
+            flush=True,
+        )
+        conversation.last_message_at = created.created_at
+        session.flush()
+
+        history = msg_repo.list_recent_for_conversation(
+            conversation.id,
+            limit=history_limit,
+            up_to_sequence=created.sequence_number,
+        )
+        return created, history
+
+    async def publish_message_created(
+        self,
+        *,
+        message: Message,
+        owner_id: uuid.UUID,
+    ) -> None:
+        """Publish post-commit ``MessageCreatedEvent`` safely after Tx A commits."""
+        await self._publish_after_commit(
+            MessageCreatedEvent(
+                message_id=message.id,
+                conversation_id=message.conversation_id,
+                owner_id=owner_id,
+                role=cast(MessageRole, message.role),
+                sequence_number=message.sequence_number,
+                source="communication",
+            )
+        )
+
     async def append_user_message_and_load_history(
         self,
         *,
@@ -499,43 +597,18 @@ class ConversationService:
         def _append_and_load_tx() -> tuple[Message, tuple[Message, ...]]:
             try:
                 with create_unit_of_work(self._db_manager) as uow:
-                    self._require_active_owner(uow.session, owner_id)
-                    convo_repo = ConversationRepository(uow.session)
-                    conversation = convo_repo.get_for_owner(
-                        conversation_id,
-                        owner_id,
-                        for_update=True,
+                    conversation = self.lock_active_conversation_in_session(
+                        uow.session,
+                        conversation_id=conversation_id,
+                        owner_id=owner_id,
                     )
-                    if conversation is None:
-                        raise NotFoundError(
-                            "Conversation was not found.",
-                            details={"entity": "Conversation"},
-                        )
-                    if conversation.status != "active":
-                        raise ConflictError(
-                            "Messages can only be added to active conversations."
-                        )
-
-                    msg_repo = MessageRepository(uow.session)
-                    next_seq = msg_repo.get_next_sequence_number(conversation.id)
-                    created = msg_repo.add(
-                        Message(
-                            conversation_id=conversation.id,
-                            sender_user_id=owner_id,
-                            role="user",
-                            content=validated_content,
-                            sequence_number=next_seq,
-                            metadata_json=validated_metadata,
-                        ),
-                        flush=True,
-                    )
-                    conversation.last_message_at = created.created_at
-                    uow.flush()
-
-                    history = msg_repo.list_recent_for_conversation(
-                        conversation.id,
-                        limit=history_limit,
-                        up_to_sequence=created.sequence_number,
+                    created, history = self.append_user_message_and_load_history_in_session(
+                        uow.session,
+                        conversation=conversation,
+                        owner_id=owner_id,
+                        validated_content=validated_content,
+                        validated_metadata=validated_metadata,
+                        history_limit=history_limit,
                     )
                     uow.commit()
                     return created, history
@@ -545,17 +618,7 @@ class ConversationService:
                 ) from exc
 
         message, history = await asyncio.to_thread(_append_and_load_tx)
-
-        await self._publish_after_commit(
-            MessageCreatedEvent(
-                message_id=message.id,
-                conversation_id=conversation_id,
-                owner_id=owner_id,
-                role="user",
-                sequence_number=message.sequence_number,
-                source="communication",
-            )
-        )
+        await self.publish_message_created(message=message, owner_id=owner_id)
         return message, history
 
     async def append_generated_message(

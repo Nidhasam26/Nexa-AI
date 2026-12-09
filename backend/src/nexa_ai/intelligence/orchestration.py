@@ -10,21 +10,34 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequenc
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from sqlalchemy.orm import Session
 
-from nexa_ai.communication.models import Message
+from nexa_ai.agents import (
+    MAX_AGENT_INSTRUCTIONS_LENGTH,
+    AgentExecutionSnapshot,
+    AgentPolicyResolver,
+    AgentRepository,
+    AgentSpec,
+)
+from nexa_ai.agents.contracts import validate_turn_generation_params
+from nexa_ai.communication.models import Conversation, Message
 from nexa_ai.communication.services import (
     MAX_MESSAGE_CONTENT_LENGTH,
     ConversationService,
+    validate_message_content,
+    validate_metadata,
 )
+from nexa_ai.core.config import Settings
 from nexa_ai.core.exceptions import (
     ConflictError,
     NexaError,
+    NotFoundError,
     RateLimitError,
     ServiceUnavailableError,
-    ValidationError,
 )
 from nexa_ai.core.logging import request_id_var
+from nexa_ai.core.unit_of_work import create_unit_of_work
 from nexa_ai.inference import (
     GenerationConfig,
     InferenceError,
@@ -384,6 +397,8 @@ class TurnResult:
     finish_reason: str | None
     usage: TokenUsage | None
     latency_ms: float | None
+    agent_id: uuid.UUID | None = None
+    agent_version: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -471,6 +486,7 @@ class PreparedStreamTurn:
     provider: StreamingInferenceProvider
     request_id: str | None
     started_at: float
+    agent_snapshot: AgentExecutionSnapshot | None = None
     _released: bool = False
 
     def release(self) -> None:
@@ -548,12 +564,13 @@ class TurnOrchestrator:
         inference_provider: InferenceProvider,
         active_turn_guard: ActiveTurnGuard | None = None,
         max_history_messages: int = 50,
-        max_output_tokens: int = 2048,
+        max_output_tokens: int | None = None,
         timeout_seconds: float = 30.0,
         stream_heartbeat_seconds: float = 15.0,
         stream_idle_timeout_seconds: float = 30.0,
         stream_max_duration_seconds: float = 180.0,
         default_system_prompt: str | None = None,
+        agent_policy_resolver: AgentPolicyResolver | None = None,
         provider_cancel_grace_seconds: float = 2.0,
         on_turn_outcome: (
             Callable[[Literal["turn", "stream"], Literal["completed", "failed", "cancelled"]], None]
@@ -564,7 +581,20 @@ class TurnOrchestrator:
         self._inference_provider = inference_provider
         self._active_turn_guard = active_turn_guard or ActiveTurnGuard()
         self._max_history_messages = max_history_messages
-        self._max_output_tokens = max_output_tokens
+        if max_output_tokens is None:
+            resolved_max_output_tokens = (
+                agent_policy_resolver.settings.inference_max_output_tokens
+                if agent_policy_resolver is not None
+                else 2048
+            )
+        elif agent_policy_resolver is not None:
+            resolved_max_output_tokens = min(
+                max_output_tokens,
+                agent_policy_resolver.settings.inference_max_output_tokens,
+            )
+        else:
+            resolved_max_output_tokens = max_output_tokens
+        self._max_output_tokens = resolved_max_output_tokens
         self._timeout_seconds = timeout_seconds
         self._stream_heartbeat_seconds = stream_heartbeat_seconds
         self._stream_idle_timeout_seconds = stream_idle_timeout_seconds
@@ -574,6 +604,19 @@ class TurnOrchestrator:
             default_system_prompt.strip()
             if default_system_prompt and default_system_prompt.strip()
             else None
+        )
+        # Construct an isolated policy settings instance without reading .env or os.environ
+        # so legacy TurnOrchestrator callers never inherit live secrets or unrelated env errors.
+        self._agent_policy_resolver = agent_policy_resolver or AgentPolicyResolver(
+            Settings.model_construct(
+                env="testing",
+                inference_provider="mock",
+                inference_default_model=inference_provider.default_model,
+                inference_allowed_models="",
+                inference_max_output_tokens=self._max_output_tokens,
+                inference_system_prompt=self._default_system_prompt,
+                agent_max_instructions_length=MAX_AGENT_INSTRUCTIONS_LENGTH,
+            )
         )
         self._on_turn_outcome = on_turn_outcome
 
@@ -593,24 +636,22 @@ class TurnOrchestrator:
         max_output_tokens: int | None,
         top_p: float | None,
     ) -> GenerationConfig:
-        effective_max_tokens = (
-            self._max_output_tokens if max_output_tokens is None else max_output_tokens
+        norm_temp, norm_max_tokens, norm_top_p = validate_turn_generation_params(
+            temperature=temperature,
+            max_output_tokens=max_output_tokens,
+            top_p=top_p,
+            max_output_tokens_ceiling=self._max_output_tokens,
         )
-        if effective_max_tokens < 1 or effective_max_tokens > self._max_output_tokens:
-            raise ValidationError(
-                f"max_output_tokens must be between 1 and {self._max_output_tokens}.",
-                details={
-                    "field": "max_output_tokens",
-                    "max_output_tokens": self._max_output_tokens,
-                },
-            )
+        effective_max_tokens = (
+            self._max_output_tokens if norm_max_tokens is None else norm_max_tokens
+        )
 
         # Always enforce the server-configured default model (no client overrides).
         return GenerationConfig(
             model=self._inference_provider.default_model,
-            temperature=temperature,
+            temperature=norm_temp,
             max_output_tokens=effective_max_tokens,
-            top_p=top_p,
+            top_p=norm_top_p,
             system_instruction=self._default_system_prompt,
         )
 
@@ -624,6 +665,7 @@ class TurnOrchestrator:
         latency_ms: float | None,
         usage: TokenUsage | None,
         streamed: bool = False,
+        agent_snapshot: AgentExecutionSnapshot | None = None,
     ) -> dict[str, Any]:
         assistant_metadata: dict[str, Any] = {
             "provider": provider,
@@ -640,7 +682,123 @@ class TurnOrchestrator:
             usage_dict = usage.to_metadata()
             if usage_dict:
                 assistant_metadata["usage"] = usage_dict
+        if agent_snapshot is not None:
+            assistant_metadata["agent_id"] = str(agent_snapshot.agent_id)
+            assistant_metadata["agent_slug"] = agent_snapshot.agent_slug
+            assistant_metadata["agent_version"] = agent_snapshot.agent_version
+            assistant_metadata["agent_scope"] = agent_snapshot.agent_scope
         return assistant_metadata
+
+    def _resolve_agent_execution_in_tx(
+        self,
+        session: Session,
+        *,
+        conversation: Conversation,
+        owner_id: uuid.UUID,
+        temperature: float | None,
+        max_output_tokens: int | None,
+        top_p: float | None,
+    ) -> tuple[GenerationConfig, AgentExecutionSnapshot | None]:
+        """Resolve effective inference controls inside Tx A prior to user message append."""
+        if conversation.agent_id is None:
+            legacy_config = self._build_generation_config(
+                temperature=temperature,
+                max_output_tokens=max_output_tokens,
+                top_p=top_p,
+            )
+            return legacy_config, None
+
+        agent = AgentRepository(session).get_by_id_fresh(conversation.agent_id)
+        is_visible = agent is not None and (
+            agent.scope == "system"
+            or (agent.scope == "user" and agent.owner_id == owner_id)
+        )
+        if not is_visible:
+            raise NotFoundError(
+                "Agent was not found.",
+                details={"entity": "Agent"},
+            )
+        assert agent is not None
+        if agent.status != "active":
+            raise ConflictError(
+                "Agent is not active and cannot be executed.",
+                error_code="agent_unavailable",
+                details={"agent_id": str(agent.id), "status": agent.status},
+            )
+
+        spec = AgentSpec.from_orm_model(agent)
+        snapshot = self._agent_policy_resolver.resolve_execution_snapshot(
+            spec,
+            provider_default_model=self._inference_provider.default_model,
+            temperature_override=temperature,
+            max_output_tokens_override=max_output_tokens,
+            top_p_override=top_p,
+        )
+        return snapshot.generation_config, snapshot
+
+    async def _prepare_turn_tx_a(
+        self,
+        *,
+        conversation_id: uuid.UUID,
+        owner_id: uuid.UUID,
+        validated_content: str,
+        validated_metadata: dict[str, Any],
+        temperature: float | None,
+        max_output_tokens: int | None,
+        top_p: float | None,
+    ) -> tuple[Message, tuple[Message, ...], GenerationConfig, AgentExecutionSnapshot | None]:
+        """Lock conversation, validate/resolve bound agent, persist user msg, load history."""
+
+        def _tx_a() -> tuple[
+            Message,
+            tuple[Message, ...],
+            GenerationConfig,
+            AgentExecutionSnapshot | None,
+        ]:
+            try:
+                with create_unit_of_work(self._conversation_service.db_manager) as uow:
+                    conversation = self._conversation_service.lock_active_conversation_in_session(
+                        uow.session,
+                        conversation_id=conversation_id,
+                        owner_id=owner_id,
+                    )
+                    effective_config, agent_snapshot = self._resolve_agent_execution_in_tx(
+                        uow.session,
+                        conversation=conversation,
+                        owner_id=owner_id,
+                        temperature=temperature,
+                        max_output_tokens=max_output_tokens,
+                        top_p=top_p,
+                    )
+                    (
+                        user_message,
+                        history,
+                    ) = self._conversation_service.append_user_message_and_load_history_in_session(
+                        uow.session,
+                        conversation=conversation,
+                        owner_id=owner_id,
+                        validated_content=validated_content,
+                        validated_metadata=validated_metadata,
+                        history_limit=self._max_history_messages,
+                    )
+                    uow.commit()
+                    return user_message, history, effective_config, agent_snapshot
+            except IntegrityError as exc:
+                raise ConflictError(
+                    "Message could not be persisted due to a state conflict."
+                ) from exc
+
+        (
+            user_message,
+            history,
+            effective_config,
+            agent_snapshot,
+        ) = await asyncio.to_thread(_tx_a)
+        await self._conversation_service.publish_message_created(
+            message=user_message,
+            owner_id=owner_id,
+        )
+        return user_message, history, effective_config, agent_snapshot
 
     async def execute_turn(
         self,
@@ -654,11 +812,13 @@ class TurnOrchestrator:
         top_p: float | None = None,
     ) -> TurnResult:
         """Execute one non-streaming conversational turn with split DB transactions."""
-        gen_config = self._build_generation_config(
+        self._build_generation_config(
             temperature=temperature,
             max_output_tokens=max_output_tokens,
             top_p=top_p,
         )
+        validated_content = validate_message_content(content)
+        validated_metadata = validate_metadata(metadata)
 
         handle = self._active_turn_guard.acquire(owner_id, conversation_id)
         outcome_recorded = False
@@ -711,16 +871,16 @@ class TurnOrchestrator:
                 )
 
         try:
-            # Phase 1 (Short DB Tx A): Validate owner & conversation, persist user
-            # message, load bounded recent history, commit and release DB connection.
-            user_message, history = (
-                await self._conversation_service.append_user_message_and_load_history(
-                    conversation_id=conversation_id,
-                    owner_id=owner_id,
-                    content=content,
-                    metadata=metadata,
-                    history_limit=self._max_history_messages,
-                )
+            # Phase 1 (Short DB Tx A): Validate owner & conversation, resolve/validate any
+            # bound agent snapshot, persist user message, load history, and release DB pool.
+            user_message, history, gen_config, agent_snapshot = await self._prepare_turn_tx_a(
+                conversation_id=conversation_id,
+                owner_id=owner_id,
+                validated_content=validated_content,
+                validated_metadata=validated_metadata,
+                temperature=temperature,
+                max_output_tokens=max_output_tokens,
+                top_p=top_p,
             )
 
             if handle.is_cancelled:
@@ -881,6 +1041,7 @@ class TurnOrchestrator:
                     finish_reason=response.finish_reason,
                     latency_ms=response.latency_ms,
                     usage=response.usage,
+                    agent_snapshot=agent_snapshot,
                 )
 
                 assistant_message = await self._conversation_service.append_generated_message(
@@ -891,18 +1052,20 @@ class TurnOrchestrator:
                     metadata=assistant_metadata,
                 )
 
-                logger.info(
-                    "Conversation turn completed",
-                    extra={
-                        "conversation_id": str(conversation_id),
-                        "user_message_id": str(user_message.id),
-                        "assistant_message_id": str(assistant_message.id),
-                        "provider": response.provider,
-                        "model": response.model,
-                        "finish_reason": response.finish_reason,
-                        "latency_ms": response.latency_ms,
-                    },
-                )
+                turn_log_extra: dict[str, Any] = {
+                    "conversation_id": str(conversation_id),
+                    "user_message_id": str(user_message.id),
+                    "assistant_message_id": str(assistant_message.id),
+                    "provider": response.provider,
+                    "model": response.model,
+                    "finish_reason": response.finish_reason,
+                    "latency_ms": response.latency_ms,
+                }
+                if agent_snapshot is not None:
+                    turn_log_extra["agent_id"] = str(agent_snapshot.agent_id)
+                    turn_log_extra["agent_version"] = agent_snapshot.agent_version
+
+                logger.info("Conversation turn completed", extra=turn_log_extra)
 
                 _record_turn_outcome("completed")
                 return TurnResult(
@@ -914,6 +1077,10 @@ class TurnOrchestrator:
                     finish_reason=response.finish_reason,
                     usage=response.usage,
                     latency_ms=response.latency_ms,
+                    agent_id=agent_snapshot.agent_id if agent_snapshot is not None else None,
+                    agent_version=(
+                        agent_snapshot.agent_version if agent_snapshot is not None else None
+                    ),
                 )
             except asyncio.CancelledError:
                 _record_turn_outcome("cancelled")
@@ -953,22 +1120,24 @@ class TurnOrchestrator:
                 "Configured AI inference provider does not support streaming."
             )
 
-        gen_config = self._build_generation_config(
+        self._build_generation_config(
             temperature=temperature,
             max_output_tokens=max_output_tokens,
             top_p=top_p,
         )
+        validated_content = validate_message_content(content)
+        validated_metadata = validate_metadata(metadata)
 
         handle = self._active_turn_guard.acquire(owner_id, conversation_id)
         try:
-            user_message, history = (
-                await self._conversation_service.append_user_message_and_load_history(
-                    conversation_id=conversation_id,
-                    owner_id=owner_id,
-                    content=content,
-                    metadata=metadata,
-                    history_limit=self._max_history_messages,
-                )
+            user_message, history, gen_config, agent_snapshot = await self._prepare_turn_tx_a(
+                conversation_id=conversation_id,
+                owner_id=owner_id,
+                validated_content=validated_content,
+                validated_metadata=validated_metadata,
+                temperature=temperature,
+                max_output_tokens=max_output_tokens,
+                top_p=top_p,
             )
             inference_messages = build_inference_messages(
                 history,
@@ -991,6 +1160,7 @@ class TurnOrchestrator:
                 provider=self._inference_provider,
                 request_id=req_id,
                 started_at=time.perf_counter(),
+                agent_snapshot=agent_snapshot,
             )
         except BaseException:
             self._active_turn_guard.release(
@@ -1337,6 +1507,7 @@ class TurnOrchestrator:
                 latency_ms=latency_ms,
                 usage=last_usage,
                 streamed=True,
+                agent_snapshot=prepared.agent_snapshot,
             )
 
             try:
@@ -1403,21 +1574,32 @@ class TurnOrchestrator:
                 finish_reason=last_finish_reason,
                 usage=last_usage,
                 latency_ms=latency_ms,
+                agent_id=(
+                    prepared.agent_snapshot.agent_id
+                    if prepared.agent_snapshot is not None
+                    else None
+                ),
+                agent_version=(
+                    prepared.agent_snapshot.agent_version
+                    if prepared.agent_snapshot is not None
+                    else None
+                ),
             )
-            logger.info(
-                "Streaming conversation turn completed",
-                extra={
-                    "turn_id": str(handle.turn_id),
-                    "conversation_id": str(prepared.conversation_id),
-                    "user_message_id": str(prepared.user_message.id),
-                    "assistant_message_id": str(assistant_message.id),
-                    "provider": provider.provider_name,
-                    "model": model,
-                    "finish_reason": last_finish_reason,
-                    "chunk_count": chunk_index,
-                    "latency_ms": latency_ms,
-                },
-            )
+            stream_log_extra: dict[str, Any] = {
+                "turn_id": str(handle.turn_id),
+                "conversation_id": str(prepared.conversation_id),
+                "user_message_id": str(prepared.user_message.id),
+                "assistant_message_id": str(assistant_message.id),
+                "provider": provider.provider_name,
+                "model": model,
+                "finish_reason": last_finish_reason,
+                "chunk_count": chunk_index,
+                "latency_ms": latency_ms,
+            }
+            if prepared.agent_snapshot is not None:
+                stream_log_extra["agent_id"] = str(prepared.agent_snapshot.agent_id)
+                stream_log_extra["agent_version"] = prepared.agent_snapshot.agent_version
+            logger.info("Streaming conversation turn completed", extra=stream_log_extra)
             _record_stream_outcome("completed")
             yield TurnCompletedEvent(
                 turn_id=handle.turn_id,

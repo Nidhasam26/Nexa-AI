@@ -35,6 +35,7 @@ from nexa_ai.agents.contracts import (
     validate_agent_instructions,
     validate_agent_metadata,
     validate_agent_model_name,
+    validate_turn_generation_params,
 )
 from nexa_ai.core.config import Settings
 from nexa_ai.core.exceptions import (
@@ -211,6 +212,9 @@ class AgentPolicyResolver:
         agent: AgentSpec,
         *,
         provider_default_model: str | None = None,
+        temperature_override: float | None = None,
+        max_output_tokens_override: int | None = None,
+        top_p_override: float | None = None,
     ) -> AgentExecutionSnapshot:
         """Resolve an active ``AgentSpec`` into an immutable, server-clamped execution snapshot."""
         if agent.status != "active":
@@ -229,6 +233,14 @@ class AgentPolicyResolver:
             max_output_tokens=agent.max_output_tokens,
             top_p=agent.top_p,
         )
+        norm_temp_override, norm_max_tokens_override, norm_top_p_override = (
+            validate_turn_generation_params(
+                temperature=temperature_override,
+                max_output_tokens=max_output_tokens_override,
+                top_p=top_p_override,
+                max_output_tokens_ceiling=self._settings.inference_max_output_tokens,
+            )
+        )
 
         validated_override = self._validate_model_override(
             scope=agent.scope,
@@ -239,10 +251,25 @@ class AgentPolicyResolver:
         )
         effective_model = validated_override if validated_override is not None else fallback_model
 
-        effective_max_tokens = (
+        agent_or_server_ceiling = (
             min(agent.max_output_tokens, self._settings.inference_max_output_tokens)
             if agent.max_output_tokens is not None
             else self._settings.inference_max_output_tokens
+        )
+        effective_max_tokens = (
+            min(norm_max_tokens_override, agent_or_server_ceiling)
+            if norm_max_tokens_override is not None
+            else agent_or_server_ceiling
+        )
+        effective_temperature = (
+            norm_temp_override
+            if norm_temp_override is not None
+            else (float(agent.temperature) if agent.temperature is not None else None)
+        )
+        effective_top_p = (
+            norm_top_p_override
+            if norm_top_p_override is not None
+            else (float(agent.top_p) if agent.top_p is not None else None)
         )
 
         composed_instruction = self.compose_system_instruction(
@@ -250,9 +277,9 @@ class AgentPolicyResolver:
         )
         generation_config = GenerationConfig(
             model=effective_model,
-            temperature=agent.temperature,
+            temperature=effective_temperature,
             max_output_tokens=effective_max_tokens,
-            top_p=agent.top_p,
+            top_p=effective_top_p,
             system_instruction=composed_instruction,
         )
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import os
 import uuid
 from dataclasses import FrozenInstanceError
 from datetime import UTC, datetime, timedelta, tzinfo
@@ -37,6 +38,14 @@ from nexa_ai.core.config import Settings
 from nexa_ai.core.exceptions import ConflictError, PermissionDeniedError, ValidationError
 
 pytestmark = pytest.mark.unit
+
+
+@pytest.fixture(autouse=True)
+def _isolate_nexa_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Prevent ambient NEXA_* environment variables from leaking into unit tests."""
+    for key in list(os.environ):
+        if key.startswith("NEXA_"):
+            monkeypatch.delenv(key, raising=False)
 
 
 class _NullOffsetTz(tzinfo):
@@ -93,6 +102,8 @@ def test_slug_name_description_model_and_instructions_validation() -> None:
         "n\x00ul",
         "tab\there",
         "line\nbreak",
+        "bad\ud800high",
+        "bad\udffflog",
         "x" * (MAX_AGENT_NAME_LENGTH + 1),
     ):
         with pytest.raises(ValidationError):
@@ -104,16 +115,20 @@ def test_slug_name_description_model_and_instructions_validation() -> None:
         "gemini\x00-pro",
         "gemini\npro",
         "gemini\tpro",
+        "gemini-\ud800",
+        "gemini-\udfff",
         "m" * (MAX_AGENT_MODEL_NAME_LENGTH + 1),
     ):
         with pytest.raises(ValidationError):
             validate_agent_model_name(bad_model)
 
-    with pytest.raises(ValidationError):
-        normalize_agent_description("a" * (MAX_AGENT_DESCRIPTION_LENGTH + 1))
+    for bad_description in ("a" * (MAX_AGENT_DESCRIPTION_LENGTH + 1), "desc\ud800", "desc\udc00"):
+        with pytest.raises(ValidationError):
+            normalize_agent_description(bad_description)
 
-    with pytest.raises(ValidationError):
-        validate_agent_instructions("bad\x00instruction")
+    for bad_instruction in ("bad\x00instruction", "bad\ud800surrogate", "bad\udffflow"):
+        with pytest.raises(ValidationError):
+            validate_agent_instructions(bad_instruction)
 
     with pytest.raises(ValidationError):
         validate_agent_instructions("a" * (MAX_AGENT_INSTRUCTIONS_LENGTH + 1))
@@ -545,3 +560,91 @@ def test_policy_resolver_enforces_scope_model_allowlist_fallback_and_ceilings() 
     )
     with pytest.raises(ValidationError):
         resolver.resolve_execution_snapshot(oversized)
+
+    # 8. Per-turn sampling overrides & server/agent ceiling enforcement.
+    bounded_agent = AgentSpec(
+        id=uuid.uuid4(),
+        slug="bounded-agent",
+        name="Bounded Agent",
+        description="",
+        scope="user",
+        owner_id=uuid.uuid4(),
+        is_default=False,
+        status="active",
+        version=1,
+        system_instructions="Use agent policy.",
+        temperature=0.3,
+        max_output_tokens=600,
+        top_p=0.8,
+    )
+    # Request within agent limit & server limit (min(400, 600, 1024) == 400);
+    # request overrides temperature & top_p.
+    tightened = resolver.resolve_execution_snapshot(
+        bounded_agent,
+        temperature_override=0.9,
+        max_output_tokens_override=400,
+        top_p_override=0.95,
+    )
+    assert tightened.generation_config.temperature == 0.9
+    assert tightened.generation_config.max_output_tokens == 400
+    assert tightened.generation_config.top_p == 0.95
+
+    # Valid request <= server (1024) but > agent (600) clamps cleanly to agent ceiling (600).
+    clamped_to_agent = resolver.resolve_execution_snapshot(
+        bounded_agent,
+        max_output_tokens_override=900,
+    )
+    assert clamped_to_agent.generation_config.max_output_tokens == 600
+    assert clamped_to_agent.generation_config.temperature == 0.3
+    assert clamped_to_agent.generation_config.top_p == 0.8
+
+    # Request > server ceiling (1024) raises ValidationError (422) citing the server cap.
+    with pytest.raises(ValidationError) as cap_exc:
+        resolver.resolve_execution_snapshot(
+            bounded_agent,
+            max_output_tokens_override=9000,
+        )
+    assert "between 1 and 1024" in cap_exc.value.message
+    assert "8192" not in cap_exc.value.message
+    assert "Agent " not in cap_exc.value.message
+    assert cap_exc.value.details == {"field": "max_output_tokens", "max_output_tokens": 1024}
+
+    with pytest.raises(ValidationError):
+        resolver.resolve_execution_snapshot(bounded_agent, max_output_tokens_override=1025)
+
+    # Strict override validation rejects bool, NaN, Inf, overflow, float tokens, and strings.
+    for bad_temp in (True, False, float("nan"), float("inf"), float("-inf"), 10**400, "0.5"):
+        with pytest.raises(ValidationError):
+            resolver.resolve_execution_snapshot(bounded_agent, temperature_override=bad_temp)  # type: ignore[arg-type]
+
+    for bad_tokens in (True, False, 1.5, float("nan"), float("inf"), 0, -1, "100"):
+        with pytest.raises(ValidationError):
+            resolver.resolve_execution_snapshot(
+                bounded_agent,
+                max_output_tokens_override=bad_tokens,  # type: ignore[arg-type]
+            )
+
+    for bad_top_p in (True, False, float("nan"), float("inf"), float("-inf"), 10**400, 0.0, "0.9"):
+        with pytest.raises(ValidationError):
+            resolver.resolve_execution_snapshot(bounded_agent, top_p_override=bad_top_p)  # type: ignore[arg-type]
+
+    # L-3: int temperature/top_p values on AgentSpec are normalized consistently to float.
+    int_param_agent = AgentSpec(
+        id=uuid.uuid4(),
+        slug="int-params-agent",
+        name="Int Params Agent",
+        description="",
+        scope="user",
+        owner_id=uuid.uuid4(),
+        is_default=False,
+        status="active",
+        version=1,
+        system_instructions="Use normalized sampling.",
+        temperature=1,
+        top_p=1,
+    )
+    int_snapshot = resolver.resolve_execution_snapshot(int_param_agent)
+    assert int_snapshot.generation_config.temperature == 1.0
+    assert type(int_snapshot.generation_config.temperature) is float
+    assert int_snapshot.generation_config.top_p == 1.0
+    assert type(int_snapshot.generation_config.top_p) is float

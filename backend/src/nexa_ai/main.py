@@ -1,14 +1,23 @@
 """FastAPI application factory and entrypoint for Nexa-AI."""
 
+import asyncio
 import logging
+import threading
+import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy import text
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from nexa_ai import __version__
+from nexa_ai.agents import (
+    AgentPolicyResolver,
+    BuiltinAgentInitResult,
+    ensure_builtin_agents,
+)
 from nexa_ai.api.error_handlers import (
     UnhandledExceptionMiddleware,
     register_exception_handlers,
@@ -20,7 +29,7 @@ from nexa_ai.communication import (
     BackgroundTaskManager,
     EventDispatcher,
 )
-from nexa_ai.communication.lifecycle import ShutdownHook
+from nexa_ai.communication.lifecycle import LifecycleHook, ShutdownHook
 from nexa_ai.core.config import (
     ACTIVE_TURN_HOOK_OUTER_MARGIN_SECONDS,
     Settings,
@@ -33,6 +42,7 @@ from nexa_ai.core.logging import (
     attach_filters_to_uvicorn_loggers,
     configure_logging,
 )
+from nexa_ai.core.unit_of_work import create_unit_of_work
 from nexa_ai.inference import create_inference_provider
 from nexa_ai.intelligence import ActiveTurnGuard
 from nexa_ai.monitoring import (
@@ -52,6 +62,8 @@ from nexa_ai.security import (
     parse_ip_networks,
     validate_runtime_security,
 )
+
+logger = logging.getLogger("nexa_ai.main")
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -82,6 +94,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         setting_name="NEXA_SECURITY_SHARED_BFF_PROXIES",
     )
     inference_provider = create_inference_provider(runtime_settings)
+    agent_policy_resolver = AgentPolicyResolver(runtime_settings)
     active_turn_guard = ActiveTurnGuard(
         max_concurrent_turns_per_user=runtime_settings.inference_max_concurrent_turns_per_user,
         max_concurrent_turns_global=runtime_settings.inference_max_concurrent_turns_global,
@@ -117,6 +130,59 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             )
         )
 
+    builtin_init_timeout_seconds = runtime_settings.db_health_check_timeout_seconds
+
+    async def _initialize_builtin_agents() -> None:
+        deadline = time.monotonic() + max(0.1, float(builtin_init_timeout_seconds))
+        cancelled = threading.Event()
+
+        def _init_tx() -> BuiltinAgentInitResult:
+            if cancelled.is_set():
+                raise TimeoutError(
+                    "Built-in agent initialization cancelled before acquiring DB session."
+                )
+            with create_unit_of_work(db_manager) as uow:
+                remaining_seconds = deadline - time.monotonic()
+                if cancelled.is_set() or remaining_seconds <= 0.0:
+                    raise TimeoutError(
+                        "Built-in agent initialization exceeded timeout budget before query."
+                    )
+                if uow.session.get_bind().dialect.name == "postgresql":
+                    budget_ms = max(100, int(remaining_seconds * 1000.0))
+                    stmt_timeout_ms = min(runtime_settings.db_statement_timeout_ms, budget_ms)
+                    lock_timeout_ms = min(runtime_settings.db_lock_timeout_ms, budget_ms)
+                    uow.session.execute(text(f"SET LOCAL statement_timeout = {stmt_timeout_ms}"))
+                    uow.session.execute(text(f"SET LOCAL lock_timeout = {lock_timeout_ms}"))
+                result = ensure_builtin_agents(uow.session)
+                if cancelled.is_set():
+                    raise TimeoutError(
+                        "Built-in agent initialization cancelled prior to commit."
+                    )
+                uow.commit()
+                return result
+
+        try:
+            result = await asyncio.to_thread(_init_tx)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+        logger.info(
+            "Built-in system agents verified at startup",
+            extra={
+                "inserted_count": len(result.inserted_ids),
+                "existing_count": len(result.existing_ids),
+                "default_agent_id": str(result.default_agent_id),
+            },
+        )
+
+    post_db_ready_hooks_list: list[LifecycleHook] = [
+        (
+            "builtin_agents",
+            _initialize_builtin_agents,
+            builtin_init_timeout_seconds,
+        ),
+    ]
+
     lifecycle = ApplicationLifecycle(
         settings=runtime_settings,
         db_manager=db_manager,
@@ -124,6 +190,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         task_manager=task_manager,
         pre_shutdown_hooks=tuple(pre_shutdown_hooks_list),
         shutdown_hooks=tuple(shutdown_hooks_list),
+        post_db_ready_hooks=tuple(post_db_ready_hooks_list),
         startup_reset_callbacks=(active_turn_guard.allow_turns,),
         unfinished_persisting_turns_provider=lambda: active_turn_guard.persisting_count,
     )
@@ -181,6 +248,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.state.trusted_proxies = trusted_proxies
     application.state.shared_bff_proxies = shared_bff_proxies
     application.state.inference_provider = inference_provider
+    application.state.agent_policy_resolver = agent_policy_resolver
     application.state.active_turn_guard = active_turn_guard
     application.state.event_dispatcher = event_dispatcher
     application.state.metrics = metrics
