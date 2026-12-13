@@ -5,19 +5,25 @@ from __future__ import annotations
 import uuid
 from collections.abc import Sequence
 from datetime import datetime
+from typing import Literal
 
 from sqlalchemy import and_, func, or_, select
-from sqlalchemy.orm import Session, selectinload
+from sqlalchemy.orm import Session, aliased, selectinload
+from sqlalchemy.orm.util import AliasedClass
+from sqlalchemy.sql.elements import ColumnElement
 
 from nexa_ai.core.exceptions import ValidationError
 from nexa_ai.core.repository import Page, PageRequest
 from nexa_ai.knowledge.contracts import (
+    FACT_POLARITY_VALUES,
     KNOWLEDGE_SCOPE_VALUES,
     KNOWLEDGE_STATUS_VALUES,
     VERIFICATION_STATUS_VALUES,
+    FactPolarity,
     KnowledgeScope,
     KnowledgeStatus,
     VerificationStatus,
+    validate_confidence,
 )
 from nexa_ai.knowledge.models import (
     KnowledgeEntity,
@@ -26,6 +32,10 @@ from nexa_ai.knowledge.models import (
     KnowledgeRelation,
     KnowledgeSource,
 )
+
+
+def _escape_like_pattern(raw: str) -> str:
+    return raw.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 def _validate_scope_filter(scope: KnowledgeScope | None) -> None:
@@ -43,12 +53,13 @@ def _validate_status_filter(status: KnowledgeStatus | None) -> None:
 
 def _visibility_clause(
     model: type[KnowledgeEntity]
+    | AliasedClass[KnowledgeEntity]
     | type[KnowledgeRelation]
     | type[KnowledgeSource]
     | type[KnowledgeFact],
     *,
     actor_user_id: uuid.UUID | None,
-) -> AnyClause:
+) -> ColumnElement[bool]:
     if actor_user_id is None:
         return model.scope == "system"
     return or_(
@@ -57,7 +68,7 @@ def _visibility_clause(
     )
 
 
-type AnyClause = object
+type AnyClause = ColumnElement[bool]
 
 
 class KnowledgeEntityRepository:
@@ -80,7 +91,7 @@ class KnowledgeEntityRepository:
     ) -> KnowledgeEntity | None:
         stmt = select(KnowledgeEntity).where(
             KnowledgeEntity.id == entity_id,
-            _visibility_clause(KnowledgeEntity, actor_user_id=actor_user_id),  # type: ignore[arg-type]
+            _visibility_clause(KnowledgeEntity, actor_user_id=actor_user_id),
         )
         if not include_deleted:
             stmt = stmt.where(KnowledgeEntity.status != "deleted")
@@ -148,13 +159,76 @@ class KnowledgeEntityRepository:
             filters.append(KnowledgeEntity.entity_type == entity_type)
 
         base_stmt = select(KnowledgeEntity).where(
-            *filters  # type: ignore[arg-type]
+            *filters
         )
         count_stmt = select(func.count()).select_from(base_stmt.subquery())
         total = int(self._session.scalar(count_stmt) or 0)
 
         items_stmt = (
             base_stmt.order_by(KnowledgeEntity.updated_at.desc(), KnowledgeEntity.id.asc())
+            .limit(page.limit)
+            .offset(page.offset)
+        )
+        items = tuple(self._session.scalars(items_stmt).all())
+        return Page(items=items, total=total, limit=page.limit, offset=page.offset)
+
+    def get_visible_by_ids(
+        self,
+        entity_ids: Sequence[uuid.UUID],
+        *,
+        actor_user_id: uuid.UUID | None,
+        include_deleted: bool = False,
+    ) -> dict[uuid.UUID, KnowledgeEntity]:
+        """Batch-load visible entities keyed by ID without N+1 queries."""
+        ordered_ids = sorted(set(entity_ids))
+        if not ordered_ids:
+            return {}
+        stmt = select(KnowledgeEntity).where(
+            KnowledgeEntity.id.in_(ordered_ids),
+            _visibility_clause(KnowledgeEntity, actor_user_id=actor_user_id),
+        )
+        if not include_deleted:
+            stmt = stmt.where(KnowledgeEntity.status != "deleted")
+        rows = self._session.scalars(stmt).all()
+        return {row.id: row for row in rows}
+
+    def search_visible(
+        self,
+        *,
+        query: str,
+        actor_user_id: uuid.UUID | None,
+        page: PageRequest,
+        scope: KnowledgeScope | None = None,
+        entity_type: str | None = None,
+    ) -> Page[KnowledgeEntity]:
+        """Search visible active entities by slug or display name with bounded pagination."""
+        _validate_scope_filter(scope)
+        trimmed = query.strip()
+        filters: list[AnyClause] = [
+            _visibility_clause(KnowledgeEntity, actor_user_id=actor_user_id),
+            KnowledgeEntity.status == "active",
+        ]
+        if scope is not None:
+            filters.append(KnowledgeEntity.scope == scope)
+        if entity_type is not None:
+            filters.append(KnowledgeEntity.entity_type == entity_type)
+        if trimmed:
+            pattern = f"%{_escape_like_pattern(trimmed.lower())}%"
+            filters.append(
+                or_(
+                    func.lower(KnowledgeEntity.slug).like(pattern, escape="\\"),
+                    func.lower(KnowledgeEntity.name).like(pattern, escape="\\"),
+                )
+            )
+
+        base_stmt = select(KnowledgeEntity).where(*filters)
+        count_stmt = select(func.count()).select_from(base_stmt.subquery())
+        total = int(self._session.scalar(count_stmt) or 0)
+        if total == 0 or page.offset >= total:
+            return Page(items=(), total=total, limit=page.limit, offset=page.offset)
+
+        items_stmt = (
+            base_stmt.order_by(KnowledgeEntity.name.asc(), KnowledgeEntity.id.asc())
             .limit(page.limit)
             .offset(page.offset)
         )
@@ -182,7 +256,7 @@ class KnowledgeRelationRepository:
     ) -> KnowledgeRelation | None:
         stmt = select(KnowledgeRelation).where(
             KnowledgeRelation.id == relation_id,
-            _visibility_clause(KnowledgeRelation, actor_user_id=actor_user_id),  # type: ignore[arg-type]
+            _visibility_clause(KnowledgeRelation, actor_user_id=actor_user_id),
         )
         if not include_deleted:
             stmt = stmt.where(KnowledgeRelation.status != "deleted")
@@ -233,7 +307,7 @@ class KnowledgeSourceRepository:
     ) -> KnowledgeSource | None:
         stmt = select(KnowledgeSource).where(
             KnowledgeSource.id == source_id,
-            _visibility_clause(KnowledgeSource, actor_user_id=actor_user_id),  # type: ignore[arg-type]
+            _visibility_clause(KnowledgeSource, actor_user_id=actor_user_id),
         )
         if not include_deleted:
             stmt = stmt.where(KnowledgeSource.status != "deleted")
@@ -255,7 +329,7 @@ class KnowledgeSourceRepository:
             .where(
                 KnowledgeSource.id.in_(ordered_ids),
                 KnowledgeSource.status == "active",
-                _visibility_clause(KnowledgeSource, actor_user_id=actor_user_id),  # type: ignore[arg-type]
+                _visibility_clause(KnowledgeSource, actor_user_id=actor_user_id),
             )
             .order_by(KnowledgeSource.id.asc())
             .with_for_update()
@@ -290,7 +364,7 @@ class KnowledgeFactRepository:
             .options(selectinload(KnowledgeFact.evidence_links))
             .where(
                 KnowledgeFact.id == fact_id,
-                _visibility_clause(KnowledgeFact, actor_user_id=actor_user_id),  # type: ignore[arg-type]
+                _visibility_clause(KnowledgeFact, actor_user_id=actor_user_id),
             )
         )
         if not include_deleted:
@@ -315,7 +389,7 @@ class KnowledgeFactRepository:
             KnowledgeFact.object_entity_id.is_not(None),
             KnowledgeFact.polarity == "affirmed",
             KnowledgeFact.status == "active",
-            _visibility_clause(KnowledgeFact, actor_user_id=actor_user_id),  # type: ignore[arg-type]
+            _visibility_clause(KnowledgeFact, actor_user_id=actor_user_id),
         )
         rows = self._session.execute(stmt).all()
         return [(row[0], row[1]) for row in rows if row[1] is not None]
@@ -394,7 +468,7 @@ class KnowledgeFactRepository:
                 or_(KnowledgeFact.valid_until.is_(None), KnowledgeFact.valid_until >= as_of)
             )
 
-        base_stmt = select(KnowledgeFact).where(*filters)  # type: ignore[arg-type]
+        base_stmt = select(KnowledgeFact).where(*filters)
         count_stmt = select(func.count()).select_from(base_stmt.subquery())
         total = int(self._session.scalar(count_stmt) or 0)
 
@@ -406,3 +480,100 @@ class KnowledgeFactRepository:
         )
         items = tuple(self._session.scalars(items_stmt).all())
         return Page(items=items, total=total, limit=page.limit, offset=page.offset)
+
+    def list_edges_for_entities(
+        self,
+        *,
+        entity_ids: Sequence[uuid.UUID],
+        actor_user_id: uuid.UUID | None,
+        direction: Literal["outgoing", "incoming", "both"] = "both",
+        relation_ids: Sequence[uuid.UUID] | None = None,
+        polarity: FactPolarity | None = None,
+        verification_statuses: Sequence[VerificationStatus] | None = None,
+        min_confidence: float | None = None,
+        as_of: datetime | None = None,
+        include_literals: bool = True,
+        exclude_fact_ids: Sequence[uuid.UUID] | None = None,
+        limit: int = 1001,
+    ) -> tuple[KnowledgeFact, ...]:
+        """Batch-fetch active visible facts incident to ``entity_ids`` with SQL limit."""
+        ordered_ids = sorted(set(entity_ids))
+        if not ordered_ids or limit <= 0:
+            return ()
+        if polarity is not None and polarity not in FACT_POLARITY_VALUES:
+            raise ValidationError("Unsupported polarity filter.", details={"field": "polarity"})
+        if verification_statuses is not None:
+            for vs in verification_statuses:
+                if vs not in VERIFICATION_STATUS_VALUES:
+                    raise ValidationError(
+                        "Unsupported verification_status filter.",
+                        details={"field": "verification_statuses"},
+                    )
+        if min_confidence is not None:
+            validate_confidence(min_confidence, field="min_confidence")
+
+        if direction == "outgoing":
+            incident_clause: AnyClause = KnowledgeFact.subject_entity_id.in_(ordered_ids)
+        elif direction == "incoming":
+            incident_clause = KnowledgeFact.object_entity_id.in_(ordered_ids)
+        elif direction == "both":
+            incident_clause = or_(
+                KnowledgeFact.subject_entity_id.in_(ordered_ids),
+                KnowledgeFact.object_entity_id.in_(ordered_ids),
+            )
+        else:
+            raise ValidationError("Unsupported graph direction.", details={"field": "direction"})
+
+        subject_ent = aliased(KnowledgeEntity)
+        object_ent = aliased(KnowledgeEntity)
+        filters: list[AnyClause] = [
+            _visibility_clause(KnowledgeFact, actor_user_id=actor_user_id),
+            KnowledgeFact.status == "active",
+            subject_ent.status == "active",
+            _visibility_clause(subject_ent, actor_user_id=actor_user_id),
+            or_(
+                KnowledgeFact.object_entity_id.is_(None),
+                and_(
+                    object_ent.status == "active",
+                    _visibility_clause(object_ent, actor_user_id=actor_user_id),
+                ),
+            ),
+            incident_clause,
+        ]
+        if not include_literals:
+            filters.append(KnowledgeFact.object_entity_id.is_not(None))
+        if exclude_fact_ids:
+            excluded = sorted(set(exclude_fact_ids))
+            filters.append(KnowledgeFact.id.not_in(excluded))
+        if relation_ids is not None:
+            rel_list = sorted(set(relation_ids))
+            if not rel_list:
+                return ()
+            filters.append(KnowledgeFact.relation_id.in_(rel_list))
+        if polarity is not None:
+            filters.append(KnowledgeFact.polarity == polarity)
+        if verification_statuses is not None:
+            vs_list = list(dict.fromkeys(verification_statuses))
+            if not vs_list:
+                return ()
+            filters.append(KnowledgeFact.verification_status.in_(vs_list))
+        if min_confidence is not None:
+            filters.append(KnowledgeFact.confidence >= min_confidence)
+        if as_of is not None:
+            filters.append(
+                or_(KnowledgeFact.valid_from.is_(None), KnowledgeFact.valid_from <= as_of)
+            )
+            filters.append(
+                or_(KnowledgeFact.valid_until.is_(None), KnowledgeFact.valid_until >= as_of)
+            )
+
+        stmt = (
+            select(KnowledgeFact)
+            .join(subject_ent, KnowledgeFact.subject_entity_id == subject_ent.id)
+            .outerjoin(object_ent, KnowledgeFact.object_entity_id == object_ent.id)
+            .options(selectinload(KnowledgeFact.evidence_links))
+            .where(*filters)
+            .order_by(KnowledgeFact.created_at.asc(), KnowledgeFact.id.asc())
+            .limit(limit)
+        )
+        return tuple(self._session.scalars(stmt).all())
