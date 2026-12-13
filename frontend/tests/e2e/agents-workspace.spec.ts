@@ -1518,7 +1518,11 @@ test.describe("Phase 3.0c-2c-3b Accessibility E2E", () => {
       }
       interceptNextStream = false;
       await streamGate;
-      await route.continue();
+      try {
+        await route.continue();
+      } catch {
+        // Ignore if page closed before stream gate released.
+      }
     });
 
     try {
@@ -1576,6 +1580,272 @@ test.describe("Phase 3.0c-2c-3b Accessibility E2E", () => {
         page.getByRole("button", { name: "Unarchive conversation" })
       ).toBeVisible();
       await expect(convSelector).toBeDisabled();
+    } finally {
+      releaseStreamGate();
+      await page.unroute("**/api/v1/conversations/*/turns/stream");
+      await cleanupUserResources(request, email, password);
+    }
+  });
+});
+
+test.describe("Phase 3.0c-2c-3c Mobile Responsiveness E2E", () => {
+  test("maintains layout, drawer, agent selector, and PrivateAgentManager bounds across target viewports", async ({
+    page,
+    request,
+  }) => {
+    const email = uniqueEmail("responsive_matrix");
+    const password = "TestPassword123!";
+    const longAgentName =
+      "Very Long Specialist Agent Name For Responsive Overflow Verification";
+
+    const viewports = [
+      { width: 320, height: 720, mobileDrawer: true },
+      { width: 360, height: 800, mobileDrawer: true },
+      { width: 390, height: 844, mobileDrawer: true },
+      { width: 768, height: 1024, mobileDrawer: true },
+      { width: 1280, height: 900, mobileDrawer: false },
+    ] as const;
+
+    try {
+      await registerWorkspaceUser(page, "Responsive User", email, password);
+
+      const token = await loginForApiToken(request, email, password);
+      const createResp = await request.post("/api/v1/agents", {
+        headers: { Authorization: `Bearer ${token}` },
+        data: {
+          slug: "long-named-responsive-agent",
+          name: longAgentName,
+          description:
+            "Long agent description verifying safe wrapping inside narrow viewports without clipping or horizontal overflow.",
+          system_instructions:
+            "Provide structured, accurate answers. ".repeat(12),
+        },
+      });
+      expect(createResp.status()).toBe(201);
+      const createdAgent = (await createResp.json()) as { id: string };
+
+      await page.reload();
+      const newSelector = page.getByTestId("new-chat-agent-selector");
+      await expect(newSelector).toContainText(longAgentName);
+
+      for (const vp of viewports) {
+        await page.setViewportSize({ width: vp.width, height: vp.height });
+
+        // 1. Page-level horizontal overflow check.
+        const pageDims = await page.evaluate(() => ({
+          scrollWidth: document.documentElement.scrollWidth,
+          innerWidth: window.innerWidth,
+        }));
+        expect
+          .soft(
+            pageDims.scrollWidth,
+            `horizontal overflow at ${vp.width}x${vp.height}`
+          )
+          .toBeLessThanOrEqual(pageDims.innerWidth);
+
+        // 2. Sidebar drawer (< lg) vs persistent desktop sidebar (>= lg).
+        const openDrawerBtn = page.getByRole("button", {
+          name: "Open conversations",
+        });
+        const desktopSidebar = page.getByRole("complementary", {
+          name: "Conversation history",
+        });
+
+        if (vp.mobileDrawer) {
+          await expect(openDrawerBtn).toBeVisible();
+          await expect(desktopSidebar).not.toBeVisible();
+
+          await openDrawerBtn.click();
+          const drawerDialog = page.getByRole("dialog", {
+            name: "Conversation history",
+          });
+          await expect(drawerDialog).toBeVisible();
+          const drawerBox = await drawerDialog.boundingBox();
+          expect(drawerBox).not.toBeNull();
+          expect(drawerBox!.width).toBeLessThanOrEqual(vp.width + 1);
+
+          await expect(
+            drawerDialog.getByRole("button", { name: "Manage Agents" })
+          ).toBeVisible();
+          await drawerDialog
+            .getByRole("button", { name: "Close conversations" })
+            .click();
+          await expect(drawerDialog).not.toBeVisible();
+        } else {
+          await expect(openDrawerBtn).not.toBeVisible();
+          await expect(desktopSidebar).toBeVisible();
+        }
+
+        // 3. Agent selector handles long agent name without horizontal overflow.
+        await newSelector.selectOption(createdAgent.id);
+        await expect(newSelector).toHaveValue(createdAgent.id);
+        const selectorBox = await newSelector.boundingBox();
+        expect(selectorBox).not.toBeNull();
+        expect(selectorBox!.x).toBeGreaterThanOrEqual(0);
+        expect(selectorBox!.x + selectorBox!.width).toBeLessThanOrEqual(
+          vp.width + 1
+        );
+
+        const afterSelectDims = await page.evaluate(() => ({
+          scrollWidth: document.documentElement.scrollWidth,
+          innerWidth: window.innerWidth,
+        }));
+        expect
+          .soft(
+            afterSelectDims.scrollWidth,
+            `horizontal overflow after agent select at ${vp.width}x${vp.height}`
+          )
+          .toBeLessThanOrEqual(afterSelectDims.innerWidth);
+
+        // 4. PrivateAgentManager dialog fits within viewport and scrolls internally.
+        if (vp.mobileDrawer) {
+          await openDrawerBtn.click();
+          await page
+            .getByRole("dialog", { name: "Conversation history" })
+            .getByRole("button", { name: "Manage Agents" })
+            .click();
+        } else {
+          await page.getByRole("button", { name: "Manage Agents" }).click();
+        }
+
+        const managerDialog = page.getByTestId("private-agent-manager-dialog");
+        await expect(managerDialog).toBeVisible();
+        const card = managerDialog.locator("div.max-h-\\[90vh\\]");
+        const cardBox = await card.boundingBox();
+        expect(cardBox).not.toBeNull();
+        expect(cardBox!.x).toBeGreaterThanOrEqual(0);
+        expect(cardBox!.y).toBeGreaterThanOrEqual(0);
+        expect(cardBox!.x + cardBox!.width).toBeLessThanOrEqual(vp.width + 1);
+        expect(cardBox!.y + cardBox!.height).toBeLessThanOrEqual(vp.height + 1);
+
+        const closeBtn = managerDialog.getByRole("button", {
+          name: "Close private agent manager",
+        });
+        await expect(closeBtn).toBeVisible();
+
+        const agentItem = managerDialog.getByTestId(
+          "private-agent-item-long-named-responsive-agent"
+        );
+        await expect(agentItem).toBeVisible();
+        await agentItem.getByRole("button", { name: "Edit" }).click();
+
+        const saveBtn = managerDialog.getByRole("button", {
+          name: "Save Changes",
+        });
+        await saveBtn.scrollIntoViewIfNeeded();
+        await expect(saveBtn).toBeVisible();
+        const saveBox = await saveBtn.boundingBox();
+        expect(saveBox).not.toBeNull();
+        expect(saveBox!.x + saveBox!.width).toBeLessThanOrEqual(vp.width + 1);
+        expect(saveBox!.y + saveBox!.height).toBeLessThanOrEqual(
+          vp.height + 1
+        );
+
+        await page.keyboard.press("Escape");
+        await expect(managerDialog).not.toBeVisible();
+      }
+    } finally {
+      await cleanupUserResources(request, email, password);
+    }
+  });
+
+  test("handles narrow 320x720 streaming, long unbroken URLs, fenced code blocks, and composer usability", async ({
+    page,
+    request,
+  }) => {
+    const email = uniqueEmail("responsive_stream");
+    const password = "TestPassword123!";
+
+    let releaseStreamGate!: () => void;
+    const streamGate = new Promise<void>((resolve) => {
+      releaseStreamGate = resolve;
+    });
+    let interceptNextStream = false;
+
+    await page.route("**/api/v1/conversations/*/turns/stream", async (route) => {
+      if (!interceptNextStream) {
+        await route.continue();
+        return;
+      }
+      interceptNextStream = false;
+      await streamGate;
+      try {
+        await route.continue();
+      } catch {
+        // Ignore if page closed before stream gate released.
+      }
+    });
+
+    try {
+      await page.setViewportSize({ width: 320, height: 720 });
+      await registerWorkspaceUser(page, "Stream 320 User", email, password);
+
+      const longUrl = `https://example.com/path/${"segment".repeat(14)}`;
+      const promptWithUrlAndCode = [
+        `Check URL ${longUrl}`,
+        "```ts",
+        `const veryLongCodeLineForInternalScroll = "${"x".repeat(80)}";`,
+        "```",
+      ].join("\n");
+
+      const composer = page.getByLabel("Message Nexa-AI");
+      await composer.fill(promptWithUrlAndCode);
+
+      interceptNextStream = true;
+      await page.getByRole("button", { name: "Send message" }).click();
+
+      // During active streaming at 320x720: Stop generation button must remain visible inside viewport, with no page overflow.
+      const streamingBubble = page.getByTestId("streaming-assistant-bubble");
+      await expect(streamingBubble).toBeVisible();
+
+      const stopButton = page.getByRole("button", { name: "Stop generation" });
+      await expect(stopButton).toBeVisible();
+      const stopBox = await stopButton.boundingBox();
+      expect(stopBox).not.toBeNull();
+      expect(stopBox!.x).toBeGreaterThanOrEqual(0);
+      expect(stopBox!.x + stopBox!.width).toBeLessThanOrEqual(321);
+      expect
+        .soft(stopBox!.y + stopBox!.height, "Stop generation within 720px height")
+        .toBeLessThanOrEqual(721);
+
+      const streamingOverflow = await page.evaluate(() => ({
+        scrollWidth: document.documentElement.scrollWidth,
+        innerWidth: window.innerWidth,
+      }));
+      expect
+        .soft(streamingOverflow.scrollWidth, "streaming scrollWidth <= 320")
+        .toBeLessThanOrEqual(streamingOverflow.innerWidth);
+
+      // Release stream and verify final persisted message renders long URL and code block without page overflow.
+      releaseStreamGate();
+      await expect(streamingBubble).not.toBeVisible({ timeout: 15_000 });
+
+      const assistantBubble = page
+        .getByTestId("message-bubble-assistant")
+        .last();
+      await expect(assistantBubble).toContainText(longUrl);
+      await expect(assistantBubble.locator("pre")).toBeVisible();
+
+      const postStreamOverflow = await page.evaluate(() => ({
+        scrollWidth: document.documentElement.scrollWidth,
+        innerWidth: window.innerWidth,
+      }));
+      expect
+        .soft(postStreamOverflow.scrollWidth, "post-stream scrollWidth <= 320")
+        .toBeLessThanOrEqual(postStreamOverflow.innerWidth);
+
+      // Composer remains usable at 320x720 for follow-up turns.
+      await composer.fill("Follow-up at 320px");
+      const sendButton = page.getByRole("button", { name: "Send message" });
+      await expect(sendButton).toBeEnabled();
+      const sendBox = await sendButton.boundingBox();
+      expect(sendBox).not.toBeNull();
+      expect(sendBox!.x + sendBox!.width).toBeLessThanOrEqual(321);
+      await sendButton.click();
+
+      await expect(
+        page.getByTestId("message-bubble-assistant").last()
+      ).toContainText("Follow-up at 320px");
     } finally {
       releaseStreamGate();
       await page.unroute("**/api/v1/conversations/*/turns/stream");

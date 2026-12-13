@@ -10,10 +10,16 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
   return (
     <AuthProvider>
-      <div className="flex min-h-dvh flex-col bg-slate-950 text-slate-100">
+      <div
+        className={
+          isWorkspaceRoute
+            ? "flex h-dvh flex-col overflow-hidden bg-slate-950 text-slate-100"
+            : "flex min-h-dvh flex-col bg-slate-950 text-slate-100"
+        }
+      >
         <AppHeader />
         {isWorkspaceRoute ? (
-          <main className="flex h-[calc(100dvh-3.5rem)] flex-1 flex-col overflow-hidden">
+          <main className="flex min-h-0 flex-1 flex-col overflow-hidden">
             {children}
           </main>
         ) : (

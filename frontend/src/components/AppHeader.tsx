@@ -64,9 +64,9 @@ export function AppHeader() {
     "U";
 
   return (
-    <header className="sticky top-0 z-30 h-14 border-b border-slate-800/80 bg-slate-950/90 backdrop-blur-md">
+    <header className="sticky top-0 z-30 h-14 shrink-0 border-b border-slate-800/80 bg-slate-950/90 backdrop-blur-md">
       <div className="mx-auto flex h-full max-w-[1600px] items-center justify-between gap-2 px-3 sm:gap-3 sm:px-6">
-        <div className="flex min-w-0 items-center gap-2 sm:gap-5">
+        <div className="flex min-w-0 flex-1 items-center gap-2 sm:gap-5">
           <Link href="/" className="flex shrink-0 items-center gap-2">
             <span className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-sky-500/15 font-mono text-sm font-bold text-sky-400 ring-1 ring-sky-500/30">
               N
@@ -78,7 +78,7 @@ export function AppHeader() {
 
           <nav
             aria-label="Primary navigation"
-            className="flex min-w-0 items-center gap-0.5 sm:gap-2"
+            className="nexa-scroll flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto sm:gap-2"
           >
             {NAV_LINKS.map((item) => {
               const isActive =
@@ -91,8 +91,8 @@ export function AppHeader() {
                   href={item.href}
                   className={
                     isActive
-                      ? "whitespace-nowrap rounded-lg bg-slate-800/90 px-2 py-1.5 text-[11px] font-medium text-white sm:px-3 sm:text-sm"
-                      : "whitespace-nowrap rounded-lg px-2 py-1.5 text-[11px] font-medium text-slate-400 transition hover:bg-slate-900 hover:text-slate-100 sm:px-3 sm:text-sm"
+                      ? "whitespace-nowrap rounded-lg bg-slate-800/90 px-1.5 py-1.5 text-[11px] font-medium text-white sm:px-3 sm:text-sm"
+                      : "whitespace-nowrap rounded-lg px-1.5 py-1.5 text-[11px] font-medium text-slate-400 transition hover:bg-slate-900 hover:text-slate-100 sm:px-3 sm:text-sm"
                   }
                 >
                   {item.label}
