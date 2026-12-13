@@ -127,6 +127,281 @@ def _assert_mutation_permission(
         raise NotFoundError(f"{resource_name.capitalize()} not found.")
 
 
+def _check_acyclic_in_session(
+    session: Session,
+    *,
+    subject_entity_id: uuid.UUID,
+    object_entity_id: uuid.UUID,
+    relation_id: uuid.UUID,
+    scope: KnowledgeScope,
+    actor_user_id: uuid.UUID | None,
+) -> None:
+    """Bounded BFS verifying subject is not reachable from object."""
+    fact_repo = KnowledgeFactRepository(session)
+    scope_actor = None if scope == "system" else actor_user_id
+    visited: set[uuid.UUID] = {object_entity_id}
+    frontier: deque[uuid.UUID] = deque([object_entity_id])
+    depth = 0
+
+    while frontier and depth < MAX_CYCLE_CHECK_DEPTH:
+        batch = list(frontier)
+        frontier.clear()
+        edges = fact_repo.list_active_entity_neighbors(
+            entity_ids=batch,
+            relation_id=relation_id,
+            actor_user_id=scope_actor,
+        )
+        for _src, dst in edges:
+            if dst == subject_entity_id:
+                raise ValidationError(
+                    "Fact would introduce a cycle on an acyclic relation.",
+                    details={"field": "object_entity_id"},
+                )
+            if dst not in visited:
+                visited.add(dst)
+                frontier.append(dst)
+        depth += 1
+
+    if frontier:
+        raise ValidationError(
+            "Acyclic relation traversal depth limit exceeded.",
+            details={"field": "object_entity_id", "max_depth": MAX_CYCLE_CHECK_DEPTH},
+        )
+
+
+def create_fact_in_session(
+    session: Session,
+    *,
+    subject_entity_id: uuid.UUID,
+    relation_id: uuid.UUID,
+    evidence: Sequence[EvidenceInput],
+    object_entity_id: uuid.UUID | None = None,
+    object_value: str | None = None,
+    object_datatype: ObjectDatatype | None = None,
+    polarity: FactPolarity = "affirmed",
+    confidence: float = 1.0,
+    verification_status: VerificationStatus = "unverified",
+    valid_from: datetime | None = None,
+    valid_until: datetime | None = None,
+    metadata: Mapping[str, Any] | None = None,
+    scope: KnowledgeScope = "user",
+    actor_user_id: uuid.UUID | None = None,
+    is_admin: bool = False,
+    deduplicate: bool = False,
+) -> tuple[KnowledgeFact, bool]:
+    """Validate, lock in canonical order, and persist/deduplicate a fact in ``session``.
+
+    Returns ``(fact_orm, deduplicated)`` without committing ``session``.
+    """
+    owner_id = _resolve_actor_scope(
+        scope=scope,
+        actor_user_id=actor_user_id,
+        is_admin=is_admin,
+    )
+    if not evidence:
+        raise ValidationError(
+            "At least one evidence source is required to assert a fact.",
+            details={"field": "evidence"},
+        )
+    if polarity not in FACT_POLARITY_VALUES:
+        raise ValidationError("Unsupported fact polarity.", details={"field": "polarity"})
+    if verification_status not in VERIFICATION_STATUS_VALUES:
+        raise ValidationError(
+            "Unsupported verification_status.",
+            details={"field": "verification_status"},
+        )
+    clean_confidence = validate_confidence(confidence, field="confidence")
+    norm_from, norm_until = validate_temporal_bounds(valid_from, valid_until)
+    clean_obj_id, clean_obj_val, clean_obj_dt = validate_object_target(
+        object_entity_id=object_entity_id,
+        object_value=object_value,
+        object_datatype=object_datatype,
+    )
+    clean_meta = validate_knowledge_metadata(metadata)
+
+    entity_repo = KnowledgeEntityRepository(session)
+    relation_repo = KnowledgeRelationRepository(session)
+    source_repo = KnowledgeSourceRepository(session)
+    fact_repo = KnowledgeFactRepository(session)
+
+    # Canonical lock order: entities -> relation -> sources -> facts.
+    entity_ids = [subject_entity_id]
+    if clean_obj_id is not None:
+        entity_ids.append(clean_obj_id)
+    locked_entities = {item.id: item for item in entity_repo.lock_in_order(entity_ids)}
+
+    subject = locked_entities.get(subject_entity_id)
+    if subject is None or subject.status != "active":
+        raise NotFoundError("Subject knowledge entity not found.")
+    if subject.scope == "user" and subject.owner_id != actor_user_id:
+        raise NotFoundError("Subject knowledge entity not found.")
+    if scope == "system" and subject.scope != "system":
+        raise ValidationError(
+            "System facts can only reference system-scoped entities.",
+            details={"field": "subject_entity_id"},
+        )
+
+    if clean_obj_id is not None:
+        obj_entity = locked_entities.get(clean_obj_id)
+        if obj_entity is None or obj_entity.status != "active":
+            raise NotFoundError("Object knowledge entity not found.")
+        if obj_entity.scope == "user" and obj_entity.owner_id != actor_user_id:
+            raise NotFoundError("Object knowledge entity not found.")
+        if scope == "system" and obj_entity.scope != "system":
+            raise ValidationError(
+                "System facts can only reference system-scoped entities.",
+                details={"field": "object_entity_id"},
+            )
+
+    relation = relation_repo.get_visible_by_id(
+        relation_id,
+        actor_user_id=actor_user_id,
+        for_update=True,
+    )
+    if relation is None or relation.status != "active":
+        raise NotFoundError("Knowledge relation not found.")
+    if scope == "system" and relation.scope != "system":
+        raise ValidationError(
+            "System facts can only reference system-scoped relations.",
+            details={"field": "relation_id"},
+        )
+
+    source_ids = [ev.source_id for ev in evidence]
+    locked_sources = {
+        src.id: src
+        for src in source_repo.get_visible_by_ids_for_update(
+            source_ids,
+            actor_user_id=actor_user_id,
+        )
+    }
+    for ev in evidence:
+        src = locked_sources.get(ev.source_id)
+        if src is None:
+            raise NotFoundError("Knowledge source not found.")
+        if scope == "system" and src.scope != "system":
+            raise ValidationError(
+                "System facts can only reference system-scoped sources.",
+                details={"field": "evidence"},
+            )
+
+    if deduplicate:
+        existing_match = fact_repo.find_matching_active_fact(
+            subject_entity_id=subject_entity_id,
+            relation_id=relation_id,
+            polarity=polarity,
+            object_entity_id=clean_obj_id,
+            object_value=clean_obj_val,
+            object_datatype=clean_obj_dt,
+            valid_from=norm_from,
+            valid_until=norm_until,
+            scope=scope,
+            owner_id=owner_id,
+            for_update=True,
+        )
+        if existing_match is not None:
+            existing_pairs = {(ev.source_id, ev.locator) for ev in existing_match.evidence_links}
+            added = False
+            for ev in evidence:
+                pair = (ev.source_id, ev.locator)
+                if pair not in existing_pairs:
+                    existing_pairs.add(pair)
+                    fact_repo.add_evidence(
+                        KnowledgeFactEvidence(
+                            fact_id=existing_match.id,
+                            source_id=ev.source_id,
+                            excerpt=ev.excerpt,
+                            locator=ev.locator,
+                            source_confidence=ev.source_confidence,
+                            observed_at=ev.observed_at,
+                        )
+                    )
+                    added = True
+            if added:
+                session.flush()
+                session.expire(existing_match, ["evidence_links"])
+            return existing_match, True
+
+    if clean_obj_id is not None and polarity == "affirmed":
+        if subject_entity_id == clean_obj_id and not relation.allows_self_loop:
+            raise ValidationError(
+                "Self-loop facts are not allowed for this relation.",
+                details={"field": "object_entity_id"},
+            )
+        if not relation.allows_cycles:
+            _check_acyclic_in_session(
+                session,
+                subject_entity_id=subject_entity_id,
+                object_entity_id=clean_obj_id,
+                relation_id=relation_id,
+                scope=scope,
+                actor_user_id=actor_user_id,
+            )
+
+    existing_facts = fact_repo.find_conflicting_facts(
+        subject_entity_id=subject_entity_id,
+        relation_id=relation_id,
+        scope=scope,
+        owner_id=owner_id,
+    )
+
+    fact = KnowledgeFact(
+        scope=scope,
+        owner_id=owner_id,
+        subject_entity_id=subject_entity_id,
+        relation_id=relation_id,
+        object_entity_id=clean_obj_id,
+        object_value=clean_obj_val,
+        object_datatype=clean_obj_dt,
+        polarity=polarity,
+        confidence=clean_confidence,
+        verification_status=verification_status,
+        valid_from=norm_from,
+        valid_until=norm_until,
+        verified_by_user_id=actor_user_id if verification_status == "verified" else None,
+        verified_at=utc_now() if verification_status == "verified" else None,
+        metadata_json=clean_meta,
+    )
+
+    conflicts: list[KnowledgeFact] = []
+    for existing in existing_facts:
+        same_target = _same_fact_target(fact, existing)
+        if (same_target and existing.polarity != polarity) or (
+            relation.is_functional
+            and polarity == "affirmed"
+            and existing.polarity == "affirmed"
+            and not same_target
+        ):
+            conflicts.append(existing)
+
+    if conflicts:
+        fact.verification_status = "disputed"
+        fact.verified_by_user_id = None
+        fact.verified_at = None
+        for conflict in conflicts:
+            if conflict.verification_status in ("unverified", "verified"):
+                conflict.verification_status = "disputed"
+                conflict.verified_by_user_id = None
+                conflict.verified_at = None
+                conflict.version += 1
+
+    fact_repo.add(fact)
+    session.flush()
+
+    for ev in evidence:
+        fact_repo.add_evidence(
+            KnowledgeFactEvidence(
+                fact_id=fact.id,
+                source_id=ev.source_id,
+                excerpt=ev.excerpt,
+                locator=ev.locator,
+                source_confidence=ev.source_confidence,
+                observed_at=ev.observed_at,
+            )
+        )
+    session.flush()
+    return fact, False
+
+
 def _same_fact_target(a: KnowledgeFact, b: KnowledgeFact) -> bool:
     if a.object_entity_id is not None or b.object_entity_id is not None:
         return a.object_entity_id == b.object_entity_id
@@ -428,36 +703,14 @@ class KnowledgeService:
         actor_user_id: uuid.UUID | None,
     ) -> None:
         """Bounded BFS verifying subject is not reachable from object."""
-        fact_repo = KnowledgeFactRepository(session)
-        scope_actor = None if scope == "system" else actor_user_id
-        visited: set[uuid.UUID] = {object_entity_id}
-        frontier: deque[uuid.UUID] = deque([object_entity_id])
-        depth = 0
-
-        while frontier and depth < MAX_CYCLE_CHECK_DEPTH:
-            batch = list(frontier)
-            frontier.clear()
-            edges = fact_repo.list_active_entity_neighbors(
-                entity_ids=batch,
-                relation_id=relation_id,
-                actor_user_id=scope_actor,
-            )
-            for _src, dst in edges:
-                if dst == subject_entity_id:
-                    raise ValidationError(
-                        "Fact would introduce a cycle on an acyclic relation.",
-                        details={"field": "object_entity_id"},
-                    )
-                if dst not in visited:
-                    visited.add(dst)
-                    frontier.append(dst)
-            depth += 1
-
-        if frontier:
-            raise ValidationError(
-                "Acyclic relation traversal depth limit exceeded.",
-                details={"field": "object_entity_id", "max_depth": MAX_CYCLE_CHECK_DEPTH},
-            )
+        _check_acyclic_in_session(
+            session,
+            subject_entity_id=subject_entity_id,
+            object_entity_id=object_entity_id,
+            relation_id=relation_id,
+            scope=scope,
+            actor_user_id=actor_user_id,
+        )
 
     def create_fact(
         self,
@@ -478,179 +731,28 @@ class KnowledgeService:
         actor_user_id: uuid.UUID | None = None,
         is_admin: bool = False,
     ) -> KnowledgeFactSpec:
-        owner_id = _resolve_actor_scope(
-            scope=scope,
-            actor_user_id=actor_user_id,
-            is_admin=is_admin,
-        )
-        if not evidence:
-            raise ValidationError(
-                "At least one evidence source is required to assert a fact.",
-                details={"field": "evidence"},
-            )
-        if polarity not in FACT_POLARITY_VALUES:
-            raise ValidationError("Unsupported fact polarity.", details={"field": "polarity"})
-        if verification_status not in VERIFICATION_STATUS_VALUES:
-            raise ValidationError(
-                "Unsupported verification_status.",
-                details={"field": "verification_status"},
-            )
-        clean_confidence = validate_confidence(confidence, field="confidence")
-        norm_from, norm_until = validate_temporal_bounds(valid_from, valid_until)
-        clean_obj_id, clean_obj_val, clean_obj_dt = validate_object_target(
-            object_entity_id=object_entity_id,
-            object_value=object_value,
-            object_datatype=object_datatype,
-        )
-        clean_meta = validate_knowledge_metadata(metadata)
-
         with self._uow_factory() as uow:
-            entity_repo = KnowledgeEntityRepository(uow.session)
-            relation_repo = KnowledgeRelationRepository(uow.session)
-            source_repo = KnowledgeSourceRepository(uow.session)
             fact_repo = KnowledgeFactRepository(uow.session)
-
-            # Canonical lock order: entities -> relation -> sources -> facts.
-            entity_ids = [subject_entity_id]
-            if clean_obj_id is not None:
-                entity_ids.append(clean_obj_id)
-            locked_entities = {
-                item.id: item for item in entity_repo.lock_in_order(entity_ids)
-            }
-
-            subject = locked_entities.get(subject_entity_id)
-            if subject is None or subject.status != "active":
-                raise NotFoundError("Subject knowledge entity not found.")
-            if subject.scope == "user" and subject.owner_id != actor_user_id:
-                raise NotFoundError("Subject knowledge entity not found.")
-            if scope == "system" and subject.scope != "system":
-                raise ValidationError(
-                    "System facts can only reference system-scoped entities.",
-                    details={"field": "subject_entity_id"},
-                )
-
-            if clean_obj_id is not None:
-                obj_entity = locked_entities.get(clean_obj_id)
-                if obj_entity is None or obj_entity.status != "active":
-                    raise NotFoundError("Object knowledge entity not found.")
-                if obj_entity.scope == "user" and obj_entity.owner_id != actor_user_id:
-                    raise NotFoundError("Object knowledge entity not found.")
-                if scope == "system" and obj_entity.scope != "system":
-                    raise ValidationError(
-                        "System facts can only reference system-scoped entities.",
-                        details={"field": "object_entity_id"},
-                    )
-
-            relation = relation_repo.get_visible_by_id(
-                relation_id,
-                actor_user_id=actor_user_id,
-                for_update=True,
-            )
-            if relation is None or relation.status != "active":
-                raise NotFoundError("Knowledge relation not found.")
-            if scope == "system" and relation.scope != "system":
-                raise ValidationError(
-                    "System facts can only reference system-scoped relations.",
-                    details={"field": "relation_id"},
-                )
-
-            source_ids = [ev.source_id for ev in evidence]
-            locked_sources = {
-                src.id: src
-                for src in source_repo.get_visible_by_ids_for_update(
-                    source_ids,
-                    actor_user_id=actor_user_id,
-                )
-            }
-            for ev in evidence:
-                src = locked_sources.get(ev.source_id)
-                if src is None:
-                    raise NotFoundError("Knowledge source not found.")
-                if scope == "system" and src.scope != "system":
-                    raise ValidationError(
-                        "System facts can only reference system-scoped sources.",
-                        details={"field": "evidence"},
-                    )
-
-            if clean_obj_id is not None and polarity == "affirmed":
-                if subject_entity_id == clean_obj_id and not relation.allows_self_loop:
-                    raise ValidationError(
-                        "Self-loop facts are not allowed for this relation.",
-                        details={"field": "object_entity_id"},
-                    )
-                if not relation.allows_cycles:
-                    self._check_acyclic(
-                        uow.session,
-                        subject_entity_id=subject_entity_id,
-                        object_entity_id=clean_obj_id,
-                        relation_id=relation_id,
-                        scope=scope,
-                        actor_user_id=actor_user_id,
-                    )
-
-            existing_facts = fact_repo.find_conflicting_facts(
+            fact, _dedup = create_fact_in_session(
+                uow.session,
                 subject_entity_id=subject_entity_id,
                 relation_id=relation_id,
-                scope=scope,
-                owner_id=owner_id,
-            )
-
-            fact = KnowledgeFact(
-                scope=scope,
-                owner_id=owner_id,
-                subject_entity_id=subject_entity_id,
-                relation_id=relation_id,
-                object_entity_id=clean_obj_id,
-                object_value=clean_obj_val,
-                object_datatype=clean_obj_dt,
+                evidence=evidence,
+                object_entity_id=object_entity_id,
+                object_value=object_value,
+                object_datatype=object_datatype,
                 polarity=polarity,
-                confidence=clean_confidence,
+                confidence=confidence,
                 verification_status=verification_status,
-                valid_from=norm_from,
-                valid_until=norm_until,
-                verified_by_user_id=actor_user_id if verification_status == "verified" else None,
-                verified_at=utc_now() if verification_status == "verified" else None,
-                metadata_json=clean_meta,
+                valid_from=valid_from,
+                valid_until=valid_until,
+                metadata=metadata,
+                scope=scope,
+                actor_user_id=actor_user_id,
+                is_admin=is_admin,
+                deduplicate=False,
             )
-
-            conflicts: list[KnowledgeFact] = []
-            for existing in existing_facts:
-                same_target = _same_fact_target(fact, existing)
-                if (same_target and existing.polarity != polarity) or (
-                    relation.is_functional
-                    and polarity == "affirmed"
-                    and existing.polarity == "affirmed"
-                    and not same_target
-                ):
-                    conflicts.append(existing)
-
-            if conflicts:
-                fact.verification_status = "disputed"
-                fact.verified_by_user_id = None
-                fact.verified_at = None
-                for conflict in conflicts:
-                    if conflict.verification_status in ("unverified", "verified"):
-                        conflict.verification_status = "disputed"
-                        conflict.verified_by_user_id = None
-                        conflict.verified_at = None
-                        conflict.version += 1
-
-            fact_repo.add(fact)
-            uow.session.flush()
-
-            for ev in evidence:
-                link = KnowledgeFactEvidence(
-                    fact_id=fact.id,
-                    source_id=ev.source_id,
-                    excerpt=ev.excerpt,
-                    locator=ev.locator,
-                    source_confidence=ev.source_confidence,
-                    observed_at=ev.observed_at,
-                )
-                fact_repo.add_evidence(link)
-
             try:
-                uow.session.flush()
                 uow.commit()
             except IntegrityError as exc:
                 uow.rollback()

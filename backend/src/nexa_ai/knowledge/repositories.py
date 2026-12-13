@@ -26,6 +26,7 @@ from nexa_ai.knowledge.contracts import (
     validate_confidence,
 )
 from nexa_ai.knowledge.models import (
+    KnowledgeDocumentSegment,
     KnowledgeEntity,
     KnowledgeFact,
     KnowledgeFactEvidence,
@@ -56,6 +57,7 @@ def _visibility_clause(
     | AliasedClass[KnowledgeEntity]
     | type[KnowledgeRelation]
     | type[KnowledgeSource]
+    | type[KnowledgeDocumentSegment]
     | type[KnowledgeFact],
     *,
     actor_user_id: uuid.UUID | None,
@@ -286,6 +288,19 @@ class KnowledgeRelationRepository:
         stmt = stmt.order_by(KnowledgeRelation.updated_at.desc(), KnowledgeRelation.id.asc())
         return self._session.scalars(stmt).first()
 
+    def lock_in_order(self, relation_ids: Sequence[uuid.UUID]) -> list[KnowledgeRelation]:
+        """Acquire ``FOR UPDATE`` row locks on relations in ascending UUID order."""
+        ordered_ids = sorted(set(relation_ids))
+        if not ordered_ids:
+            return []
+        stmt = (
+            select(KnowledgeRelation)
+            .where(KnowledgeRelation.id.in_(ordered_ids))
+            .order_by(KnowledgeRelation.id.asc())
+            .with_for_update()
+        )
+        return list(self._session.scalars(stmt).all())
+
 
 class KnowledgeSourceRepository:
     """Data access methods for ``KnowledgeSource`` provenance records."""
@@ -335,6 +350,29 @@ class KnowledgeSourceRepository:
             .with_for_update()
         )
         return list(self._session.scalars(stmt).all())
+
+    def get_by_content_hash(
+        self,
+        *,
+        content_hash: str,
+        scope: KnowledgeScope,
+        owner_id: uuid.UUID | None,
+        for_update: bool = False,
+    ) -> KnowledgeSource | None:
+        """Return active source matching (scope, owner_id, content_hash), if any."""
+        _validate_scope_filter(scope)
+        stmt = select(KnowledgeSource).where(
+            KnowledgeSource.content_hash == content_hash,
+            KnowledgeSource.scope == scope,
+            KnowledgeSource.status == "active",
+        )
+        if scope == "system":
+            stmt = stmt.where(KnowledgeSource.owner_id.is_(None))
+        else:
+            stmt = stmt.where(KnowledgeSource.owner_id == owner_id)
+        if for_update:
+            stmt = stmt.with_for_update()
+        return self._session.scalars(stmt).first()
 
 
 class KnowledgeFactRepository:
@@ -575,5 +613,95 @@ class KnowledgeFactRepository:
             .where(*filters)
             .order_by(KnowledgeFact.created_at.asc(), KnowledgeFact.id.asc())
             .limit(limit)
+        )
+        return tuple(self._session.scalars(stmt).all())
+
+    def find_matching_active_fact(
+        self,
+        *,
+        subject_entity_id: uuid.UUID,
+        relation_id: uuid.UUID,
+        polarity: FactPolarity,
+        object_entity_id: uuid.UUID | None,
+        object_value: str | None,
+        object_datatype: str | None,
+        valid_from: datetime | None,
+        valid_until: datetime | None,
+        scope: KnowledgeScope,
+        owner_id: uuid.UUID | None,
+        for_update: bool = False,
+    ) -> KnowledgeFact | None:
+        """Find an existing active fact with identical SPO, polarity, target, and bounds."""
+        _validate_scope_filter(scope)
+        filters: list[AnyClause] = [
+            KnowledgeFact.scope == scope,
+            KnowledgeFact.owner_id.is_(None)
+            if scope == "system"
+            else KnowledgeFact.owner_id == owner_id,
+            KnowledgeFact.status == "active",
+            KnowledgeFact.subject_entity_id == subject_entity_id,
+            KnowledgeFact.relation_id == relation_id,
+            KnowledgeFact.polarity == polarity,
+            KnowledgeFact.object_entity_id == object_entity_id
+            if object_entity_id is not None
+            else KnowledgeFact.object_entity_id.is_(None),
+            KnowledgeFact.object_value == object_value
+            if object_value is not None
+            else KnowledgeFact.object_value.is_(None),
+            KnowledgeFact.object_datatype == object_datatype
+            if object_datatype is not None
+            else KnowledgeFact.object_datatype.is_(None),
+            KnowledgeFact.valid_from == valid_from
+            if valid_from is not None
+            else KnowledgeFact.valid_from.is_(None),
+            KnowledgeFact.valid_until == valid_until
+            if valid_until is not None
+            else KnowledgeFact.valid_until.is_(None),
+        ]
+        stmt = (
+            select(KnowledgeFact)
+            .options(selectinload(KnowledgeFact.evidence_links))
+            .where(*filters)
+            .order_by(KnowledgeFact.created_at.asc(), KnowledgeFact.id.asc())
+        )
+        if for_update:
+            stmt = stmt.with_for_update()
+        return self._session.scalars(stmt).first()
+
+
+class KnowledgeDocumentSegmentRepository:
+    """Data access methods for deterministic ``KnowledgeDocumentSegment`` records."""
+
+    def __init__(self, session: Session) -> None:
+        self._session = session
+
+    def add(self, segment: KnowledgeDocumentSegment) -> KnowledgeDocumentSegment:
+        self._session.add(segment)
+        return segment
+
+    def add_all(self, segments: Sequence[KnowledgeDocumentSegment]) -> None:
+        self._session.add_all(segments)
+
+    def list_for_source(
+        self,
+        source_id: uuid.UUID,
+        *,
+        actor_user_id: uuid.UUID | None,
+        active_source_only: bool = True,
+    ) -> tuple[KnowledgeDocumentSegment, ...]:
+        """Return ordered segments for a visible source, hiding archived/deleted sources."""
+        filters: list[AnyClause] = [
+            KnowledgeDocumentSegment.source_id == source_id,
+            _visibility_clause(KnowledgeDocumentSegment, actor_user_id=actor_user_id),
+            _visibility_clause(KnowledgeSource, actor_user_id=actor_user_id),
+            KnowledgeSource.status == "active"
+            if active_source_only
+            else KnowledgeSource.status != "deleted",
+        ]
+        stmt = (
+            select(KnowledgeDocumentSegment)
+            .join(KnowledgeSource, KnowledgeDocumentSegment.source_id == KnowledgeSource.id)
+            .where(*filters)
+            .order_by(KnowledgeDocumentSegment.segment_index.asc())
         )
         return tuple(self._session.scalars(stmt).all())

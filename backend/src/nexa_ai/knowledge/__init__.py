@@ -4,6 +4,26 @@ Status: Foundation domain and PostgreSQL persistence (Phase 4.0a).
 REST API endpoints and rule-based inference are scheduled for subsequent phases.
 """
 
+from nexa_ai.knowledge.acquisition import (
+    ACQUISITION_FORMAT_VALUES,
+    MAX_DOCUMENT_BYTES,
+    MAX_SEGMENT_CHARS,
+    AcquisitionFormat,
+    AcquisitionResult,
+    DocumentIngestionInput,
+    DocumentSegmentDraft,
+    EntityDraft,
+    FactDraft,
+    KnowledgeAcquisitionService,
+    KnowledgeDocumentSegmentSpec,
+    RelationDraft,
+    StructuredBundleInput,
+    compute_content_sha256,
+    parse_csv_triples,
+    parse_structured_bundle,
+    segment_markdown,
+    segment_plain_text,
+)
 from nexa_ai.knowledge.contracts import (
     FACT_POLARITY_VALUES,
     KNOWLEDGE_SCOPE_VALUES,
@@ -25,6 +45,7 @@ from nexa_ai.knowledge.contracts import (
     VerificationStatus,
 )
 from nexa_ai.knowledge.models import (
+    KnowledgeDocumentSegment,
     KnowledgeEntity,
     KnowledgeFact,
     KnowledgeFactEvidence,
@@ -32,6 +53,7 @@ from nexa_ai.knowledge.models import (
     KnowledgeSource,
 )
 from nexa_ai.knowledge.repositories import (
+    KnowledgeDocumentSegmentRepository,
     KnowledgeEntityRepository,
     KnowledgeFactRepository,
     KnowledgeRelationRepository,
@@ -42,15 +64,28 @@ from nexa_ai.knowledge.services import KnowledgeFactPage, KnowledgeService
 MODULE_STATUS = "scaffolded"
 
 __all__ = [
+    "ACQUISITION_FORMAT_VALUES",
     "FACT_POLARITY_VALUES",
     "KNOWLEDGE_SCOPE_VALUES",
     "KNOWLEDGE_STATUS_VALUES",
+    "MAX_DOCUMENT_BYTES",
+    "MAX_SEGMENT_CHARS",
     "MODULE_STATUS",
     "OBJECT_DATATYPE_VALUES",
     "SOURCE_TYPE_VALUES",
     "VERIFICATION_STATUS_VALUES",
+    "AcquisitionFormat",
+    "AcquisitionResult",
+    "DocumentIngestionInput",
+    "DocumentSegmentDraft",
+    "EntityDraft",
     "EvidenceInput",
+    "FactDraft",
     "FactPolarity",
+    "KnowledgeAcquisitionService",
+    "KnowledgeDocumentSegment",
+    "KnowledgeDocumentSegmentRepository",
+    "KnowledgeDocumentSegmentSpec",
     "KnowledgeEntity",
     "KnowledgeEntityRepository",
     "KnowledgeEntitySpec",
@@ -70,6 +105,13 @@ __all__ = [
     "KnowledgeSourceSpec",
     "KnowledgeStatus",
     "ObjectDatatype",
+    "RelationDraft",
     "SourceType",
+    "StructuredBundleInput",
     "VerificationStatus",
+    "compute_content_sha256",
+    "parse_csv_triples",
+    "parse_structured_bundle",
+    "segment_markdown",
+    "segment_plain_text",
 ]

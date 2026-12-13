@@ -518,7 +518,7 @@ def test_shortest_path_edge_budget_truncation_directions_and_seen_facts(
     src = svc.create_source(source_type="manual", title="Src", scope="user", actor_user_id=user_a)
 
     # S -> B, S -> T, S -> D (3 outgoing edges from S), plus B -> E.
-    svc.create_fact(
+    f_sb = svc.create_fact(
         subject_entity_id=s.id,
         relation_id=rel.id,
         object_entity_id=b.id,
@@ -526,7 +526,7 @@ def test_shortest_path_edge_budget_truncation_directions_and_seen_facts(
         scope="user",
         actor_user_id=user_a,
     )
-    svc.create_fact(
+    f_st = svc.create_fact(
         subject_entity_id=s.id,
         relation_id=rel.id,
         object_entity_id=t.id,
@@ -534,7 +534,7 @@ def test_shortest_path_edge_budget_truncation_directions_and_seen_facts(
         scope="user",
         actor_user_id=user_a,
     )
-    svc.create_fact(
+    f_sd = svc.create_fact(
         subject_entity_id=s.id,
         relation_id=rel.id,
         object_entity_id=d.id,
@@ -542,7 +542,7 @@ def test_shortest_path_edge_budget_truncation_directions_and_seen_facts(
         scope="user",
         actor_user_id=user_a,
     )
-    svc.create_fact(
+    f_be = svc.create_fact(
         subject_entity_id=b.id,
         relation_id=rel.id,
         object_entity_id=e.id,
@@ -550,6 +550,15 @@ def test_shortest_path_edge_budget_truncation_directions_and_seen_facts(
         scope="user",
         actor_user_id=user_a,
     )
+
+    # Assign strictly increasing timestamps so (created_at ASC, id ASC) is deterministic.
+    base_ts = datetime(2026, 1, 1, 0, 0, 0, tzinfo=UTC)
+    with svc._uow_factory() as uow:
+        for offset_sec, fid in enumerate((f_sb.id, f_st.id, f_sd.id, f_be.id)):
+            orm_fact = uow.session.get(KnowledgeFact, fid)
+            assert orm_fact is not None
+            orm_fact.created_at = base_ts + timedelta(seconds=offset_sec)
+        uow.commit()
 
     # source == target returns found=True immediately.
     self_path = graph_svc.find_shortest_path(

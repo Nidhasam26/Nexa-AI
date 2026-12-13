@@ -286,6 +286,15 @@ class KnowledgeSource(EntityBase):
             "content_hash IS NULL OR length(content_hash) = 64",
             name="content_hash_length",
         ),
+        CheckConstraint(
+            "raw_content IS NULL OR length(raw_content) <= 1048576",
+            name="raw_content_max_length",
+        ),
+        CheckConstraint(
+            "content_format IS NULL OR content_format IN "
+            "('plain_text', 'markdown', 'json_bundle', 'csv_triples')",
+            name="content_format_valid",
+        ),
         CheckConstraint("scope IN ('system', 'user')", name="scope_valid"),
         CheckConstraint("status IN ('active', 'archived', 'deleted')", name="status_valid"),
         CheckConstraint(
@@ -300,12 +309,37 @@ class KnowledgeSource(EntityBase):
         Index(None, "scope", "status"),
         Index(None, "owner_id", "status"),
         Index(None, "content_hash"),
+        Index(
+            "uq_knowledge_sources_system_content_hash",
+            "content_hash",
+            unique=True,
+            postgresql_where=text(
+                "scope = 'system' AND status = 'active' AND content_hash IS NOT NULL"
+            ),
+            sqlite_where=text(
+                "scope = 'system' AND status = 'active' AND content_hash IS NOT NULL"
+            ),
+        ),
+        Index(
+            "uq_knowledge_sources_owner_content_hash",
+            "owner_id",
+            "content_hash",
+            unique=True,
+            postgresql_where=text(
+                "scope = 'user' AND status = 'active' AND content_hash IS NOT NULL"
+            ),
+            sqlite_where=text(
+                "scope = 'user' AND status = 'active' AND content_hash IS NOT NULL"
+            ),
+        ),
     )
 
     source_type: Mapped[str] = mapped_column(String(24), nullable=False)
     title: Mapped[str] = mapped_column(String(200), nullable=False)
     uri: Mapped[str | None] = mapped_column(String(500), nullable=True)
     content_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    raw_content: Mapped[str | None] = mapped_column(Text, nullable=True)
+    content_format: Mapped[str | None] = mapped_column(String(32), nullable=True)
     scope: Mapped[str] = mapped_column(
         String(16),
         nullable=False,
@@ -332,6 +366,81 @@ class KnowledgeSource(EntityBase):
     deleted_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True),
         nullable=True,
+    )
+
+    segments: Mapped[list[KnowledgeDocumentSegment]] = relationship(
+        "KnowledgeDocumentSegment",
+        back_populates="source",
+        cascade="all, delete-orphan",
+        order_by="KnowledgeDocumentSegment.segment_index",
+    )
+
+
+class KnowledgeDocumentSegment(EntityBase):
+    """Deterministic segmented chunk of a persisted KnowledgeSource document."""
+
+    __tablename__ = "knowledge_document_segments"
+    __table_args__ = (
+        CheckConstraint("segment_index >= 0", name="segment_index_non_negative"),
+        CheckConstraint(
+            "length(trim(locator)) > 0 AND length(locator) <= 200",
+            name="locator_valid",
+        ),
+        CheckConstraint(
+            "length(trim(content)) > 0 AND length(content) <= 4000",
+            name="content_valid",
+        ),
+        CheckConstraint("length(content_hash) = 64", name="content_hash_length"),
+        CheckConstraint("scope IN ('system', 'user')", name="scope_valid"),
+        CheckConstraint(
+            "(scope = 'system' AND owner_id IS NULL) OR (scope = 'user' AND owner_id IS NOT NULL)",
+            name="scope_owner_consistent",
+        ),
+        Index(
+            "uq_knowledge_document_segments_source_index",
+            "source_id",
+            "segment_index",
+            unique=True,
+        ),
+        Index(None, "source_id", "locator"),
+        Index(None, "scope", "owner_id"),
+    )
+
+    source_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("knowledge_sources.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    scope: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default="user",
+        server_default="user",
+    )
+    owner_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("users.id", ondelete="RESTRICT"),
+        nullable=True,
+    )
+    segment_index: Mapped[int] = mapped_column(Integer, nullable=False)
+    locator: Mapped[str] = mapped_column(String(200), nullable=False)
+    heading_path: Mapped[list[str]] = mapped_column(
+        _METADATA_JSON_TYPE,
+        nullable=False,
+        default=list,
+        server_default=text("'[]'"),
+    )
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    content_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    metadata_json: Mapped[dict[str, Any]] = mapped_column(
+        "metadata",
+        _METADATA_JSON_TYPE,
+        nullable=False,
+        default=dict,
+        server_default=text("'{}'"),
+    )
+
+    source: Mapped[KnowledgeSource] = relationship(
+        "KnowledgeSource",
+        back_populates="segments",
     )
 
 

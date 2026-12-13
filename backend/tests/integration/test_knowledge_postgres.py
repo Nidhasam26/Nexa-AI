@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -14,23 +15,32 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from nexa_ai.core.config import Settings
 from nexa_ai.core.database import create_database_manager
-from nexa_ai.core.exceptions import ConflictError, ValidationError
+from nexa_ai.core.exceptions import ConflictError, NotFoundError, ValidationError
 from nexa_ai.core.migrations import build_alembic_config, get_migration_heads
+from nexa_ai.core.orm import utc_now
 from nexa_ai.core.unit_of_work import UnitOfWork
+from nexa_ai.knowledge.acquisition import (
+    DocumentIngestionInput,
+    EntityDraft,
+    FactDraft,
+    KnowledgeAcquisitionService,
+    RelationDraft,
+    StructuredBundleInput,
+)
 from nexa_ai.knowledge.contracts import EvidenceInput
 from nexa_ai.knowledge.graph import (
     GraphPathQuery,
     GraphTraversalQuery,
     KnowledgeGraphService,
 )
-from nexa_ai.knowledge.models import KnowledgeEntity
+from nexa_ai.knowledge.models import KnowledgeEntity, KnowledgeSource
 from nexa_ai.knowledge.services import KnowledgeService
 from nexa_ai.security.models import User
 
 pytestmark = pytest.mark.integration
 
-_PREVIOUS_REVISION = "4903dcfd6486"
-_CURRENT_KNOWLEDGE_REVISION = "a7b8c9d0e1f2"
+_PREVIOUS_REVISION = "a7b8c9d0e1f2"
+_CURRENT_KNOWLEDGE_REVISION = "b8c9d0e1f2a3"
 
 
 def test_knowledge_schema_constraints_and_jsonb_on_live_postgres(
@@ -570,6 +580,380 @@ def test_knowledge_graph_sql_endpoint_filtering_on_live_postgres(
                 {"ua": uid_a, "ub": uid_b},
             )
             if sys_src_ids:
+                conn.execute(
+                    text("DELETE FROM knowledge_sources WHERE id = ANY(:sids)"),
+                    {"sids": sys_src_ids},
+                )
+            conn.execute(
+                text("DELETE FROM users WHERE id IN (:ua, :ub)"),
+                {"ua": uid_a, "ub": uid_b},
+            )
+        manager.dispose()
+
+
+def test_knowledge_acquisition_atomic_idempotent_concurrent_and_segments_on_postgres(
+    live_postgres_settings: Settings,
+) -> None:
+    manager = create_database_manager(live_postgres_settings)
+    engine = manager.get_engine()
+    tag = uuid.uuid4().hex[:10]
+    uid_a = uuid.uuid4()
+    uid_b = uuid.uuid4()
+    sys_src_ids: list[uuid.UUID] = []
+
+    try:
+        session_factory = sessionmaker(bind=engine, class_=Session, expire_on_commit=False)
+        with session_factory() as session:
+            session.add_all(
+                [
+                    User(
+                        id=uid_a,
+                        email=f"acq_pg_a_{tag}@example.com",
+                        display_name="Acq PG A",
+                        role="user",
+                        status="active",
+                    ),
+                    User(
+                        id=uid_b,
+                        email=f"acq_pg_b_{tag}@example.com",
+                        display_name="Acq PG B",
+                        role="user",
+                        status="active",
+                    ),
+                ]
+            )
+            session.commit()
+
+        def _uow() -> UnitOfWork:
+            return UnitOfWork(session_factory)
+
+        acq_svc = KnowledgeAcquisitionService(_uow)
+
+        # 1. Atomic ingestion + fact deduplication across two distinct sources.
+        csv1 = (
+            "subject_slug,relation_slug,object_slug,locator,excerpt\n"
+            f"pg-sub-{tag},pg-rel-{tag},pg-obj-{tag},row-1,First evidence\n"
+        )
+        csv2 = (
+            "subject_slug,relation_slug,object_slug,locator,excerpt\n"
+            f"pg-sub-{tag},pg-rel-{tag},pg-obj-{tag},row-2,Second evidence\n"
+        )
+        r1 = acq_svc.ingest_csv(title=f"CSV1 {tag}", raw_csv=csv1, actor_user_id=uid_a)
+        r2 = acq_svc.ingest_csv(title=f"CSV2 {tag}", raw_csv=csv2, actor_user_id=uid_a)
+        assert r1.facts_created == 1
+        assert r2.facts_created == 0
+        assert r2.facts_deduplicated == 1
+        assert r2.facts[0].id == r1.facts[0].id
+        assert len(r2.facts[0].evidence) == 2
+
+        # 2. Full rollback on mid-batch failure (zero orphaned sources or entities).
+        bad = StructuredBundleInput(
+            title=f"Rollback {tag}",
+            entities=(EntityDraft(slug=f"pg-orphan-{tag}", name="PG Orphan"),),
+            facts=(
+                FactDraft(
+                    subject_slug=f"pg-orphan-{tag}",
+                    relation_slug="missing-relation",
+                    object_value="x",
+                    object_datatype="string",
+                ),
+            ),
+        )
+        with pytest.raises(NotFoundError):
+            acq_svc.ingest_structured(bad, actor_user_id=uid_a)
+        with session_factory() as session:
+            assert (
+                session.query(KnowledgeSource)
+                .filter(KnowledgeSource.title == f"Rollback {tag}")
+                .count()
+                == 0
+            )
+            assert (
+                session.query(KnowledgeEntity)
+                .filter(KnowledgeEntity.slug == f"pg-orphan-{tag}")
+                .count()
+                == 0
+            )
+
+        # 3. Concurrent identical source ingestion serializes cleanly with one source.
+        barrier = threading.Barrier(2)
+        doc_text = f"# Title {tag}\n\nConcurrent body {tag}.\n"
+
+        def _ingest_concurrent(_idx: int) -> tuple[uuid.UUID, bool]:
+            barrier.wait(timeout=5)
+            res = acq_svc.ingest_document(
+                DocumentIngestionInput(
+                    title=f"Concurrent Doc {tag}",
+                    format="markdown",
+                    content=doc_text,
+                ),
+                actor_user_id=uid_a,
+            )
+            return res.source.id, res.deduplicated
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            conc_results = list(pool.map(_ingest_concurrent, [0, 1]))
+        assert conc_results[0][0] == conc_results[1][0]
+        assert sorted(d for _, d in conc_results) == [False, True]
+
+        # 4. Identical content across User B and System scope are isolated.
+        res_b = acq_svc.ingest_document(
+            DocumentIngestionInput(title=f"Doc B {tag}", format="markdown", content=doc_text),
+            actor_user_id=uid_b,
+        )
+        res_sys = acq_svc.ingest_document(
+            DocumentIngestionInput(title=f"Doc Sys {tag}", format="markdown", content=doc_text),
+            scope="system",
+            is_admin=True,
+        )
+        sys_src_ids.append(res_sys.source.id)
+        assert len({conc_results[0][0], res_b.source.id, res_sys.source.id}) == 3
+        assert len(acq_svc.list_document_segments(res_b.source.id, actor_user_id=uid_b)) == 2
+
+        # 5. Archived and soft-deleted sources hide segments and do NOT block new active sources.
+        with session_factory() as session:
+            src_b = session.get(KnowledgeSource, res_b.source.id)
+            assert src_b is not None
+            src_b.status = "archived"
+            session.commit()
+        with pytest.raises(NotFoundError):
+            acq_svc.list_document_segments(res_b.source.id, actor_user_id=uid_b)
+        re_b_arch = acq_svc.ingest_document(
+            DocumentIngestionInput(title=f"Doc B Arch {tag}", format="markdown", content=doc_text),
+            actor_user_id=uid_b,
+        )
+        assert re_b_arch.deduplicated is False
+        assert re_b_arch.source.id != res_b.source.id
+
+        with session_factory() as session:
+            src_b2 = session.get(KnowledgeSource, re_b_arch.source.id)
+            assert src_b2 is not None
+            src_b2.status = "deleted"
+            src_b2.deleted_at = utc_now()
+            session.commit()
+        with pytest.raises(NotFoundError):
+            acq_svc.list_document_segments(re_b_arch.source.id, actor_user_id=uid_b)
+        re_b = acq_svc.ingest_document(
+            DocumentIngestionInput(title=f"Doc B Re {tag}", format="markdown", content=doc_text),
+            actor_user_id=uid_b,
+        )
+        assert re_b.deduplicated is False
+        assert re_b.source.id != re_b_arch.source.id
+
+        # 6. Partial unique indexes enforce active uniqueness for user & system, allow NULL hashes.
+        dup_hash = re_b.source.content_hash
+        assert dup_hash is not None
+        with session_factory() as session:
+            session.add(
+                KnowledgeSource(
+                    source_type="document",
+                    title=f"Dup User Active {tag}",
+                    content_hash=dup_hash,
+                    scope="user",
+                    owner_id=uid_b,
+                )
+            )
+            with pytest.raises(IntegrityError):
+                session.commit()
+            session.rollback()
+
+            session.add(
+                KnowledgeSource(
+                    source_type="document",
+                    title=f"Dup Sys Active {tag}",
+                    content_hash=dup_hash,
+                    scope="system",
+                    owner_id=None,
+                )
+            )
+            with pytest.raises(IntegrityError):
+                session.commit()
+            session.rollback()
+
+            # NULL content_hash remains unconstrained for active sources.
+            session.add_all(
+                [
+                    KnowledgeSource(
+                        source_type="manual",
+                        title=f"Null Hash 1 {tag}",
+                        content_hash=None,
+                        scope="user",
+                        owner_id=uid_b,
+                    ),
+                    KnowledgeSource(
+                        source_type="manual",
+                        title=f"Null Hash 2 {tag}",
+                        content_hash=None,
+                        scope="user",
+                        owner_id=uid_b,
+                    ),
+                ]
+            )
+            session.commit()
+        # 7. Concurrent multi-fact batches with reversed entity order and distinct hashes
+        #    complete without deadlock, and concurrent same-slug creation serializes cleanly.
+        ent_x = f"pg-deadlock-x-{tag}"
+        ent_y = f"pg-deadlock-y-{tag}"
+        rel_dl = f"pg-deadlock-rel-{tag}"
+        b1 = StructuredBundleInput(
+            title=f"Deadlock Batch 1 {tag}",
+            content_hash=hashlib.sha256(f"dl-1-{tag}".encode()).hexdigest(),
+            entities=(
+                EntityDraft(slug=ent_x, name="Entity X"),
+                EntityDraft(slug=ent_y, name="Entity Y"),
+            ),
+            relations=(RelationDraft(slug=rel_dl, name="Deadlock Rel"),),
+            facts=(
+                FactDraft(
+                    subject_slug=ent_x,
+                    relation_slug=rel_dl,
+                    object_value="val-x-1",
+                    object_datatype="string",
+                    locator="dl-1-x",
+                ),
+                FactDraft(
+                    subject_slug=ent_y,
+                    relation_slug=rel_dl,
+                    object_value="val-y-1",
+                    object_datatype="string",
+                    locator="dl-1-y",
+                ),
+            ),
+        )
+        b2 = StructuredBundleInput(
+            title=f"Deadlock Batch 2 {tag}",
+            content_hash=hashlib.sha256(f"dl-2-{tag}".encode()).hexdigest(),
+            entities=(
+                EntityDraft(slug=ent_y, name="Entity Y"),
+                EntityDraft(slug=ent_x, name="Entity X"),
+            ),
+            relations=(RelationDraft(slug=rel_dl, name="Deadlock Rel"),),
+            facts=(
+                FactDraft(
+                    subject_slug=ent_y,
+                    relation_slug=rel_dl,
+                    object_value="val-y-2",
+                    object_datatype="string",
+                    locator="dl-2-y",
+                ),
+                FactDraft(
+                    subject_slug=ent_x,
+                    relation_slug=rel_dl,
+                    object_value="val-x-2",
+                    object_datatype="string",
+                    locator="dl-2-x",
+                ),
+            ),
+        )
+        dl_barrier = threading.Barrier(2)
+
+        def _run_batch(bundle: StructuredBundleInput) -> int:
+            dl_barrier.wait(timeout=5)
+            res = acq_svc.ingest_structured(bundle, actor_user_id=uid_a)
+            return res.facts_created
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            dl_counts = list(pool.map(_run_batch, [b1, b2]))
+        assert dl_counts == [2, 2]
+
+        # 8. Interleave KnowledgeAcquisitionService.ingest_structured and
+        #    KnowledgeService.create_fact concurrently on overlapping entities/relations.
+        kb_svc = KnowledgeService(_uow)
+        ov_ent_1 = kb_svc.create_entity(
+            slug=f"pg-ov-1-{tag}",
+            name="Overlap 1",
+            entity_type="concept",
+            scope="user",
+            actor_user_id=uid_a,
+        )
+        ov_ent_2 = kb_svc.create_entity(
+            slug=f"pg-ov-2-{tag}",
+            name="Overlap 2",
+            entity_type="concept",
+            scope="user",
+            actor_user_id=uid_a,
+        )
+        ov_rel = kb_svc.create_relation(
+            slug=f"pg-ov-rel-{tag}",
+            name="Overlap Rel",
+            scope="user",
+            actor_user_id=uid_a,
+        )
+        ov_src = kb_svc.create_source(
+            title=f"Overlap Manual Src {tag}",
+            source_type="manual",
+            scope="user",
+            actor_user_id=uid_a,
+        )
+        ov_bundle = StructuredBundleInput(
+            title=f"Overlap Acq Bundle {tag}",
+            content_hash=hashlib.sha256(f"ov-acq-{tag}".encode()).hexdigest(),
+            facts=(
+                FactDraft(
+                    subject_slug=ov_ent_1.slug,
+                    relation_slug=ov_rel.slug,
+                    object_slug=ov_ent_2.slug,
+                    locator="ov-acq-1",
+                ),
+                FactDraft(
+                    subject_slug=ov_ent_2.slug,
+                    relation_slug=ov_rel.slug,
+                    object_value="ov-lit-2",
+                    object_datatype="string",
+                    locator="ov-acq-2",
+                ),
+            ),
+        )
+        ov_barrier = threading.Barrier(2)
+
+        def _run_acq() -> int:
+            ov_barrier.wait(timeout=5)
+            return acq_svc.ingest_structured(ov_bundle, actor_user_id=uid_a).facts_created
+
+        def _run_create_fact() -> uuid.UUID:
+            ov_barrier.wait(timeout=5)
+            return kb_svc.create_fact(
+                subject_entity_id=ov_ent_2.id,
+                relation_id=ov_rel.id,
+                object_entity_id=ov_ent_1.id,
+                evidence=[EvidenceInput(source_id=ov_src.id, locator="ov-kb-1")],
+                scope="user",
+                actor_user_id=uid_a,
+            ).id
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            fut_acq = pool.submit(_run_acq)
+            fut_kb = pool.submit(_run_create_fact)
+            assert fut_acq.result(timeout=10) == 2
+            created_kb_id = fut_kb.result(timeout=10)
+            assert created_kb_id is not None
+    finally:
+        with engine.begin() as conn:
+            conn.execute(
+                text("DELETE FROM knowledge_facts WHERE owner_id IN (:ua, :ub)"),
+                {"ua": uid_a, "ub": uid_b},
+            )
+            conn.execute(
+                text("DELETE FROM knowledge_relations WHERE owner_id IN (:ua, :ub)"),
+                {"ua": uid_a, "ub": uid_b},
+            )
+            conn.execute(
+                text("DELETE FROM knowledge_entities WHERE owner_id IN (:ua, :ub)"),
+                {"ua": uid_a, "ub": uid_b},
+            )
+            conn.execute(
+                text("DELETE FROM knowledge_document_segments WHERE owner_id IN (:ua, :ub)"),
+                {"ua": uid_a, "ub": uid_b},
+            )
+            conn.execute(
+                text("DELETE FROM knowledge_sources WHERE owner_id IN (:ua, :ub)"),
+                {"ua": uid_a, "ub": uid_b},
+            )
+            if sys_src_ids:
+                conn.execute(
+                    text("DELETE FROM knowledge_document_segments WHERE source_id = ANY(:sids)"),
+                    {"sids": sys_src_ids},
+                )
                 conn.execute(
                     text("DELETE FROM knowledge_sources WHERE id = ANY(:sids)"),
                     {"sids": sys_src_ids},
