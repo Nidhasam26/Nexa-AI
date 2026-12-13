@@ -26,6 +26,7 @@ interface ConversationSidebarProps {
   onDeleteConversation: (conversationId: string) => Promise<boolean>;
   onLoadMore: () => void;
   onRetryLoad: () => void;
+  onOpenAgentManager: () => void;
 }
 
 function formatRelativeDate(iso: string | null): string {
@@ -78,6 +79,7 @@ export function ConversationSidebar({
   onDeleteConversation,
   onLoadMore,
   onRetryLoad,
+  onOpenAgentManager,
 }: ConversationSidebarProps) {
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
@@ -327,11 +329,16 @@ export function ConversationSidebar({
                         </button>
 
                         <div className="mt-1.5 flex items-center justify-between gap-2">
-                          <span className="text-[11px] text-slate-500">
+                          <span className="truncate text-[11px] text-slate-500">
                             {formatRelativeDate(
                               conversation.last_message_at ||
                                 conversation.updated_at
                             )}
+                            {conversation.agent
+                              ? ` · ${conversation.agent.name}${conversation.agent.status !== "active" ? ` (${conversation.agent.status})` : ""}`
+                              : conversation.agent_id
+                                ? " · Unavailable agent"
+                                : ""}
                           </span>
 
                           {isConfirmingDelete ? (
@@ -426,6 +433,20 @@ export function ConversationSidebar({
             </button>
           </div>
         )}
+      </div>
+
+      <div className="border-t border-slate-800/80 p-3">
+        <button
+          type="button"
+          data-testid="manage-agents-button"
+          onClick={() => {
+            onOpenAgentManager();
+            onCloseMobile();
+          }}
+          className="flex w-full items-center justify-center gap-2 rounded-xl border border-slate-800 bg-slate-900/80 px-3 py-2 text-xs font-medium text-slate-200 transition hover:border-slate-700 hover:bg-slate-800 hover:text-white"
+        >
+          <span>Manage Agents</span>
+        </button>
       </div>
     </div>
   );

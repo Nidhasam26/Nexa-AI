@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { resolve } from "node:path";
 import { describe, it } from "node:test";
+import ts from "typescript";
 import {
   MAX_PROXY_BODY_BYTES,
   PayloadTooLargeError,
@@ -27,7 +31,25 @@ import {
   parseSseFrame,
 } from "../../src/lib/sseParser.ts";
 import type { AgentExecutionProvenance, AgentResponse } from "../../src/types/agent";
-import type { Conversation, TurnStreamEvent } from "../../src/types/chat";
+import type { Conversation, Message, TurnStreamEvent } from "../../src/types/chat";
+
+function loadTsxModule<T extends Record<string, unknown>>(relativePath: string): T {
+  const fullPath = resolve(process.cwd(), relativePath);
+  const source = readFileSync(fullPath, "utf-8");
+  const { outputText } = ts.transpileModule(source, {
+    compilerOptions: {
+      module: ts.ModuleKind.CommonJS,
+      jsx: ts.JsxEmit.ReactJSX,
+      target: ts.ScriptTarget.ES2022,
+      esModuleInterop: true,
+    },
+  });
+  const mod = { exports: {} as T };
+  const nodeRequire = createRequire(fullPath);
+  const fn = new Function("exports", "module", "require", outputText);
+  fn(mod.exports, mod, nodeRequire);
+  return mod.exports;
+}
 
 function makeStreamReader(chunks: Uint8Array[]): ReadableStreamDefaultReader<Uint8Array> {
   const stream = new ReadableStream<Uint8Array>({
@@ -600,5 +622,250 @@ describe("Phase 3.0c-2a agent proxy routes & type contracts", () => {
     };
     assert.equal(sampleProvenance.agent_scope, "system");
     assert.equal(sampleAgent.is_default, true);
+  });
+});
+
+describe("Phase 3.0c-2b default agent resolution & assistant provenance", () => {
+  const {
+    formatAgentOptionLabel,
+    resolveDefaultAgentId,
+    resolveNewConversationAgentId,
+    resolvePreservedConversationSelection,
+    shouldAwaitAgentLoadOnSubmit,
+    shouldCommitAsyncLoad,
+  } = loadTsxModule<{
+    formatAgentOptionLabel: (
+      agent: Pick<AgentResponse, "name" | "scope" | "is_default" | "status">
+    ) => string;
+    resolveDefaultAgentId: (agents: readonly AgentResponse[]) => string | null;
+    resolveNewConversationAgentId: (options: {
+      draftAgentId: string | null;
+      hasUserSelected: boolean;
+      resolvedAgents: readonly AgentResponse[] | null;
+    }) => string | null;
+    resolvePreservedConversationSelection: (
+      items: readonly { id: string }[],
+      currentId: string | null,
+      preserveNullSelection: boolean
+    ) => string | null;
+    shouldAwaitAgentLoadOnSubmit: (options: {
+      hasUserSelected: boolean;
+      agentsLoaded: boolean;
+      hasInFlightLoad: boolean;
+    }) => boolean;
+    shouldCommitAsyncLoad: (
+      requestSeq: number,
+      currentSeq: number,
+      aborted: boolean
+    ) => boolean;
+  }>("src/components/agents/AgentSelector.tsx");
+
+  const { extractAssistantMetadata } = loadTsxModule<{
+    extractAssistantMetadata: (message: Message) => {
+      provider: string;
+      model: string;
+      agentId?: string;
+      agentSlug?: string;
+      agentVersion?: number;
+      agentScope?: string;
+    } | null;
+  }>("src/components/chat/MessageBubble.tsx");
+
+  it("selects active default system agent and falls back to null when none active", () => {
+    const baseAgent: AgentResponse = {
+      id: "00000000-0000-0000-0000-000000000010",
+      slug: "custom-priv",
+      name: "Custom Priv",
+      description: "",
+      scope: "user",
+      owner_id: "user-1",
+      is_default: false,
+      is_builtin: false,
+      status: "active",
+      version: 1,
+      system_instructions: "Be helpful.",
+      model_override: null,
+      temperature: null,
+      max_output_tokens: null,
+      top_p: null,
+      metadata: {},
+      disabled_at: null,
+      created_at: "2026-01-01T00:00:00Z",
+      updated_at: "2026-01-01T00:00:00Z",
+    };
+
+    const sysDefault: AgentResponse = {
+      ...baseAgent,
+      id: "00000000-0000-0000-0000-000000000001",
+      slug: "general-assistant",
+      name: "General Assistant",
+      scope: "system",
+      owner_id: null,
+      is_default: true,
+      is_builtin: true,
+      status: "active",
+    };
+
+    assert.equal(resolveDefaultAgentId([baseAgent, sysDefault]), sysDefault.id);
+    assert.equal(
+      resolveDefaultAgentId([baseAgent, { ...sysDefault, status: "disabled" }]),
+      null
+    );
+    assert.equal(
+      resolveDefaultAgentId([baseAgent, { ...sysDefault, is_default: false }]),
+      null
+    );
+    assert.equal(formatAgentOptionLabel(sysDefault), "General Assistant (Default)");
+  });
+
+  it("extracts agent provenance from assistant messages while preserving legacy Standard Chat", () => {
+    const boundMessage: Message = {
+      id: "m1",
+      conversation_id: "c1",
+      sender_user_id: null,
+      role: "assistant",
+      content: "Hello",
+      sequence_number: 2,
+      metadata: {
+        provider: "mock",
+        model: "nexa-mock-v1",
+        latency_ms: 14,
+        usage: { total_tokens: 12 },
+        agent_id: "agent-1",
+        agent_slug: "general-assistant",
+        agent_version: 2,
+        agent_scope: "system",
+      },
+      created_at: "2026-01-01T00:00:00Z",
+      updated_at: "2026-01-01T00:00:00Z",
+    };
+
+    const boundMeta = extractAssistantMetadata(boundMessage);
+    assert.ok(boundMeta);
+    assert.equal(boundMeta.provider, "mock");
+    assert.equal(boundMeta.model, "nexa-mock-v1");
+    assert.equal(boundMeta.agentId, "agent-1");
+    assert.equal(boundMeta.agentSlug, "general-assistant");
+    assert.equal(boundMeta.agentVersion, 2);
+    assert.equal(boundMeta.agentScope, "system");
+
+    const legacyMessage: Message = {
+      ...boundMessage,
+      id: "m2",
+      metadata: {
+        provider: "mock",
+        model: "nexa-mock-v1",
+      },
+    };
+    const legacyMeta = extractAssistantMetadata(legacyMessage);
+    assert.ok(legacyMeta);
+    assert.equal(legacyMeta.agentId, undefined);
+    assert.equal(legacyMeta.agentSlug, undefined);
+    assert.equal(legacyMeta.agentVersion, undefined);
+    assert.equal(legacyMeta.agentScope, undefined);
+  });
+
+  it("guards stale async agent loads after logout, user switch, retry, or modal close", () => {
+    assert.equal(shouldCommitAsyncLoad(2, 2, false), true);
+    assert.equal(shouldCommitAsyncLoad(1, 2, false), false);
+    assert.equal(shouldCommitAsyncLoad(2, 2, true), false);
+  });
+
+  it("preserves New Chat null selection when refreshing conversations after agent edits", () => {
+    const convs = [{ id: "conv-1" }, { id: "conv-2" }];
+    // handleAgentsChanged keeps New Chat (null) instead of jumping to conv-1.
+    assert.equal(resolvePreservedConversationSelection(convs, null, true), null);
+    // Initial load still selects first conversation when preserveNullSelection=false.
+    assert.equal(resolvePreservedConversationSelection(convs, null, false), "conv-1");
+    // Existing selected conversation stays selected when still present.
+    assert.equal(resolvePreservedConversationSelection(convs, "conv-2", true), "conv-2");
+    // Deleted selected conversation falls back to first available item.
+    assert.equal(resolvePreservedConversationSelection(convs, "conv-gone", true), "conv-1");
+  });
+
+  it("resolves default agent on early submission while respecting explicit Standard Chat null", () => {
+    const sysDefault: AgentResponse = {
+      id: "00000000-0000-0000-0000-000000000001",
+      slug: "general-assistant",
+      name: "General Assistant",
+      description: "",
+      scope: "system",
+      owner_id: null,
+      is_default: true,
+      is_builtin: true,
+      status: "active",
+      version: 1,
+      system_instructions: "",
+      model_override: null,
+      temperature: null,
+      max_output_tokens: null,
+      top_p: null,
+      metadata: {},
+      disabled_at: null,
+      created_at: "2026-01-01T00:00:00Z",
+      updated_at: "2026-01-01T00:00:00Z",
+    };
+
+    // Early submit before draft state settled resolves active default system agent.
+    assert.equal(
+      resolveNewConversationAgentId({
+        draftAgentId: null,
+        hasUserSelected: false,
+        resolvedAgents: [sysDefault],
+      }),
+      sysDefault.id
+    );
+    // Explicit user selection of Standard Chat (null) is preserved.
+    assert.equal(
+      resolveNewConversationAgentId({
+        draftAgentId: null,
+        hasUserSelected: true,
+        resolvedAgents: [sysDefault],
+      }),
+      null
+    );
+    // Network failure (resolvedAgents=null) falls back cleanly to draftAgentId.
+    assert.equal(
+      resolveNewConversationAgentId({
+        draftAgentId: null,
+        hasUserSelected: false,
+        resolvedAgents: null,
+      }),
+      null
+    );
+
+    // Awaits initial load and manual retry in-flight after earlier failure, unless user explicitly selected.
+    assert.equal(
+      shouldAwaitAgentLoadOnSubmit({
+        hasUserSelected: false,
+        agentsLoaded: false,
+        hasInFlightLoad: true,
+      }),
+      true
+    );
+    assert.equal(
+      shouldAwaitAgentLoadOnSubmit({
+        hasUserSelected: false,
+        agentsLoaded: true,
+        hasInFlightLoad: true,
+      }),
+      true
+    );
+    assert.equal(
+      shouldAwaitAgentLoadOnSubmit({
+        hasUserSelected: false,
+        agentsLoaded: true,
+        hasInFlightLoad: false,
+      }),
+      false
+    );
+    assert.equal(
+      shouldAwaitAgentLoadOnSubmit({
+        hasUserSelected: true,
+        agentsLoaded: true,
+        hasInFlightLoad: true,
+      }),
+      false
+    );
   });
 });

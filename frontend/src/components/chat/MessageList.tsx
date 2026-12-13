@@ -1,10 +1,12 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { AgentSelector } from "@/components/agents/AgentSelector";
 import {
   MessageBubble,
   StreamingDraftBubble,
 } from "@/components/chat/MessageBubble";
+import type { AgentResponse } from "@/types/agent";
 import type { Message, ProviderModelMeta } from "@/types/chat";
 
 export interface TurnErrorBanner {
@@ -42,6 +44,13 @@ interface MessageListProps {
   onRetryLastPrompt?: () => void;
   onRefreshMessages: () => void;
   onSelectStarterPrompt: (prompt: string) => void;
+  agents?: readonly AgentResponse[];
+  agentsLoading?: boolean;
+  agentsError?: string | null;
+  selectedAgentId?: string | null;
+  agentSelectorDisabled?: boolean;
+  onSelectAgent?: (agentId: string | null) => void;
+  onRetryLoadAgents?: () => void;
 }
 
 export function MessageList({
@@ -59,6 +68,13 @@ export function MessageList({
   onRetryLastPrompt,
   onRefreshMessages,
   onSelectStarterPrompt,
+  agents = [],
+  agentsLoading = false,
+  agentsError = null,
+  selectedAgentId = null,
+  agentSelectorDisabled = false,
+  onSelectAgent,
+  onRetryLoadAgents,
 }: MessageListProps) {
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const bottomAnchorRef = useRef<HTMLDivElement | null>(null);
@@ -128,6 +144,39 @@ export function MessageList({
                 Messages stream live over Server-Sent Events and persist to your
                 private PostgreSQL conversation history.
               </p>
+
+              {onSelectAgent && (
+                <div className="mt-5 w-full max-w-md rounded-2xl border border-slate-800/90 bg-slate-900/60 p-3.5 text-left">
+                  <label
+                    htmlFor="new-chat-agent-selector"
+                    className="block text-[11px] font-semibold uppercase tracking-wider text-slate-400"
+                  >
+                    Conversation Agent
+                  </label>
+                  <div className="mt-1.5">
+                    <AgentSelector
+                      id="new-chat-agent-selector"
+                      dataTestId="new-chat-agent-selector"
+                      ariaLabel="Select agent for new conversation"
+                      agents={agents}
+                      selectedAgentId={selectedAgentId}
+                      disabled={agentSelectorDisabled}
+                      loading={agentsLoading}
+                      error={agentsError}
+                      onChange={onSelectAgent}
+                      onRetryLoad={onRetryLoadAgents}
+                    />
+                  </div>
+                  <p className="mt-1.5 text-xs text-slate-400">
+                    {selectedAgentId === null
+                      ? "Standard Chat mode sends turns without an agent binding."
+                      : agents.find((a) => a.id === selectedAgentId)
+                          ?.description ||
+                        "Bound agent instructions and policy apply to this conversation."}
+                  </p>
+                </div>
+              )}
+
               <div className="mt-6 grid w-full max-w-2xl gap-2.5 sm:grid-cols-3">
                 {STARTER_PROMPTS.map((prompt) => (
                   <button

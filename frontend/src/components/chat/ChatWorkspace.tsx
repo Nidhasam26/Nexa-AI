@@ -1,6 +1,14 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  resolveDefaultAgentId,
+  resolveNewConversationAgentId,
+  resolvePreservedConversationSelection,
+  shouldAwaitAgentLoadOnSubmit,
+  shouldCommitAsyncLoad,
+} from "@/components/agents/AgentSelector";
+import { PrivateAgentManager } from "@/components/agents/PrivateAgentManager";
 import { AuthForm } from "@/components/auth/AuthForm";
 import { ConversationHeader } from "@/components/chat/ConversationHeader";
 import { ConversationSidebar } from "@/components/chat/ConversationSidebar";
@@ -12,18 +20,22 @@ import {
   type TurnErrorBanner,
 } from "@/components/chat/MessageList";
 import { useAuth } from "@/context/AuthProvider";
+import { listAgents } from "@/lib/agentApi";
 import { ApiHttpError } from "@/lib/api";
 import {
   archiveConversation,
   cancelConversationTurn,
   createConversation,
   deleteConversation,
+  getConversation,
   listConversationMessages,
   listConversations,
   unarchiveConversation,
+  updateConversationAgent,
   updateConversationTitle,
 } from "@/lib/chatApi";
 import { streamConversationTurn } from "@/lib/sseClient";
+import type { AgentResponse } from "@/types/agent";
 import type {
   Conversation,
   ListableConversationStatus,
@@ -32,6 +44,8 @@ import type {
 } from "@/types/chat";
 
 const CONVERSATION_PAGE_SIZE = 30;
+const AGENT_PAGE_SIZE = 100;
+const AGENT_MAX_PAGES = 10;
 const MESSAGE_PAGE_SIZE = 100;
 const DEFAULT_TITLE = "New conversation";
 
@@ -105,6 +119,22 @@ export function ChatWorkspace() {
   );
   const [unarchiving, setUnarchiving] = useState(false);
 
+  // Agent selection & private agent management state
+  const [agents, setAgents] = useState<AgentResponse[]>([]);
+  const [agentsLoading, setAgentsLoading] = useState(false);
+  const [agentsError, setAgentsError] = useState<string | null>(null);
+  const [draftAgentId, setDraftAgentId] = useState<string | null>(null);
+  const [updatingAgent, setUpdatingAgent] = useState(false);
+  const [agentManagerOpen, setAgentManagerOpen] = useState(false);
+  const hasUserSelectedDraftAgentRef = useRef(false);
+  const draftAgentIdRef = useRef<string | null>(null);
+  const agentsLoadedRef = useRef(false);
+  const agentLoadSeqRef = useRef(0);
+  const agentLoadAbortRef = useRef<AbortController | null>(null);
+  const activeAgentLoadPromiseRef = useRef<Promise<AgentResponse[] | null> | null>(
+    null
+  );
+
   // Refs for cancellation & async safety
   const selectedConversationIdRef = useRef<string | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
@@ -159,15 +189,26 @@ export function ChatWorkspace() {
     [clearStopFallbackTimer]
   );
 
-  // Cleanup active stream on unmount
+  // Cleanup active stream and in-flight agent load on unmount
   useEffect(() => {
     return () => {
       abortActiveStreamImmediately(true);
+      agentLoadSeqRef.current += 1;
+      agentLoadAbortRef.current?.abort();
+      agentLoadAbortRef.current = null;
+      activeAgentLoadPromiseRef.current = null;
     };
   }, [abortActiveStreamImmediately]);
 
   // Reset workspace state cleanly on logout or user switch
   useEffect(() => {
+    agentLoadSeqRef.current += 1;
+    agentLoadAbortRef.current?.abort();
+    agentLoadAbortRef.current = null;
+    activeAgentLoadPromiseRef.current = null;
+    agentsLoadedRef.current = false;
+    hasUserSelectedDraftAgentRef.current = false;
+
     if (authStatus !== "authenticated") {
       selectConversationId(null);
       abortActiveStreamImmediately(false);
@@ -179,8 +220,92 @@ export function ChatWorkspace() {
       setTurnError(null);
       setMutationError(null);
       setComposerText("");
+      setAgents([]);
+      setAgentsLoading(false);
+      setAgentsError(null);
+      setDraftAgentId(null);
+      draftAgentIdRef.current = null;
+      setUpdatingAgent(false);
+      setAgentManagerOpen(false);
+    } else {
+      setAgents([]);
+      setAgentsError(null);
+      setDraftAgentId(null);
+      draftAgentIdRef.current = null;
     }
   }, [authStatus, user?.id, abortActiveStreamImmediately, selectConversationId]);
+
+  const loadActiveAgents = useCallback(async (): Promise<AgentResponse[] | null> => {
+    const seq = ++agentLoadSeqRef.current;
+    agentLoadAbortRef.current?.abort();
+    const controller = new AbortController();
+    agentLoadAbortRef.current = controller;
+
+    setAgentsLoading(true);
+    setAgentsError(null);
+
+    const run = (async (): Promise<AgentResponse[] | null> => {
+      try {
+        const collected: AgentResponse[] = [];
+        let offset = 0;
+        for (let pageIndex = 0; pageIndex < AGENT_MAX_PAGES; pageIndex += 1) {
+          const page = await listAgents(
+            {
+              status: "active",
+              limit: AGENT_PAGE_SIZE,
+              offset,
+            },
+            controller.signal
+          );
+          if (!shouldCommitAsyncLoad(seq, agentLoadSeqRef.current, controller.signal.aborted)) {
+            return null;
+          }
+          collected.push(...page.items);
+          if (!page.has_more || page.items.length === 0) {
+            break;
+          }
+          offset += page.items.length;
+        }
+        if (!shouldCommitAsyncLoad(seq, agentLoadSeqRef.current, controller.signal.aborted)) {
+          return null;
+        }
+        agentsLoadedRef.current = true;
+        setAgents(collected);
+        setDraftAgentId((prev) => {
+          const nextId =
+            hasUserSelectedDraftAgentRef.current &&
+            (prev === null || collected.some((agent) => agent.id === prev))
+              ? prev
+              : resolveDefaultAgentId(collected);
+          if (nextId !== prev) {
+            hasUserSelectedDraftAgentRef.current = false;
+          }
+          draftAgentIdRef.current = nextId;
+          return nextId;
+        });
+        return collected;
+      } catch (error) {
+        if (!shouldCommitAsyncLoad(seq, agentLoadSeqRef.current, controller.signal.aborted)) {
+          return null;
+        }
+        agentsLoadedRef.current = true;
+        const message =
+          error instanceof ApiHttpError
+            ? error.message
+            : "Unable to load available agents.";
+        setAgentsError(message);
+        return null;
+      } finally {
+        if (seq === agentLoadSeqRef.current) {
+          setAgentsLoading(false);
+          activeAgentLoadPromiseRef.current = null;
+        }
+      }
+    })();
+
+    activeAgentLoadPromiseRef.current = run;
+    return run;
+  }, []);
 
   const loadMessagesForConversation = useCallback(
     async (
@@ -253,7 +378,11 @@ export function ChatWorkspace() {
   );
 
   const loadConversations = useCallback(
-    async (filter: ListableConversationStatus, append = false) => {
+    async (
+      filter: ListableConversationStatus,
+      append = false,
+      preserveNullSelection = false
+    ) => {
       if (append) {
         setConversationsLoadingMore(true);
       } else {
@@ -274,11 +403,11 @@ export function ChatWorkspace() {
         setConversationsHasMore(page.has_more);
 
         if (!append) {
-          const currentId = selectedConversationIdRef.current;
-          const nextId =
-            currentId && page.items.some((c) => c.id === currentId)
-              ? currentId
-              : (page.items[0]?.id ?? null);
+          const nextId = resolvePreservedConversationSelection(
+            page.items,
+            selectedConversationIdRef.current,
+            preserveNullSelection
+          );
           selectConversationId(nextId);
         }
       } catch (error) {
@@ -295,7 +424,7 @@ export function ChatWorkspace() {
     [conversations.length, selectConversationId]
   );
 
-  // Initial conversation load when authenticated or filter changes
+  // Initial conversation & agent load when authenticated or filter changes
   useEffect(() => {
     if (authStatus !== "authenticated") {
       return;
@@ -303,6 +432,13 @@ export function ChatWorkspace() {
     void loadConversations(statusFilter, false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [authStatus, statusFilter]);
+
+  useEffect(() => {
+    if (authStatus !== "authenticated") {
+      return;
+    }
+    void loadActiveAgents();
+  }, [authStatus, user?.id, loadActiveAgents]);
 
   // Load messages whenever selectedConversationId changes (unless we just created it for an active stream)
   const skipNextMessageLoadForIdRef = useRef<string | null>(null);
@@ -366,6 +502,10 @@ export function ChatWorkspace() {
     setCancelledNotice(null);
     setMutationError(null);
     setComposerText("");
+    hasUserSelectedDraftAgentRef.current = false;
+    const defaultId = resolveDefaultAgentId(agents);
+    draftAgentIdRef.current = defaultId;
+    setDraftAgentId(defaultId);
   };
 
   const formatMutationError = (error: unknown, fallback: string): string => {
@@ -487,6 +627,64 @@ export function ChatWorkspace() {
     }
   };
 
+  const handleChangeConversationAgent = useCallback(
+    async (
+      conversationId: string,
+      nextAgentId: string | null
+    ): Promise<boolean> => {
+      if (streamingConvIdRef.current !== null || isSubmitting) {
+        setMutationError(
+          "Cannot change agent while a turn is active for this conversation."
+        );
+        return false;
+      }
+      setMutationError(null);
+      setUpdatingAgent(true);
+      try {
+        const updated = await updateConversationAgent(conversationId, {
+          agent_id: nextAgentId,
+        });
+        setConversations((prev) =>
+          prev.map((item) => (item.id === updated.id ? updated : item))
+        );
+        return true;
+      } catch (error) {
+        setMutationError(
+          formatMutationError(
+            error,
+            "Unable to update conversation agent. Please try again."
+          )
+        );
+        if (
+          error instanceof ApiHttpError &&
+          (error.status === 404 || error.status === 409)
+        ) {
+          void loadActiveAgents();
+          void getConversation(conversationId)
+            .then((fresh) => {
+              setConversations((prev) =>
+                prev.map((item) => (item.id === fresh.id ? fresh : item))
+              );
+            })
+            .catch(() => undefined);
+        }
+        return false;
+      } finally {
+        setUpdatingAgent(false);
+      }
+    },
+    [isSubmitting, loadActiveAgents]
+  );
+
+  const handleAgentsChanged = useCallback(async () => {
+    await loadActiveAgents();
+    await loadConversations(statusFilter, false, true);
+  }, [loadActiveAgents, loadConversations, statusFilter]);
+
+  const handleCloseAgentManager = useCallback(() => {
+    setAgentManagerOpen(false);
+  }, []);
+
   const sendPrompt = useCallback(
     async (rawPrompt: string) => {
       const trimmed = rawPrompt.trim();
@@ -504,9 +702,27 @@ export function ChatWorkspace() {
 
       try {
         if (!targetConversation) {
+          let effectiveAgentId = draftAgentIdRef.current;
+          if (
+            shouldAwaitAgentLoadOnSubmit({
+              hasUserSelected: hasUserSelectedDraftAgentRef.current,
+              agentsLoaded: agentsLoadedRef.current,
+              hasInFlightLoad: activeAgentLoadPromiseRef.current !== null,
+            })
+          ) {
+            const pendingLoad =
+              activeAgentLoadPromiseRef.current ?? loadActiveAgents();
+            const resolvedAgents = await pendingLoad;
+            effectiveAgentId = resolveNewConversationAgentId({
+              draftAgentId: draftAgentIdRef.current,
+              hasUserSelected: hasUserSelectedDraftAgentRef.current,
+              resolvedAgents,
+            });
+          }
           const derivedTitle = deriveTitleFromPrompt(rawPrompt);
           targetConversation = await createConversation({
             title: derivedTitle,
+            agent_id: effectiveAgentId,
           });
           skipNextMessageLoadForIdRef.current = targetConversation.id;
           setConversations((prev) => [targetConversation!, ...prev]);
@@ -523,10 +739,19 @@ export function ChatWorkspace() {
           error instanceof ApiHttpError
             ? error.message
             : "Could not create a new conversation.";
+        if (
+          error instanceof ApiHttpError &&
+          (error.status === 404 || error.code === "agent_unavailable")
+        ) {
+          void loadActiveAgents();
+        }
         setTurnError({
           message: msg,
           code: error instanceof ApiHttpError ? error.code : undefined,
-          retryable: true,
+          retryable: !(
+            error instanceof ApiHttpError &&
+            (error.status === 404 || error.code === "agent_unavailable")
+          ),
           requestId:
             error instanceof ApiHttpError ? error.requestId : undefined,
           userMessagePreserved: false,
@@ -772,6 +997,16 @@ export function ChatWorkspace() {
             error.message.toLowerCase().includes("not configured")
               ? "AI inference provider is not configured on the backend (NEXA_INFERENCE_PROVIDER=none)."
               : error.message;
+          if (error.status === 404 || error.code === "agent_unavailable") {
+            void loadActiveAgents();
+            void getConversation(conversationId)
+              .then((fresh) => {
+                setConversations((prev) =>
+                  prev.map((item) => (item.id === fresh.id ? fresh : item))
+                );
+              })
+              .catch(() => undefined);
+          }
           setTurnError({
             message: friendlyMessage,
             code: error.code,
@@ -817,6 +1052,7 @@ export function ChatWorkspace() {
       user?.id,
       activeProviderModel,
       clearStopFallbackTimer,
+      loadActiveAgents,
       loadMessagesForConversation,
       selectConversationId,
     ]
@@ -890,6 +1126,7 @@ export function ChatWorkspace() {
         onDeleteConversation={handleDeleteConversation}
         onLoadMore={() => void loadConversations(statusFilter, true)}
         onRetryLoad={() => void loadConversations(statusFilter, false)}
+        onOpenAgentManager={() => setAgentManagerOpen(true)}
       />
 
       <section
@@ -900,8 +1137,14 @@ export function ChatWorkspace() {
           conversation={selectedConversation}
           providerModel={activeProviderModel}
           isStreaming={streamingConversationId !== null}
+          agents={agents}
+          agentsLoading={agentsLoading}
+          agentsError={agentsError}
+          updatingAgent={updatingAgent}
           onOpenMobileSidebar={() => setMobileSidebarOpen(true)}
           onRename={handleRenameConversation}
+          onChangeAgent={handleChangeConversationAgent}
+          onRetryLoadAgents={() => void loadActiveAgents()}
         />
 
         {mutationError && (
@@ -952,6 +1195,17 @@ export function ChatWorkspace() {
               void sendPrompt(prompt);
             }
           }}
+          agents={agents}
+          agentsLoading={agentsLoading}
+          agentsError={agentsError}
+          selectedAgentId={draftAgentId}
+          agentSelectorDisabled={isSubmitting}
+          onSelectAgent={(nextId) => {
+            hasUserSelectedDraftAgentRef.current = true;
+            draftAgentIdRef.current = nextId;
+            setDraftAgentId(nextId);
+          }}
+          onRetryLoadAgents={() => void loadActiveAgents()}
         />
 
         <MessageComposer
@@ -971,6 +1225,12 @@ export function ChatWorkspace() {
           }}
         />
       </section>
+
+      <PrivateAgentManager
+        open={agentManagerOpen}
+        onClose={handleCloseAgentManager}
+        onAgentsChanged={handleAgentsChanged}
+      />
     </div>
   );
 }

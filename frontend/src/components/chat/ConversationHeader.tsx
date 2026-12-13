@@ -1,22 +1,42 @@
 "use client";
 
 import { FormEvent, useEffect, useState } from "react";
+import {
+  AgentSelector,
+  resolveDefaultAgentId,
+} from "@/components/agents/AgentSelector";
+import type { AgentResponse } from "@/types/agent";
 import type { Conversation, ProviderModelMeta } from "@/types/chat";
 
 interface ConversationHeaderProps {
   conversation: Conversation | null;
   providerModel: ProviderModelMeta | null;
   isStreaming: boolean;
+  agents: readonly AgentResponse[];
+  agentsLoading: boolean;
+  agentsError: string | null;
+  updatingAgent: boolean;
   onOpenMobileSidebar: () => void;
   onRename: (conversationId: string, nextTitle: string) => Promise<boolean>;
+  onChangeAgent: (
+    conversationId: string,
+    nextAgentId: string | null
+  ) => Promise<boolean>;
+  onRetryLoadAgents: () => void;
 }
 
 export function ConversationHeader({
   conversation,
   providerModel,
   isStreaming,
+  agents,
+  agentsLoading,
+  agentsError,
+  updatingAgent,
   onOpenMobileSidebar,
   onRename,
+  onChangeAgent,
+  onRetryLoadAgents,
 }: ConversationHeaderProps) {
   const [editing, setEditing] = useState(false);
   const [draftTitle, setDraftTitle] = useState("");
@@ -58,8 +78,18 @@ export function ConversationHeader({
     }
   };
 
+  const defaultActiveAgentId = resolveDefaultAgentId(agents);
+  const boundStatus = conversation?.agent?.status;
+  const hasUnavailableAgent = Boolean(
+    conversation?.agent_id &&
+      (boundStatus === "disabled" ||
+        boundStatus === "deleted" ||
+        !conversation.agent)
+  );
+
   return (
-    <div className="flex min-h-14 shrink-0 items-center justify-between gap-3 border-b border-slate-800/80 bg-slate-950/80 px-4 py-2.5 sm:px-6">
+    <div className="shrink-0 border-b border-slate-800/80 bg-slate-950/80">
+      <div className="flex min-h-14 flex-wrap items-center justify-between gap-2.5 px-4 py-2.5 sm:px-6">
       <div className="flex min-w-0 items-center gap-2.5">
         <button
           type="button"
@@ -149,7 +179,26 @@ export function ConversationHeader({
         )}
       </div>
 
-      <div className="flex shrink-0 items-center gap-2">
+      <div className="flex flex-wrap items-center gap-2">
+        {conversation && (
+          <AgentSelector
+            compact
+            dataTestId="conversation-agent-selector"
+            ariaLabel="Bound conversation agent"
+            agents={agents}
+            selectedAgentId={conversation.agent_id ?? null}
+            boundAgentSummary={conversation.agent ?? null}
+            disabled={
+              isStreaming || updatingAgent || conversation.status === "archived"
+            }
+            loading={agentsLoading}
+            error={agentsError}
+            onChange={(nextAgentId) => {
+              void onChangeAgent(conversation.id, nextAgentId);
+            }}
+            onRetryLoad={onRetryLoadAgents}
+          />
+        )}
         {isStreaming && (
           <span className="hidden items-center gap-1.5 rounded-full border border-sky-500/35 bg-sky-500/15 px-2.5 py-1 text-[11px] font-medium text-sky-300 sm:inline-flex">
             <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-sky-400" />
@@ -173,6 +222,48 @@ export function ConversationHeader({
             : "Server-managed model"}
         </span>
       </div>
+      </div>
+
+      {hasUnavailableAgent && conversation && (
+        <div
+          role="status"
+          data-testid="unavailable-agent-banner"
+          className="flex flex-wrap items-center justify-between gap-2 border-t border-amber-500/25 bg-amber-950/25 px-4 py-2 text-xs text-amber-200 sm:px-6"
+        >
+          <span>
+            Bound agent{" "}
+            <strong className="font-semibold">
+              {conversation.agent?.name ?? conversation.agent_id}
+            </strong>{" "}
+            is {conversation.agent?.status ?? "unavailable"}. Switch agents or
+            use Standard Chat to continue.
+          </span>
+          {conversation.status === "active" && !isStreaming && (
+            <div className="flex flex-wrap items-center gap-2">
+              {defaultActiveAgentId && (
+                <button
+                  type="button"
+                  disabled={updatingAgent}
+                  onClick={() =>
+                    void onChangeAgent(conversation.id, defaultActiveAgentId)
+                  }
+                  className="rounded-md bg-amber-400/90 px-2.5 py-1 text-[11px] font-semibold text-slate-950 transition hover:bg-amber-300 disabled:opacity-50"
+                >
+                  Use Default Agent
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={updatingAgent}
+                onClick={() => void onChangeAgent(conversation.id, null)}
+                className="rounded-md border border-amber-400/40 bg-amber-950/40 px-2.5 py-1 text-[11px] font-medium text-amber-100 transition hover:bg-amber-900/50 disabled:opacity-50"
+              >
+                Switch to Standard Chat
+              </button>
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 }

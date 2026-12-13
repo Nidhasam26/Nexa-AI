@@ -1,6 +1,7 @@
 "use client";
 
 import { Fragment, useState } from "react";
+import type { AgentScope } from "@/types/agent";
 import type { Message, ProviderModelMeta } from "@/types/chat";
 
 type ContentSegment =
@@ -118,9 +119,18 @@ function SafeMessageBody({ content }: { content: string }) {
   );
 }
 
+export interface ExtractedAssistantMetadata extends ProviderModelMeta {
+  latencyMs?: number;
+  totalTokens?: number;
+  agentId?: string;
+  agentSlug?: string;
+  agentVersion?: number;
+  agentScope?: AgentScope;
+}
+
 export function extractAssistantMetadata(
   message: Message
-): (ProviderModelMeta & { latencyMs?: number; totalTokens?: number }) | null {
+): ExtractedAssistantMetadata | null {
   const meta = message.metadata;
   if (!meta || typeof meta !== "object") {
     return null;
@@ -147,7 +157,34 @@ export function extractAssistantMetadata(
       ? usage.total_tokens
       : undefined;
 
-  return { provider, model, latencyMs, totalTokens };
+  const agentId =
+    typeof meta.agent_id === "string" && meta.agent_id.trim()
+      ? meta.agent_id.trim()
+      : undefined;
+  const agentSlug =
+    typeof meta.agent_slug === "string" && meta.agent_slug.trim()
+      ? meta.agent_slug.trim()
+      : undefined;
+  const agentVersion =
+    typeof meta.agent_version === "number" &&
+    Number.isInteger(meta.agent_version)
+      ? meta.agent_version
+      : undefined;
+  const agentScope: AgentScope | undefined =
+    meta.agent_scope === "system" || meta.agent_scope === "user"
+      ? meta.agent_scope
+      : undefined;
+
+  return {
+    provider,
+    model,
+    latencyMs,
+    totalTokens,
+    agentId,
+    agentSlug,
+    agentVersion,
+    agentScope,
+  };
 }
 
 function formatMessageTime(iso: string): string {
@@ -228,6 +265,17 @@ export function MessageBubble({
           {assistantMeta && (
             <span className="font-mono text-slate-400">
               {assistantMeta.provider} · {assistantMeta.model}
+            </span>
+          )}
+          {assistantMeta?.agentSlug && (
+            <span
+              data-testid="message-agent-provenance"
+              className="rounded border border-sky-500/25 bg-sky-500/10 px-1.5 py-0.5 font-mono text-[10px] text-sky-300"
+            >
+              agent:{assistantMeta.agentSlug}
+              {assistantMeta.agentVersion !== undefined
+                ? ` v${assistantMeta.agentVersion}`
+                : ""}
             </span>
           )}
           {assistantMeta?.latencyMs !== undefined && (
