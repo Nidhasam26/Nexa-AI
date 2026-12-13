@@ -1,4 +1,65 @@
-import { expect, test, type Page } from "@playwright/test";
+import {
+  expect,
+  test,
+  type APIRequestContext,
+  type Page,
+} from "@playwright/test";
+
+const STANDARD_CHAT_VALUE = "__standard_chat__";
+
+async function loginForApiToken(
+  request: APIRequestContext,
+  email: string,
+  password: string
+): Promise<string> {
+  const loginResp = await request.post("/api/v1/auth/login", {
+    data: { email, password },
+  });
+  expect(loginResp.status()).toBe(200);
+  const json = (await loginResp.json()) as { access_token: string };
+  return json.access_token;
+}
+
+async function cleanupUserResources(
+  request: APIRequestContext,
+  email: string,
+  password: string
+): Promise<void> {
+  try {
+    const token = await loginForApiToken(request, email, password);
+    const headers = { Authorization: `Bearer ${token}` };
+
+    for (const status of ["active", "archived"] as const) {
+      const convResp = await request.get(
+        `/api/v1/conversations?status=${status}&limit=200`,
+        { headers }
+      );
+      if (convResp.ok()) {
+        const convPage = (await convResp.json()) as {
+          items: Array<{ id: string }>;
+        };
+        for (const conv of convPage.items) {
+          await request.delete(`/api/v1/conversations/${conv.id}`, { headers });
+        }
+      }
+    }
+
+    const agentsResp = await request.get(
+      "/api/v1/agents?scope=user&limit=200",
+      { headers }
+    );
+    if (agentsResp.ok()) {
+      const agentsPage = (await agentsResp.json()) as {
+        items: Array<{ id: string }>;
+      };
+      for (const agent of agentsPage.items) {
+        await request.delete(`/api/v1/agents/${agent.id}`, { headers });
+      }
+    }
+  } catch {
+    // Ignore cleanup errors if user registration never completed.
+  }
+}
 
 function uniqueEmail(prefix: string): string {
   const suffix = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
@@ -308,5 +369,591 @@ test.describe("Phase 3.0c-2c-1 Private-Agent Management E2E", () => {
     await expect(loadMoreBtn).not.toBeVisible();
 
     await page.unroute("**/api/v1/agents?scope=user*");
+  });
+});
+
+test.describe("Phase 3.0c-2c-2 Conversation Selection, Agent Binding & Execution E2E", () => {
+  test("creates conversations with default General Assistant, private agent, and Standard Chat (agent_id=null) and persists across reload", async ({
+    page,
+    request,
+  }) => {
+    test.setTimeout(60_000);
+    const email = uniqueEmail("phase30c2c2_sel");
+    const password = "Phase30c2c2-Select-Password-2026!";
+
+    try {
+      await registerWorkspaceUser(page, "Selection Tester", email, password);
+      const token = await loginForApiToken(request, email, password);
+      const authHeaders = { Authorization: `Bearer ${token}` };
+
+      const sysResp = await request.get("/api/v1/agents?scope=system", {
+        headers: authHeaders,
+      });
+      expect(sysResp.status()).toBe(200);
+      const sysPage = (await sysResp.json()) as {
+        items: Array<{ id: string; slug: string; is_default: boolean }>;
+      };
+      const generalAssistant = sysPage.items.find(
+        (a) => a.slug === "general-assistant" && a.is_default
+      );
+      expect(generalAssistant).toBeTruthy();
+
+      // Create a private agent via API, then reload so ChatWorkspace fetches it cleanly.
+      const createPrivResp = await request.post("/api/v1/agents", {
+        headers: authHeaders,
+        data: {
+          slug: "doc-writer",
+          name: "Doc Writer",
+          description: "Writes crisp technical docs.",
+          system_instructions: "Be structured and accurate.",
+        },
+      });
+      expect(createPrivResp.status()).toBe(201);
+      const docWriter = (await createPrivResp.json()) as {
+        id: string;
+        slug: string;
+      };
+
+      await page.reload();
+      const newSelector = page.getByTestId("new-chat-agent-selector");
+      await expect(newSelector).toHaveValue(generalAssistant!.id, {
+        timeout: 15_000,
+      });
+
+      // 1. Default General Assistant conversation creation + provenance + reload persistence.
+      let createPayload1: Record<string, unknown> | null = null;
+      const createReq1Promise = page.waitForRequest(
+        (req) =>
+          req.url().endsWith("/api/v1/conversations") && req.method() === "POST"
+      );
+      const prompt1 = "Hello default general assistant";
+      await page.getByLabel("Message Nexa-AI").fill(prompt1);
+      await page.getByRole("button", { name: "Send message" }).click();
+
+      const createReq1 = await createReq1Promise;
+      createPayload1 = createReq1.postDataJSON() as Record<string, unknown>;
+      expect(createPayload1.agent_id).toBe(generalAssistant!.id);
+
+      await expect(
+        page.getByTestId("message-bubble-assistant").last()
+      ).toContainText(`[mock:nexa-mock-v1:turn=1] ${prompt1}`);
+      await expect(
+        page.getByTestId("message-agent-provenance").last()
+      ).toContainText("agent:general-assistant v1");
+
+      await page.reload();
+      await expect(page.getByTestId("conversation-agent-selector")).toHaveValue(
+        generalAssistant!.id,
+        { timeout: 15_000 }
+      );
+      await expect(
+        page.getByTestId("message-agent-provenance").last()
+      ).toContainText("agent:general-assistant v1");
+
+      // 2. Custom private agent conversation creation + provenance + reload persistence.
+      await page.getByRole("button", { name: "New chat" }).click();
+      await expect(newSelector).toHaveValue(generalAssistant!.id);
+      await newSelector.selectOption(docWriter.id);
+      await expect(newSelector).toHaveValue(docWriter.id);
+
+      const createReq2Promise = page.waitForRequest(
+        (req) =>
+          req.url().endsWith("/api/v1/conversations") && req.method() === "POST"
+      );
+      const prompt2 = "Draft docs with private agent";
+      await page.getByLabel("Message Nexa-AI").fill(prompt2);
+      await page.getByRole("button", { name: "Send message" }).click();
+
+      const createReq2 = await createReq2Promise;
+      expect(
+        (createReq2.postDataJSON() as Record<string, unknown>).agent_id
+      ).toBe(docWriter.id);
+
+      await expect(
+        page.getByTestId("message-bubble-assistant").last()
+      ).toContainText(`[mock:nexa-mock-v1:turn=1] ${prompt2}`);
+      await expect(
+        page.getByTestId("message-agent-provenance").last()
+      ).toContainText("agent:doc-writer v1");
+
+      await page.reload();
+      await expect(page.getByTestId("conversation-agent-selector")).toHaveValue(
+        docWriter.id,
+        { timeout: 15_000 }
+      );
+      await expect(
+        page.getByTestId("message-agent-provenance").last()
+      ).toContainText("agent:doc-writer v1");
+
+      // 3. Standard Chat (agent_id: null) creation + zero provenance chip + reload persistence.
+      await page.getByRole("button", { name: "New chat" }).click();
+      await newSelector.selectOption(STANDARD_CHAT_VALUE);
+      await expect(newSelector).toHaveValue(STANDARD_CHAT_VALUE);
+
+      const createReq3Promise = page.waitForRequest(
+        (req) =>
+          req.url().endsWith("/api/v1/conversations") && req.method() === "POST"
+      );
+      const prompt3 = "Plain standard chat prompt";
+      await page.getByLabel("Message Nexa-AI").fill(prompt3);
+      await page.getByRole("button", { name: "Send message" }).click();
+
+      const createReq3 = await createReq3Promise;
+      expect(
+        (createReq3.postDataJSON() as Record<string, unknown>).agent_id
+      ).toBeNull();
+
+      const stdBubble = page.getByTestId("message-bubble-assistant").last();
+      await expect(stdBubble).toContainText(
+        `[mock:nexa-mock-v1:turn=1] ${prompt3}`
+      );
+      await expect(
+        stdBubble.getByTestId("message-agent-provenance")
+      ).toHaveCount(0);
+
+      await page.reload();
+      await expect(page.getByTestId("conversation-agent-selector")).toHaveValue(
+        STANDARD_CHAT_VALUE,
+        { timeout: 15_000 }
+      );
+      await expect(
+        page
+          .getByTestId("message-bubble-assistant")
+          .last()
+          .getByTestId("message-agent-provenance")
+      ).toHaveCount(0);
+    } finally {
+      await cleanupUserResources(request, email, password);
+    }
+  });
+
+  test("switches existing conversation agent, persists across reload, and preserves selection on 404/409 PATCH failures", async ({
+    page,
+    request,
+  }) => {
+    test.setTimeout(60_000);
+    const email = uniqueEmail("phase30c2c2_bind");
+    const password = "Phase30c2c2-Bind-Password-2026!";
+
+    try {
+      await registerWorkspaceUser(page, "Binding Tester", email, password);
+      const token = await loginForApiToken(request, email, password);
+      const authHeaders = { Authorization: `Bearer ${token}` };
+
+      const createPrivResp = await request.post("/api/v1/agents", {
+        headers: authHeaders,
+        data: {
+          slug: "refactor-helper",
+          name: "Refactor Helper",
+          system_instructions: "Suggest clean refactors.",
+        },
+      });
+      expect(createPrivResp.status()).toBe(201);
+      const refactorHelper = (await createPrivResp.json()) as { id: string };
+
+      await page.reload();
+      await expect(page.getByTestId("new-chat-agent-selector")).toBeVisible({
+        timeout: 15_000,
+      });
+
+      // Create an initial conversation (starts on default General Assistant).
+      const prompt = "Initial conversation for binding";
+      const convCreatedPromise = page.waitForResponse(
+        (res) =>
+          res.url().endsWith("/api/v1/conversations") &&
+          res.request().method() === "POST"
+      );
+      await page.getByLabel("Message Nexa-AI").fill(prompt);
+      await page.getByRole("button", { name: "Send message" }).click();
+      const convCreatedRes = await convCreatedPromise;
+      expect(convCreatedRes.status()).toBe(201);
+      const createdConv = (await convCreatedRes.json()) as { id: string };
+      await expect(
+        page.getByTestId("message-bubble-assistant").last()
+      ).toContainText(prompt);
+
+      const headerSelector = page.getByTestId("conversation-agent-selector");
+
+      // Switch to private agent via real PATCH /api/v1/conversations/{id}/agent.
+      const patchToPrivPromise = page.waitForResponse(
+        (res) =>
+          res.url().endsWith(`/api/v1/conversations/${createdConv.id}/agent`) &&
+          res.request().method() === "PATCH"
+      );
+      await headerSelector.selectOption(refactorHelper.id);
+      const patchToPrivRes = await patchToPrivPromise;
+      expect(patchToPrivRes.status()).toBe(200);
+      expect(
+        (patchToPrivRes.request().postDataJSON() as Record<string, unknown>)
+          .agent_id
+      ).toBe(refactorHelper.id);
+      await expect(headerSelector).toHaveValue(refactorHelper.id);
+
+      await page.reload();
+      await expect(headerSelector).toHaveValue(refactorHelper.id, {
+        timeout: 15_000,
+      });
+
+      // Switch to Standard Chat (agent_id: null) via real PATCH.
+      const patchToStdPromise = page.waitForResponse(
+        (res) =>
+          res.url().endsWith(`/api/v1/conversations/${createdConv.id}/agent`) &&
+          res.request().method() === "PATCH"
+      );
+      await headerSelector.selectOption(STANDARD_CHAT_VALUE);
+      const patchToStdRes = await patchToStdPromise;
+      expect(patchToStdRes.status()).toBe(200);
+      expect(
+        (patchToStdRes.request().postDataJSON() as Record<string, unknown>)
+          .agent_id
+      ).toBeNull();
+      await expect(headerSelector).toHaveValue(STANDARD_CHAT_VALUE);
+
+      await page.reload();
+      await expect(headerSelector).toHaveValue(STANDARD_CHAT_VALUE, {
+        timeout: 15_000,
+      });
+
+      // Simulate 404 and 409 PATCH failures -> verify selection & backend binding stay null.
+      for (const errCase of [
+        {
+          status: 404,
+          code: "not_found",
+          message: "Agent was not found.",
+        },
+        {
+          status: 409,
+          code: "active_turn_in_progress",
+          message: "Cannot change agent while a turn is active.",
+        },
+      ]) {
+        await page.route(
+          `**/api/v1/conversations/${createdConv.id}/agent`,
+          async (route) => {
+            if (route.request().method() === "PATCH") {
+              await route.fulfill({
+                status: errCase.status,
+                contentType: "application/json",
+                body: JSON.stringify({
+                  error: {
+                    code: errCase.code,
+                    message: errCase.message,
+                    details: {},
+                  },
+                  request_id: `req-bind-${errCase.status}`,
+                }),
+              });
+              return;
+            }
+            await route.continue();
+          }
+        );
+
+        await headerSelector.selectOption(refactorHelper.id);
+        await expect(
+          page.getByTestId("conversation-mutation-error")
+        ).toContainText(errCase.message);
+        await expect(headerSelector).toHaveValue(STANDARD_CHAT_VALUE);
+
+        const backendConv = await request.get(
+          `/api/v1/conversations/${createdConv.id}`,
+          { headers: authHeaders }
+        );
+        expect(backendConv.status()).toBe(200);
+        expect(
+          ((await backendConv.json()) as { agent_id: string | null }).agent_id
+        ).toBeNull();
+
+        await page.unroute(`**/api/v1/conversations/${createdConv.id}/agent`);
+      }
+    } finally {
+      await cleanupUserResources(request, email, password);
+    }
+  });
+
+  test("disables agent switching during active streaming and archived state, and restores on cancel/unarchive", async ({
+    page,
+    request,
+  }) => {
+    test.setTimeout(60_000);
+    const email = uniqueEmail("phase30c2c2_lock");
+    const password = "Phase30c2c2-Lock-Password-2026!";
+
+    try {
+      await registerWorkspaceUser(page, "Lock Tester", email, password);
+
+      const initialPrompt = "Baseline turn before streaming lock";
+      await page.getByLabel("Message Nexa-AI").fill(initialPrompt);
+      await page.getByRole("button", { name: "Send message" }).click();
+      await expect(
+        page.getByTestId("message-bubble-assistant").last()
+      ).toContainText(initialPrompt);
+
+      const headerSelector = page.getByTestId("conversation-agent-selector");
+      await expect(headerSelector).toBeEnabled();
+
+      // Hold a streaming turn open genuinely until Stop generation triggers /turns/cancel.
+      let resolveCancel!: () => void;
+      const cancelSignal = new Promise<void>((resolve) => {
+        resolveCancel = resolve;
+      });
+
+      await page.route(
+        "**/api/v1/conversations/*/turns/cancel",
+        async (route) => {
+          resolveCancel();
+          await route.fulfill({
+            status: 200,
+            contentType: "application/json",
+            body: JSON.stringify({
+              status: "cancellation_requested",
+              conversation_id: "conv-stream",
+              turn_id: "turn-stream",
+            }),
+          });
+        }
+      );
+
+      await page.route(
+        "**/api/v1/conversations/*/turns/stream",
+        async (route) => {
+          const started = JSON.stringify({
+            turn_id: "turn-stream",
+            conversation_id: "conv-stream",
+            user_message: {
+              id: "u-stream-lock",
+              conversation_id: "conv-stream",
+              sender_user_id: "u1",
+              role: "user",
+              content: "Hold stream open",
+              sequence_number: 3,
+              metadata: {},
+              created_at: new Date().toISOString(),
+              updated_at: new Date().toISOString(),
+            },
+            provider: "mock",
+            model: "nexa-mock-v1",
+            request_id: "req-stream-lock",
+          });
+          const cancelled = JSON.stringify({
+            turn_id: "turn-stream",
+            conversation_id: "conv-stream",
+            user_message_id: "u-stream-lock",
+            reason: "user_cancelled",
+            request_id: "req-stream-lock",
+          });
+          await cancelSignal;
+          await route.fulfill({
+            status: 200,
+            headers: {
+              "Content-Type": "text/event-stream; charset=utf-8",
+              "Cache-Control": "no-cache, no-store, no-transform",
+            },
+            body: `event: turn.started\ndata: ${started}\n\nevent: turn.cancelled\ndata: ${cancelled}\n\n`,
+          });
+        }
+      );
+
+      await page.getByLabel("Message Nexa-AI").fill("Hold stream open");
+      await page.getByRole("button", { name: "Send message" }).click();
+
+      await expect(
+        page.getByRole("button", { name: "Stop generation" })
+      ).toBeVisible();
+      await expect(headerSelector).toBeDisabled();
+
+      await page.getByRole("button", { name: "Stop generation" }).click();
+      await expect(page.getByTestId("turn-cancelled-banner")).toBeVisible();
+      await expect(headerSelector).toBeEnabled();
+
+      await page.unroute("**/api/v1/conversations/*/turns/stream");
+      await page.unroute("**/api/v1/conversations/*/turns/cancel");
+
+      // Archive conversation -> selector disabled; unarchive -> selector enabled.
+      await page
+        .getByRole("button", { name: `Archive ${initialPrompt}` })
+        .click();
+      await page.getByRole("tab", { name: "Archived" }).click();
+      await expect(
+        page.getByRole("heading", { name: initialPrompt })
+      ).toBeVisible();
+      await expect(headerSelector).toBeDisabled();
+
+      await page
+        .getByRole("button", { name: "Unarchive conversation" })
+        .click();
+      await expect(headerSelector).toBeEnabled();
+    } finally {
+      await cleanupUserResources(request, email, password);
+    }
+  });
+
+  test("handles 409 agent_unavailable without persisting rejected message and recovers via General Assistant and Standard Chat", async ({
+    page,
+    request,
+  }) => {
+    test.setTimeout(60_000);
+    const email = uniqueEmail("phase30c2c2_rec");
+    const password = "Phase30c2c2-Recover-Password-2026!";
+
+    try {
+      await registerWorkspaceUser(page, "Recovery Tester", email, password);
+      const token = await loginForApiToken(request, email, password);
+      const authHeaders = { Authorization: `Bearer ${token}` };
+
+      const createDisResp = await request.post("/api/v1/agents", {
+        headers: authHeaders,
+        data: {
+          slug: "temp-disabled",
+          name: "Temp Disabled",
+          system_instructions: "Temporary disabled agent.",
+        },
+      });
+      expect(createDisResp.status()).toBe(201);
+      const tempDisabled = (await createDisResp.json()) as {
+        id: string;
+        version: number;
+      };
+
+      const createDelResp = await request.post("/api/v1/agents", {
+        headers: authHeaders,
+        data: {
+          slug: "temp-deleted",
+          name: "Temp Deleted",
+          system_instructions: "Temporary deleted agent.",
+        },
+      });
+      expect(createDelResp.status()).toBe(201);
+      const tempDeleted = (await createDelResp.json()) as { id: string };
+
+      await page.reload();
+      const newSelector = page.getByTestId("new-chat-agent-selector");
+      await expect(newSelector).toBeVisible({ timeout: 15_000 });
+
+      // Conversation A bound to Temp Disabled.
+      await newSelector.selectOption(tempDisabled.id);
+      const convAPromise = page.waitForResponse(
+        (res) =>
+          res.url().endsWith("/api/v1/conversations") &&
+          res.request().method() === "POST"
+      );
+      await page.getByLabel("Message Nexa-AI").fill("Conv A initial");
+      await page.getByRole("button", { name: "Send message" }).click();
+      const convA = (await (await convAPromise).json()) as { id: string };
+      await expect(
+        page.getByTestId("message-bubble-assistant").last()
+      ).toContainText("Conv A initial");
+
+      // Disable Temp Disabled on backend -> turn attempt gets real 409 agent_unavailable.
+      const disableResp = await request.patch(
+        `/api/v1/agents/${tempDisabled.id}`,
+        {
+          headers: authHeaders,
+          data: { expected_version: tempDisabled.version, status: "disabled" },
+        }
+      );
+      expect(disableResp.status()).toBe(200);
+
+      const failStreamPromise = page.waitForResponse(
+        (res) =>
+          res.url().endsWith(`/api/v1/conversations/${convA.id}/turns/stream`) &&
+          res.request().method() === "POST"
+      );
+      const rejectedPrompt = "Should fail while disabled";
+      await page.getByLabel("Message Nexa-AI").fill(rejectedPrompt);
+      await page.getByRole("button", { name: "Send message" }).click();
+
+      const failStreamRes = await failStreamPromise;
+      expect(failStreamRes.status()).toBe(409);
+      const failBody = (await failStreamRes.json()) as {
+        error: { code: string };
+      };
+      expect(failBody.error.code).toBe("agent_unavailable");
+
+      await expect(page.getByTestId("turn-error-banner")).toBeVisible();
+      const banner = page.getByTestId("unavailable-agent-banner");
+      await expect(banner).toBeVisible();
+      await expect(banner).toContainText("disabled");
+
+      // Confirm rejected user message was NOT persisted in PostgreSQL.
+      const msgsResp = await request.get(
+        `/api/v1/conversations/${convA.id}/messages`,
+        { headers: authHeaders }
+      );
+      expect(msgsResp.status()).toBe(200);
+      const msgsJson = (await msgsResp.json()) as {
+        items: Array<{ content: string }>;
+      };
+      expect(msgsJson.items.every((m) => m.content !== rejectedPrompt)).toBe(
+        true
+      );
+
+      // Recover via "Use Default Agent" -> banner clears & turn succeeds.
+      await banner.getByRole("button", { name: "Use Default Agent" }).click();
+      await expect(banner).not.toBeVisible();
+      await page.getByLabel("Message Nexa-AI").fill("Recovered with default");
+      await page.getByRole("button", { name: "Send message" }).click();
+      await expect(
+        page.getByTestId("message-bubble-assistant").last()
+      ).toContainText("Recovered with default");
+      await expect(
+        page.getByTestId("message-agent-provenance").last()
+      ).toContainText("agent:general-assistant");
+
+      // Conversation B bound to Temp Deleted -> soft-delete agent -> recover via Standard Chat.
+      await page.getByRole("button", { name: "New chat" }).click();
+      await newSelector.selectOption(tempDeleted.id);
+      const convBPromise = page.waitForResponse(
+        (res) =>
+          res.url().endsWith("/api/v1/conversations") &&
+          res.request().method() === "POST"
+      );
+      await page.getByLabel("Message Nexa-AI").fill("Conv B initial");
+      await page.getByRole("button", { name: "Send message" }).click();
+      const convB = (await (await convBPromise).json()) as { id: string };
+      await expect(
+        page.getByTestId("message-bubble-assistant").last()
+      ).toContainText("Conv B initial");
+
+      const deleteAgentResp = await request.delete(
+        `/api/v1/agents/${tempDeleted.id}`,
+        { headers: authHeaders }
+      );
+      expect(deleteAgentResp.status()).toBe(204);
+
+      await page.reload();
+      await page
+        .getByRole("button", { name: "Conv B initial", exact: true })
+        .click();
+      await expect(banner).toBeVisible({ timeout: 15_000 });
+      await expect(banner).toContainText("deleted");
+
+      await banner
+        .getByRole("button", { name: "Switch to Standard Chat" })
+        .click();
+      await expect(banner).not.toBeVisible();
+      await expect(page.getByTestId("conversation-agent-selector")).toHaveValue(
+        STANDARD_CHAT_VALUE
+      );
+
+      const convBCheck = await request.get(`/api/v1/conversations/${convB.id}`, {
+        headers: authHeaders,
+      });
+      expect(
+        ((await convBCheck.json()) as { agent_id: string | null }).agent_id
+      ).toBeNull();
+
+      await page.getByLabel("Message Nexa-AI").fill("Recovered standard chat");
+      await page.getByRole("button", { name: "Send message" }).click();
+      const recoveredBubble = page
+        .getByTestId("message-bubble-assistant")
+        .last();
+      await expect(recoveredBubble).toContainText("Recovered standard chat");
+      await expect(
+        recoveredBubble.getByTestId("message-agent-provenance")
+      ).toHaveCount(0);
+    } finally {
+      await cleanupUserResources(request, email, password);
+    }
   });
 });
