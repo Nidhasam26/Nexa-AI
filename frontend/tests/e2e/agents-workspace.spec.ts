@@ -957,3 +957,347 @@ test.describe("Phase 3.0c-2c-2 Conversation Selection, Agent Binding & Execution
     }
   });
 });
+
+test.describe("Phase 3.0c-2c-3a Multi-User Isolation, Account Switching & Stale Request Race E2E", () => {
+  test("enforces two-user isolation and anti-enumeration across UI and API", async ({
+    browser,
+    request,
+  }) => {
+    const emailA = uniqueEmail("isolation_a");
+    const emailB = uniqueEmail("isolation_b");
+    const password = "TestPassword123!";
+
+    const contextA = await browser.newContext();
+    const contextB = await browser.newContext();
+
+    try {
+      const pageA = await contextA.newPage();
+      await registerWorkspaceUser(pageA, "Isolation User A", emailA, password);
+
+      const tokenA = await loginForApiToken(request, emailA, password);
+      const headersA = { Authorization: `Bearer ${tokenA}` };
+
+      // User A creates a private agent and a bound conversation.
+      const createAgentResp = await request.post("/api/v1/agents", {
+        headers: headersA,
+        data: {
+          slug: "secret-agent-a",
+          name: "Secret Agent A",
+          description: "Private to User A",
+          system_instructions: "Secret instructions for User A.",
+          temperature: 0.3,
+          max_output_tokens: 512,
+          top_p: 0.9,
+        },
+      });
+      expect(createAgentResp.status()).toBe(201);
+      const agentA = (await createAgentResp.json()) as {
+        id: string;
+        name: string;
+        slug: string;
+      };
+
+      const createConvResp = await request.post("/api/v1/conversations", {
+        headers: headersA,
+        data: {
+          title: "User A Secret Conversation",
+          agent_id: agentA.id,
+        },
+      });
+      expect(createConvResp.status()).toBe(201);
+      const convA = (await createConvResp.json()) as {
+        id: string;
+        agent_id: string | null;
+      };
+      expect(convA.agent_id).toBe(agentA.id);
+
+      // User B registers in a separate independent browser context.
+      const pageB = await contextB.newPage();
+      await registerWorkspaceUser(pageB, "Isolation User B", emailB, password);
+
+      const selectorB = pageB.getByTestId("new-chat-agent-selector");
+      await expect(selectorB).toBeVisible();
+      await expect(selectorB).toContainText("General Assistant");
+      await expect(selectorB).not.toContainText("Secret Agent A");
+
+      await pageB.getByRole("button", { name: "Manage Agents" }).click();
+      const dialogB = pageB.getByRole("dialog");
+      await expect(dialogB).toBeVisible();
+      await expect(dialogB).not.toContainText("Secret Agent A");
+      await expect(
+        dialogB.getByTestId("private-agent-item-secret-agent-a")
+      ).toHaveCount(0);
+      await dialogB
+        .getByRole("button", { name: "Close private agent manager" })
+        .click();
+
+      // User B attempts cross-user API access -> strict 404 anti-enumeration.
+      const tokenB = await loginForApiToken(request, emailB, password);
+      const headersB = { Authorization: `Bearer ${tokenB}` };
+
+      const getAgentB = await request.get(`/api/v1/agents/${agentA.id}`, {
+        headers: headersB,
+      });
+      expect(getAgentB.status()).toBe(404);
+
+      const patchAgentB = await request.patch(`/api/v1/agents/${agentA.id}`, {
+        headers: headersB,
+        data: { name: "Hijacked Agent", expected_version: 1 },
+      });
+      expect(patchAgentB.status()).toBe(404);
+
+      const deleteAgentB = await request.delete(`/api/v1/agents/${agentA.id}`, {
+        headers: headersB,
+      });
+      expect(deleteAgentB.status()).toBe(404);
+
+      const createConvWithAgentA = await request.post("/api/v1/conversations", {
+        headers: headersB,
+        data: { title: "Cross-user bind attempt", agent_id: agentA.id },
+      });
+      expect(createConvWithAgentA.status()).toBe(404);
+
+      const createConvBResp = await request.post("/api/v1/conversations", {
+        headers: headersB,
+        data: { title: "User B Conversation", agent_id: null },
+      });
+      expect(createConvBResp.status()).toBe(201);
+      const convB = (await createConvBResp.json()) as { id: string };
+
+      const patchConvBAgent = await request.patch(
+        `/api/v1/conversations/${convB.id}/agent`,
+        {
+          headers: headersB,
+          data: { agent_id: agentA.id },
+        }
+      );
+      expect(patchConvBAgent.status()).toBe(404);
+
+      const getConvA = await request.get(`/api/v1/conversations/${convA.id}`, {
+        headers: headersB,
+      });
+      expect(getConvA.status()).toBe(404);
+
+      const getConvAMessages = await request.get(
+        `/api/v1/conversations/${convA.id}/messages`,
+        { headers: headersB }
+      );
+      expect(getConvAMessages.status()).toBe(404);
+
+      const postTurnConvA = await request.post(
+        `/api/v1/conversations/${convA.id}/turns`,
+        {
+          headers: headersB,
+          data: { content: "Unauthorized turn" },
+        }
+      );
+      expect(postTurnConvA.status()).toBe(404);
+
+      // Non-admin system options -> 403; unauthenticated agents list -> 401.
+      const systemOptionsB = await request.get("/api/v1/agents/system/options", {
+        headers: headersB,
+      });
+      expect(systemOptionsB.status()).toBe(403);
+
+      const unauthAgents = await request.get("/api/v1/agents");
+      expect(unauthAgents.status()).toBe(401);
+
+      // User A's agent and conversation remain intact and unmodified.
+      const verifyAgentA = await request.get(`/api/v1/agents/${agentA.id}`, {
+        headers: headersA,
+      });
+      expect(verifyAgentA.status()).toBe(200);
+      expect(
+        ((await verifyAgentA.json()) as { name: string }).name
+      ).toBe("Secret Agent A");
+
+      const verifyConvA = await request.get(
+        `/api/v1/conversations/${convA.id}`,
+        { headers: headersA }
+      );
+      expect(verifyConvA.status()).toBe(200);
+      expect(
+        ((await verifyConvA.json()) as { agent_id: string | null }).agent_id
+      ).toBe(agentA.id);
+    } finally {
+      await contextA.close();
+      await contextB.close();
+      await cleanupUserResources(request, emailA, password);
+      await cleanupUserResources(request, emailB, password);
+    }
+  });
+
+  test("clears prior user agents and conversations on same-tab logout and account switch", async ({
+    page,
+    request,
+  }) => {
+    const emailA = uniqueEmail("switch_a");
+    const emailB = uniqueEmail("switch_b");
+    const password = "TestPassword123!";
+
+    try {
+      await registerWorkspaceUser(page, "Switch User A", emailA, password);
+
+      const tokenA = await loginForApiToken(request, emailA, password);
+      const createAgentResp = await request.post("/api/v1/agents", {
+        headers: { Authorization: `Bearer ${tokenA}` },
+        data: {
+          slug: "switch-agent-a",
+          name: "Switch Agent A",
+          description: "Private agent for Switch User A",
+          system_instructions: "Respond as Switch Agent A.",
+        },
+      });
+      expect(createAgentResp.status()).toBe(201);
+
+      await page.reload();
+      await expect(page.getByTestId("new-chat-agent-selector")).toContainText(
+        "Switch Agent A"
+      );
+
+      await page
+        .getByLabel("Message Nexa-AI")
+        .fill("Hello from Switch User A");
+      await page.getByRole("button", { name: "Send message" }).click();
+      await expect(
+        page.getByTestId("message-bubble-assistant").last()
+      ).toContainText("Hello from Switch User A");
+      await expect(page.getByRole("complementary")).toContainText(
+        "Hello from Switch User A"
+      );
+
+      // Sign out via UI.
+      await page
+        .locator('button[aria-haspopup="menu"]', { hasText: "Switch User A" })
+        .click();
+      await page.getByRole("menuitem", { name: "Sign out", exact: true }).click();
+      await expect(page).toHaveURL(/\/login$/);
+
+      // Register and sign in as User B in the same tab.
+      await registerWorkspaceUser(page, "Switch User B", emailB, password);
+
+      await expect(page.getByTestId("new-chat-agent-selector")).toContainText(
+        "General Assistant"
+      );
+      await expect(page.getByTestId("new-chat-agent-selector")).not.toContainText(
+        "Switch Agent A"
+      );
+      await expect(page.getByRole("complementary")).not.toContainText(
+        "Hello from Switch User A"
+      );
+
+      await page
+        .getByLabel("Message Nexa-AI")
+        .fill("Hello from Switch User B");
+      await page.getByRole("button", { name: "Send message" }).click();
+      await expect(
+        page.getByTestId("message-bubble-assistant").last()
+      ).toContainText("Hello from Switch User B");
+      await expect(page.getByRole("complementary")).toContainText(
+        "Hello from Switch User B"
+      );
+    } finally {
+      await cleanupUserResources(request, emailA, password);
+      await cleanupUserResources(request, emailB, password);
+    }
+  });
+
+  test("ignores stale in-flight active-agent response after logout and account switch", async ({
+    page,
+    request,
+  }) => {
+    const emailA = uniqueEmail("race_a");
+    const emailB = uniqueEmail("race_b");
+    const password = "TestPassword123!";
+
+    let interceptNextActiveAgents = false;
+    let resolveIntercepted!: () => void;
+    const interceptedPromise = new Promise<void>((resolve) => {
+      resolveIntercepted = resolve;
+    });
+    let releaseDelayedResponse!: () => void;
+    const delayedResponseGate = new Promise<void>((resolve) => {
+      releaseDelayedResponse = resolve;
+    });
+
+    await page.route("**/api/v1/agents?status=active*", async (route) => {
+      if (!interceptNextActiveAgents) {
+        await route.continue();
+        return;
+      }
+      interceptNextActiveAgents = false;
+      resolveIntercepted();
+      await delayedResponseGate;
+
+      try {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            items: [
+              {
+                id: "00000000-0000-0000-0000-000000009999",
+                scope: "user",
+                owner_user_id: "00000000-0000-0000-0000-000000000001",
+                slug: "stale-leak-agent",
+                name: "Stale Leak Agent",
+                description: "Should never leak into User B",
+                status: "active",
+                is_default: false,
+                is_builtin: false,
+                model: null,
+                system_instructions: "Stale instructions",
+                temperature: null,
+                max_output_tokens: null,
+                top_p: null,
+                metadata: {},
+                version: 1,
+                created_at: "2026-01-01T00:00:00Z",
+                updated_at: "2026-01-01T00:00:00Z",
+              },
+            ],
+            total: 1,
+            limit: 200,
+            offset: 0,
+          }),
+        });
+      } catch {
+        // Expected when ChatWorkspace's AbortController already aborted the stale request on unmount/logout.
+      }
+    });
+
+    try {
+      await registerWorkspaceUser(page, "Race User A", emailA, password);
+
+      // Arm interception and reload to trigger an in-flight active-agent fetch for User A.
+      interceptNextActiveAgents = true;
+      await page.reload();
+      await interceptedPromise;
+
+      // Before User A's delayed response resolves, sign out and authenticate as User B.
+      await page
+        .locator('button[aria-haspopup="menu"]', { hasText: "Race User A" })
+        .click();
+      await page.getByRole("menuitem", { name: "Sign out", exact: true }).click();
+      await expect(page).toHaveURL(/\/login$/);
+
+      await registerWorkspaceUser(page, "Race User B", emailB, password);
+      await expect(page.getByTestId("new-chat-agent-selector")).toContainText(
+        "General Assistant"
+      );
+
+      // Release User A's stale delayed response and verify it does not overwrite User B's selector.
+      releaseDelayedResponse();
+      await page.waitForTimeout(250);
+
+      const selectorB = page.getByTestId("new-chat-agent-selector");
+      await expect(selectorB).toContainText("General Assistant");
+      await expect(selectorB).not.toContainText("Stale Leak Agent");
+    } finally {
+      releaseDelayedResponse();
+      await page.unroute("**/api/v1/agents?status=active*");
+      await cleanupUserResources(request, emailA, password);
+      await cleanupUserResources(request, emailB, password);
+    }
+  });
+});
