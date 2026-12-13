@@ -180,6 +180,42 @@ class Settings(BaseSettings):
         le=3600,
         description="Sliding window duration in seconds for agent mutation endpoints.",
     )
+    rate_limit_knowledge_mutation_requests: int = Field(
+        default=60,
+        ge=1,
+        le=1000,
+        description="Maximum knowledge mutation requests per user per window.",
+    )
+    rate_limit_knowledge_mutation_window_seconds: int = Field(
+        default=60,
+        ge=10,
+        le=3600,
+        description="Sliding window duration in seconds for knowledge mutation endpoints.",
+    )
+    rate_limit_knowledge_ingestion_requests: int = Field(
+        default=10,
+        ge=1,
+        le=500,
+        description="Maximum knowledge acquisition/indexing requests per user per window.",
+    )
+    rate_limit_knowledge_ingestion_window_seconds: int = Field(
+        default=60,
+        ge=10,
+        le=3600,
+        description="Sliding window duration in seconds for knowledge ingestion endpoints.",
+    )
+    rate_limit_knowledge_query_requests: int = Field(
+        default=60,
+        ge=1,
+        le=1000,
+        description="Maximum knowledge graph/semantic query requests per user per window.",
+    )
+    rate_limit_knowledge_query_window_seconds: int = Field(
+        default=60,
+        ge=10,
+        le=3600,
+        description="Sliding window duration in seconds for knowledge query endpoints.",
+    )
     rate_limit_max_keys: int = Field(
         default=10_000,
         ge=100,

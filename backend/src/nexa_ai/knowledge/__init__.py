@@ -1,7 +1,8 @@
 """Structured knowledge representation, persistence, and provenance module.
 
-Status: Foundation domain and PostgreSQL persistence (Phase 4.0a).
-REST API endpoints and rule-based inference are scheduled for subsequent phases.
+Status: Structured PostgreSQL persistence, bounded graph queries, deterministic
+acquisition, optional semantic indexing, and v1 REST API integration.
+Rule-based inference and reasoning are scheduled for subsequent phases.
 """
 
 from nexa_ai.knowledge.acquisition import (
@@ -29,6 +30,17 @@ from nexa_ai.knowledge.contracts import (
     FACT_POLARITY_VALUES,
     KNOWLEDGE_SCOPE_VALUES,
     KNOWLEDGE_STATUS_VALUES,
+    MAX_ALIASES,
+    MAX_DESCRIPTION_LENGTH,
+    MAX_ENTITY_TYPE_LENGTH,
+    MAX_EXCERPT_LENGTH,
+    MAX_LOCATOR_LENGTH,
+    MAX_NAME_LENGTH,
+    MAX_OBJECT_VALUE_LENGTH,
+    MAX_RELATION_NAME_LENGTH,
+    MAX_SLUG_LENGTH,
+    MAX_TITLE_LENGTH,
+    MAX_URI_LENGTH,
     OBJECT_DATATYPE_VALUES,
     SOURCE_TYPE_VALUES,
     VERIFICATION_STATUS_VALUES,
@@ -44,8 +56,10 @@ from nexa_ai.knowledge.contracts import (
     ObjectDatatype,
     SourceType,
     VerificationStatus,
+    thaw_json_value,
 )
 from nexa_ai.knowledge.embeddings import (
+    DEFAULT_EMBEDDING_DIMENSIONS,
     DeterministicMockEmbeddingProvider,
     EmbeddingConfigurationError,
     EmbeddingError,
@@ -54,6 +68,20 @@ from nexa_ai.knowledge.embeddings import (
     EmbeddingResponse,
     GeminiEmbeddingProvider,
     create_embedding_provider,
+)
+from nexa_ai.knowledge.graph import (
+    GRAPH_DIRECTION_VALUES,
+    MAX_GRAPH_DEPTH,
+    MAX_GRAPH_EDGES,
+    MAX_GRAPH_NODES,
+    MAX_SEARCH_QUERY_LENGTH,
+    GraphDirection,
+    GraphPathQuery,
+    GraphPathResult,
+    GraphSubgraph,
+    GraphTraversalQuery,
+    KnowledgeEntityPage,
+    KnowledgeGraphService,
 )
 from nexa_ai.knowledge.models import (
     KnowledgeDocumentSegment,
@@ -99,22 +127,47 @@ from nexa_ai.knowledge.semantic import (
     enqueue_historical_collection_cleanup,
     enqueue_reindex_from_postgres,
 )
-from nexa_ai.knowledge.services import KnowledgeFactPage, KnowledgeService
+from nexa_ai.knowledge.services import (
+    UNSET,
+    KnowledgeEntityListPage,
+    KnowledgeFactPage,
+    KnowledgeRelationPage,
+    KnowledgeService,
+    KnowledgeSourcePage,
+)
 
 MODULE_STATUS = "scaffolded"
 
 __all__ = [
     "ACQUISITION_FORMAT_VALUES",
+    "DEFAULT_EMBEDDING_DIMENSIONS",
     "FACT_POLARITY_VALUES",
+    "GRAPH_DIRECTION_VALUES",
     "KNOWLEDGE_SCOPE_VALUES",
     "KNOWLEDGE_STATUS_VALUES",
+    "MAX_ALIASES",
+    "MAX_DESCRIPTION_LENGTH",
     "MAX_DOCUMENT_BYTES",
+    "MAX_ENTITY_TYPE_LENGTH",
+    "MAX_EXCERPT_LENGTH",
+    "MAX_GRAPH_DEPTH",
+    "MAX_GRAPH_EDGES",
+    "MAX_GRAPH_NODES",
+    "MAX_LOCATOR_LENGTH",
+    "MAX_NAME_LENGTH",
+    "MAX_OBJECT_VALUE_LENGTH",
+    "MAX_RELATION_NAME_LENGTH",
+    "MAX_SEARCH_QUERY_LENGTH",
     "MAX_SEGMENT_CHARS",
+    "MAX_SLUG_LENGTH",
+    "MAX_TITLE_LENGTH",
+    "MAX_URI_LENGTH",
     "MODULE_STATUS",
     "OBJECT_DATATYPE_VALUES",
     "OUTBOX_OPERATION_VALUES",
     "OUTBOX_STATUS_VALUES",
     "SOURCE_TYPE_VALUES",
+    "UNSET",
     "VERIFICATION_STATUS_VALUES",
     "AcquisitionFormat",
     "AcquisitionResult",
@@ -132,12 +185,19 @@ __all__ = [
     "FactDraft",
     "FactPolarity",
     "GeminiEmbeddingProvider",
+    "GraphDirection",
+    "GraphPathQuery",
+    "GraphPathResult",
+    "GraphSubgraph",
+    "GraphTraversalQuery",
     "HistoricalCleanupSummary",
     "KnowledgeAcquisitionService",
     "KnowledgeDocumentSegment",
     "KnowledgeDocumentSegmentRepository",
     "KnowledgeDocumentSegmentSpec",
     "KnowledgeEntity",
+    "KnowledgeEntityListPage",
+    "KnowledgeEntityPage",
     "KnowledgeEntityRepository",
     "KnowledgeEntitySpec",
     "KnowledgeFact",
@@ -146,7 +206,9 @@ __all__ = [
     "KnowledgeFactPage",
     "KnowledgeFactRepository",
     "KnowledgeFactSpec",
+    "KnowledgeGraphService",
     "KnowledgeRelation",
+    "KnowledgeRelationPage",
     "KnowledgeRelationRepository",
     "KnowledgeRelationSpec",
     "KnowledgeScope",
@@ -154,6 +216,7 @@ __all__ = [
     "KnowledgeSemanticOutboxRepository",
     "KnowledgeService",
     "KnowledgeSource",
+    "KnowledgeSourcePage",
     "KnowledgeSourceRepository",
     "KnowledgeSourceSpec",
     "KnowledgeStatus",
@@ -188,4 +251,5 @@ __all__ = [
     "parse_structured_bundle",
     "segment_markdown",
     "segment_plain_text",
+    "thaw_json_value",
 ]

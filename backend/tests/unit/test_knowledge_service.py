@@ -29,7 +29,7 @@ from nexa_ai.knowledge.models import (  # noqa: F401
     KnowledgeSource,
 )
 from nexa_ai.knowledge.repositories import KnowledgeSemanticOutboxRepository
-from nexa_ai.knowledge.services import KnowledgeService
+from nexa_ai.knowledge.services import KnowledgeEntityListPage, KnowledgeService
 from nexa_ai.security.models import User
 
 pytestmark = pytest.mark.unit
@@ -787,3 +787,169 @@ def test_outbox_terminal_state_protection_and_direct_delete_source_cleanup(
             if j.operation == "delete"
         ]
         assert len(dels) == 1
+
+
+def test_stage1_service_list_relation_crud_source_hash_and_temporal_patch(
+    knowledge_service_and_users: tuple[KnowledgeService, uuid.UUID, uuid.UUID],
+) -> None:
+    svc, user_a, user_b = knowledge_service_and_users
+
+    # 1. list_entities with query, entity_type, scope, and pagination
+    e1 = svc.create_entity(
+        slug="alpha-rule",
+        name="Alpha Rule",
+        entity_type="policy",
+        scope="user",
+        actor_user_id=user_a,
+    )
+    e2 = svc.create_entity(
+        slug="beta-rule",
+        name="Beta Rule",
+        entity_type="concept",
+        scope="user",
+        actor_user_id=user_a,
+    )
+    svc.create_entity(
+        slug="system-base",
+        name="System Baseline",
+        entity_type="policy",
+        scope="system",
+        is_admin=True,
+    )
+    page_alpha = svc.list_entities(actor_user_id=user_a, query="alpha", scope="user")
+    assert isinstance(page_alpha, KnowledgeEntityListPage)
+    assert [item.id for item in page_alpha.items] == [e1.id]
+    assert svc.list_entities(actor_user_id=user_b, scope="user").total == 0
+
+    # 2. Relation CRUD: create, list, get, idempotent update, 409 when active fact uses it, delete
+    rel = svc.create_relation(
+        slug="governs",
+        name="Governs",
+        description="Initial",
+        scope="user",
+        actor_user_id=user_a,
+    )
+    assert svc.get_relation(rel.id, actor_user_id=user_a).slug == "governs"
+    with pytest.raises(NotFoundError):
+        svc.get_relation(rel.id, actor_user_id=user_b)
+
+    noop_rel = svc.update_relation(
+        rel.id,
+        expected_version=rel.version,
+        name="Governs",
+        actor_user_id=user_a,
+    )
+    assert noop_rel.version == rel.version
+
+    upd_rel = svc.update_relation(
+        rel.id,
+        expected_version=rel.version,
+        name="Strictly Governs",
+        description="Updated desc",
+        actor_user_id=user_a,
+    )
+    assert upd_rel.version == 2
+    assert upd_rel.name == "Strictly Governs"
+    assert svc.list_relations(actor_user_id=user_a, query="strictly").total == 1
+
+    # 3. Duplicate active source content_hash -> ConflictError(knowledge_source_hash_conflict)
+    dup_hash = "ab" * 32
+    src = svc.create_source(
+        source_type="manual",
+        title="Rule Source",
+        content_hash=dup_hash,
+        scope="user",
+        actor_user_id=user_a,
+    )
+    with pytest.raises(ConflictError) as hash_exc:
+        svc.create_source(
+            source_type="manual",
+            title="Duplicate Hash Source",
+            content_hash=dup_hash,
+            scope="user",
+            actor_user_id=user_a,
+        )
+    assert hash_exc.value.error_code == "knowledge_source_hash_conflict"
+    assert svc.list_sources(actor_user_id=user_a, scope="user").total == 1
+    assert svc.get_source(src.id, actor_user_id=user_a).id == src.id
+
+    # 4. Relation deletion blocked while active fact exists; allowed after fact deleted
+    t1 = datetime(2026, 1, 1, tzinfo=UTC)
+    t2 = datetime(2026, 12, 31, tzinfo=UTC)
+    fact = svc.create_fact(
+        subject_entity_id=e1.id,
+        relation_id=rel.id,
+        object_entity_id=e2.id,
+        valid_from=t1,
+        valid_until=t2,
+        evidence=[EvidenceInput(source_id=src.id, excerpt="proof", locator="p1")],
+        scope="user",
+        actor_user_id=user_a,
+    )
+    assert svc.get_fact(fact.id, actor_user_id=user_a).id == fact.id
+
+    with pytest.raises(ConflictError) as rel_exc:
+        svc.delete_relation(
+            rel.id,
+            expected_version=upd_rel.version,
+            actor_user_id=user_a,
+        )
+    assert rel_exc.value.error_code == "knowledge_relation_in_use"
+
+    # 5. Independent valid_from / valid_until PATCH (clearing valid_until keeps valid_from)
+    fact_v2 = svc.update_fact(
+        fact.id,
+        expected_version=fact.version,
+        valid_until=None,
+        actor_user_id=user_a,
+    )
+    assert fact_v2.version == 2
+    assert fact_v2.valid_from == t1
+    assert fact_v2.valid_until is None
+
+    deleted_fact = svc.delete_fact(
+        fact.id,
+        expected_version=fact_v2.version,
+        actor_user_id=user_a,
+    )
+    assert deleted_fact.status == "deleted"
+
+    # Now relation can be deleted cleanly.
+    deleted_rel = svc.delete_relation(
+        rel.id,
+        expected_version=upd_rel.version,
+        actor_user_id=user_a,
+    )
+    assert deleted_rel.status == "deleted"
+
+    # 6. Naive as_of reports field="as_of", and add_fact_evidence rejects archived facts.
+    with pytest.raises(ValidationError) as as_of_exc:
+        svc.list_facts(actor_user_id=user_a, as_of=datetime(2026, 1, 1))
+    assert as_of_exc.value.details.get("field") == "as_of"
+
+    arch_fact = svc.create_fact(
+        subject_entity_id=e1.id,
+        relation_id=svc.create_relation(
+            slug="secondary-rel",
+            name="Secondary",
+            scope="user",
+            actor_user_id=user_a,
+        ).id,
+        object_value="temp",
+        object_datatype="string",
+        evidence=[EvidenceInput(source_id=src.id, locator="sec-init")],
+        scope="user",
+        actor_user_id=user_a,
+    )
+    with svc._uow_factory() as uow:
+        row = uow.session.get(KnowledgeFact, arch_fact.id)
+        assert row is not None
+        row.status = "archived"
+        uow.commit()
+
+    with pytest.raises(NotFoundError):
+        svc.add_fact_evidence(
+            arch_fact.id,
+            evidence=EvidenceInput(source_id=src.id, locator="sec-2"),
+            actor_user_id=user_a,
+        )

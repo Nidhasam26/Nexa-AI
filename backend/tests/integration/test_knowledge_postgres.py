@@ -2,13 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import secrets
 import threading
 import uuid
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from types import MappingProxyType
+from typing import Any
 
 import pytest
 from alembic import command
+from pydantic import SecretStr
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
@@ -18,7 +24,7 @@ from nexa_ai.core.database import create_database_manager
 from nexa_ai.core.exceptions import ConflictError, NotFoundError, ValidationError
 from nexa_ai.core.migrations import build_alembic_config, get_migration_heads
 from nexa_ai.core.orm import utc_now
-from nexa_ai.core.unit_of_work import UnitOfWork
+from nexa_ai.core.unit_of_work import UnitOfWork, create_unit_of_work
 from nexa_ai.knowledge.acquisition import (
     DocumentIngestionInput,
     EntityDraft,
@@ -41,6 +47,7 @@ from nexa_ai.knowledge.models import (
 )
 from nexa_ai.knowledge.repositories import KnowledgeSemanticOutboxRepository
 from nexa_ai.knowledge.services import KnowledgeService
+from nexa_ai.security.events import SecurityAuditEvent
 from nexa_ai.security.models import User
 
 pytestmark = pytest.mark.integration
@@ -1135,12 +1142,10 @@ def test_semantic_worker_skip_locked_lease_recovery_and_archive_race_postgres(
     live_postgres_settings: Settings,
 ) -> None:
     import asyncio
-    from collections.abc import Sequence
     from concurrent.futures import ThreadPoolExecutor
     from dataclasses import dataclass, field
     from datetime import timedelta
     from types import MappingProxyType
-    from typing import Any
 
     from nexa_ai.core.exceptions import ConflictError
     from nexa_ai.core.orm import utc_now
@@ -1542,3 +1547,856 @@ def test_optional_live_qdrant_roundtrip_when_configured() -> None:
             await embedder_32.aclose()
 
     asyncio.run(_run())
+
+
+def _cleanup_knowledge_api_pg_rows(
+    settings: Settings,
+    *,
+    user_ids: list[uuid.UUID],
+    slug_tag: str,
+    entity_ids: list[uuid.UUID] | None = None,
+    relation_ids: list[uuid.UUID] | None = None,
+    source_ids: list[uuid.UUID] | None = None,
+) -> None:
+    mgr = create_database_manager(settings)
+    slug_pattern = f"%{slug_tag}%"
+    eids = list(entity_ids or [])
+    rids = list(relation_ids or [])
+    sids = list(source_ids or [])
+    try:
+        with mgr.get_engine().begin() as conn:
+            found_eids = (
+                conn.execute(
+                    text(
+                        "SELECT id FROM knowledge_entities "
+                        "WHERE id = ANY(:eids) OR owner_id = ANY(:uids) OR slug LIKE :pat"
+                    ),
+                    {"eids": eids, "uids": user_ids, "pat": slug_pattern},
+                )
+                .scalars()
+                .all()
+            )
+            all_eids = list({*eids, *found_eids})
+
+            found_rids = (
+                conn.execute(
+                    text(
+                        "SELECT id FROM knowledge_relations "
+                        "WHERE id = ANY(:rids) OR owner_id = ANY(:uids) OR slug LIKE :pat"
+                    ),
+                    {"rids": rids, "uids": user_ids, "pat": slug_pattern},
+                )
+                .scalars()
+                .all()
+            )
+            all_rids = list({*rids, *found_rids})
+
+            found_sids = (
+                conn.execute(
+                    text(
+                        "SELECT id FROM knowledge_sources "
+                        "WHERE id = ANY(:sids) OR owner_id = ANY(:uids) OR title LIKE :pat"
+                    ),
+                    {"sids": sids, "uids": user_ids, "pat": slug_pattern},
+                )
+                .scalars()
+                .all()
+            )
+            all_sids = list({*sids, *found_sids})
+
+            found_fids = (
+                conn.execute(
+                    text(
+                        "SELECT id FROM knowledge_facts "
+                        "WHERE owner_id = ANY(:uids) "
+                        "OR relation_id = ANY(:rids) "
+                        "OR subject_entity_id = ANY(:eids) "
+                        "OR object_entity_id = ANY(:eids)"
+                    ),
+                    {"uids": user_ids, "rids": all_rids, "eids": all_eids},
+                )
+                .scalars()
+                .all()
+            )
+
+            conn.execute(
+                text(
+                    "DELETE FROM knowledge_semantic_outbox "
+                    "WHERE owner_id = ANY(:uids) OR source_id = ANY(:sids)"
+                ),
+                {"uids": user_ids, "sids": all_sids},
+            )
+            if found_fids or all_sids:
+                conn.execute(
+                    text(
+                        "DELETE FROM knowledge_fact_evidence "
+                        "WHERE fact_id = ANY(:fids) OR source_id = ANY(:sids)"
+                    ),
+                    {"fids": list(found_fids), "sids": all_sids},
+                )
+            if found_fids:
+                conn.execute(
+                    text("DELETE FROM knowledge_facts WHERE id = ANY(:fids)"),
+                    {"fids": list(found_fids)},
+                )
+            if all_sids or user_ids:
+                conn.execute(
+                    text(
+                        "DELETE FROM knowledge_document_segments "
+                        "WHERE owner_id = ANY(:uids) OR source_id = ANY(:sids)"
+                    ),
+                    {"uids": user_ids, "sids": all_sids},
+                )
+            if all_sids or user_ids:
+                conn.execute(
+                    text(
+                        "DELETE FROM knowledge_sources "
+                        "WHERE owner_id = ANY(:uids) OR id = ANY(:sids)"
+                    ),
+                    {"uids": user_ids, "sids": all_sids},
+                )
+            if all_rids or user_ids:
+                conn.execute(
+                    text(
+                        "DELETE FROM knowledge_relations "
+                        "WHERE owner_id = ANY(:uids) OR id = ANY(:rids)"
+                    ),
+                    {"uids": user_ids, "rids": all_rids},
+                )
+            if all_eids or user_ids:
+                conn.execute(
+                    text(
+                        "DELETE FROM knowledge_entities "
+                        "WHERE owner_id = ANY(:uids) OR id = ANY(:eids)"
+                    ),
+                    {"uids": user_ids, "eids": all_eids},
+                )
+            if user_ids:
+                conn.execute(
+                    text("DELETE FROM users WHERE id = ANY(:uids)"),
+                    {"uids": user_ids},
+                )
+    finally:
+        mgr.dispose()
+
+
+async def _register_pg_api_user(
+    client: Any,
+    *,
+    email: str,
+    display_name: str,
+    password: str,
+) -> tuple[uuid.UUID, dict[str, str]]:
+    reg = await client.post(
+        "/api/v1/auth/register",
+        json={"email": email, "display_name": display_name, "password": password},
+    )
+    assert reg.status_code == 201, reg.text
+    data = reg.json()
+    return uuid.UUID(data["user"]["id"]), {"Authorization": f"Bearer {data['access_token']}"}
+
+
+async def test_knowledge_api_postgres_scope_concurrency_hashes_versions_and_audit(
+    live_postgres_settings: Settings,
+    open_integration_app: Callable[..., Any],
+) -> None:
+    tag = uuid.uuid4().hex[:8]
+    pg_pw = "PG-Knowledge-API-40c-2026!"
+    created_user_ids: list[uuid.UUID] = []
+    created_entity_ids: list[uuid.UUID] = []
+    created_relation_ids: list[uuid.UUID] = []
+    created_source_ids: list[uuid.UUID] = []
+
+    app_settings = Settings(
+        _env_file=None,
+        app_name="Nexa-AI-Knowledge-API-PG-IT",
+        env="testing",
+        secret_key=SecretStr(secrets.token_urlsafe(48)),
+        database_url=live_postgres_settings.database_url,
+        cors_origins="http://localhost:3000",
+        allowed_hosts="testserver",
+        rate_limit_knowledge_mutation_requests=100,
+        rate_limit_knowledge_mutation_window_seconds=60,
+        rate_limit_knowledge_ingestion_requests=50,
+        rate_limit_knowledge_ingestion_window_seconds=60,
+        rate_limit_knowledge_query_requests=100,
+        rate_limit_knowledge_query_window_seconds=60,
+    )
+
+    try:
+        async with open_integration_app(settings=app_settings) as (app, client):
+            audit_events: list[SecurityAuditEvent] = []
+
+            async def _collect_audit(ev: Any) -> None:
+                if isinstance(ev, SecurityAuditEvent):
+                    audit_events.append(ev)
+
+            app.state.event_dispatcher.subscribe(SecurityAuditEvent, _collect_audit)
+
+            uid_a, hdr_a = await _register_pg_api_user(
+                client, email=f"kpg-a-{tag}@example.com", display_name="PG User A", password=pg_pw
+            )
+            uid_b, hdr_b = await _register_pg_api_user(
+                client, email=f"kpg-b-{tag}@example.com", display_name="PG User B", password=pg_pw
+            )
+            uid_adm, hdr_adm = await _register_pg_api_user(
+                client, email=f"kpg-adm-{tag}@example.com", display_name="PG Admin", password=pg_pw
+            )
+            created_user_ids.extend([uid_a, uid_b, uid_adm])
+
+            with create_unit_of_work(app.state.db_manager) as uow:
+                adm_row = uow.session.get(User, uid_adm)
+                assert adm_row is not None
+                adm_row.role = "admin"
+                uow.commit()
+
+            # 1. RBAC & scope isolation (including admin's own private resource -> 404).
+            assert (
+                await client.post(
+                    "/api/v1/knowledge/system/entities",
+                    headers=hdr_a,
+                    json={"slug": f"forb-{tag}", "name": "Forb", "entity_type": "concept"},
+                )
+            ).status_code == 403
+
+            ent_a = (
+                await client.post(
+                    "/api/v1/knowledge/entities",
+                    headers=hdr_a,
+                    json={"slug": f"ent-a-{tag}", "name": "Entity A", "entity_type": "concept"},
+                )
+            ).json()
+            created_entity_ids.append(uuid.UUID(ent_a["id"]))
+
+            adm_priv_ent = (
+                await client.post(
+                    "/api/v1/knowledge/entities",
+                    headers=hdr_adm,
+                    json={"slug": f"adm-priv-{tag}", "name": "Adm Priv", "entity_type": "concept"},
+                )
+            ).json()
+            created_entity_ids.append(uuid.UUID(adm_priv_ent["id"]))
+
+            assert (
+                await client.get(f"/api/v1/knowledge/entities/{ent_a['id']}", headers=hdr_b)
+            ).status_code == 404
+            assert (
+                await client.patch(
+                    f"/api/v1/knowledge/system/entities/{ent_a['id']}",
+                    headers=hdr_adm,
+                    json={"expected_version": 1, "name": "Nope"},
+                )
+            ).status_code == 404
+            assert (
+                await client.patch(
+                    f"/api/v1/knowledge/system/entities/{adm_priv_ent['id']}",
+                    headers=hdr_adm,
+                    json={"expected_version": 1, "name": "Own Priv Blocked"},
+                )
+            ).status_code == 404
+
+            sys_ent = (
+                await client.post(
+                    "/api/v1/knowledge/system/entities",
+                    headers=hdr_adm,
+                    json={"slug": f"sys-ent-{tag}", "name": "Sys Ent", "entity_type": "policy"},
+                )
+            ).json()
+            created_entity_ids.append(uuid.UUID(sys_ent["id"]))
+            assert (
+                await client.get(f"/api/v1/knowledge/entities/{sys_ent['id']}", headers=hdr_a)
+            ).status_code == 200
+            assert (
+                await client.patch(
+                    f"/api/v1/knowledge/entities/{sys_ent['id']}",
+                    headers=hdr_a,
+                    json={"expected_version": 1, "name": "Tamper"},
+                )
+            ).status_code == 403
+
+            # 2. Concurrent source creation with duplicate active content_hash on PG.
+            dup_hash = hashlib.sha256(f"pg-hash-{tag}".encode()).hexdigest()
+            audits_before_hash_race = len(audit_events)
+            conc_sources = await asyncio.gather(
+                *[
+                    client.post(
+                        "/api/v1/knowledge/sources",
+                        headers=hdr_a,
+                        json={
+                            "source_type": "manual",
+                            "title": f"PG Hash Src {tag} #{idx}",
+                            "content_hash": dup_hash,
+                        },
+                    )
+                    for idx in range(5)
+                ]
+            )
+            created_srcs = [r for r in conc_sources if r.status_code == 201]
+            conflict_srcs = [r for r in conc_sources if r.status_code == 409]
+            assert len(created_srcs) == 1
+            assert len(conflict_srcs) == 4
+            assert all(
+                r.json()["error"]["code"] == "knowledge_source_hash_conflict"
+                for r in conflict_srcs
+            )
+            src_a_id = uuid.UUID(created_srcs[0].json()["id"])
+            created_source_ids.append(src_a_id)
+            hash_audits = [
+                ev
+                for ev in audit_events[audits_before_hash_race:]
+                if ev.action == "knowledge.source_created"
+            ]
+            assert len(hash_audits) == 1
+
+            # Different user can use the same content_hash; archiving frees the hash for User A.
+            src_b = await client.post(
+                "/api/v1/knowledge/sources",
+                headers=hdr_b,
+                json={
+                    "source_type": "manual",
+                    "title": f"PG B Hash {tag}",
+                    "content_hash": dup_hash,
+                },
+            )
+            assert src_b.status_code == 201
+            created_source_ids.append(uuid.UUID(src_b.json()["id"]))
+
+            assert (
+                await client.post(
+                    f"/api/v1/knowledge/sources/{src_a_id}/archive",
+                    headers=hdr_a,
+                )
+            ).status_code == 200
+            src_a_reused = await client.post(
+                "/api/v1/knowledge/sources",
+                headers=hdr_a,
+                json={
+                    "source_type": "manual",
+                    "title": f"PG Reused Hash {tag}",
+                    "content_hash": dup_hash,
+                },
+            )
+            assert src_a_reused.status_code == 201
+            active_src_id = src_a_reused.json()["id"]
+            created_source_ids.append(uuid.UUID(active_src_id))
+
+            # 3. Concurrent expected_version updates -> 1 x 200 and 3 x 409 + 1 audit.
+            audits_before_ver = len(audit_events)
+            ver_resps = await asyncio.gather(
+                *[
+                    client.patch(
+                        f"/api/v1/knowledge/entities/{ent_a['id']}",
+                        headers=hdr_a,
+                        json={"expected_version": 1, "name": f"Race Name {idx}"},
+                    )
+                    for idx in range(4)
+                ]
+            )
+            ver_ok = [r for r in ver_resps if r.status_code == 200]
+            ver_conf = [r for r in ver_resps if r.status_code == 409]
+            assert len(ver_ok) == 1
+            assert len(ver_conf) == 3
+            assert ver_ok[0].json()["version"] == 2
+            assert all(r.json()["error"]["code"] == "knowledge_version_conflict" for r in ver_conf)
+            assert (
+                len(
+                    [
+                        ev
+                        for ev in audit_events[audits_before_ver:]
+                        if ev.action == "knowledge.entity_updated"
+                    ]
+                )
+                == 1
+            )
+
+            # 4. Relation deletion vs active facts + concurrent delete_relation vs create_fact race.
+            rel_busy = (
+                await client.post(
+                    "/api/v1/knowledge/relations",
+                    headers=hdr_a,
+                    json={"slug": f"rel-busy-{tag}", "name": "Busy Rel"},
+                )
+            ).json()
+            created_relation_ids.append(uuid.UUID(rel_busy["id"]))
+
+            secret_excerpt = f"PG_SECRET_EXCERPT_{tag}"
+            fact_created = (
+                await client.post(
+                    "/api/v1/knowledge/facts",
+                    headers=hdr_a,
+                    json={
+                        "subject_entity_id": ent_a["id"],
+                        "relation_id": rel_busy["id"],
+                        "object_value": "ground-truth",
+                        "object_datatype": "string",
+                        "valid_from": "2026-01-15T12:00:00Z",
+                        "valid_until": "2026-11-15T12:00:00Z",
+                        "evidence": [
+                            {
+                                "source_id": active_src_id,
+                                "locator": "p1",
+                                "excerpt": secret_excerpt,
+                            }
+                        ],
+                    },
+                )
+            )
+            assert fact_created.status_code == 201
+            fact_id = fact_created.json()["id"]
+
+            del_busy = await client.delete(
+                f"/api/v1/knowledge/relations/{rel_busy['id']}?expected_version=1",
+                headers=hdr_a,
+            )
+            assert del_busy.status_code == 409
+            assert del_busy.json()["error"]["code"] == "knowledge_relation_in_use"
+
+            # Concurrent delete_relation vs create_fact race -> invariant holds on PG.
+            rel_race = (
+                await client.post(
+                    "/api/v1/knowledge/relations",
+                    headers=hdr_a,
+                    json={"slug": f"rel-race-{tag}", "name": "Race Rel"},
+                )
+            ).json()
+            created_relation_ids.append(uuid.UUID(rel_race["id"]))
+
+            race_del, race_fact = await asyncio.gather(
+                client.delete(
+                    f"/api/v1/knowledge/relations/{rel_race['id']}?expected_version=1",
+                    headers=hdr_a,
+                ),
+                client.post(
+                    "/api/v1/knowledge/facts",
+                    headers=hdr_a,
+                    json={
+                        "subject_entity_id": ent_a["id"],
+                        "relation_id": rel_race["id"],
+                        "object_value": "race-val",
+                        "object_datatype": "string",
+                        "evidence": [{"source_id": active_src_id, "locator": "race-1"}],
+                    },
+                ),
+            )
+            assert race_del.status_code in (204, 409)
+            assert race_fact.status_code in (201, 404)
+            # Invariant: never both deleted relation AND created active fact.
+            assert not (race_del.status_code == 204 and race_fact.status_code == 201)
+
+            # 5. Independent temporal PATCH on TIMESTAMPTZ + failed-write audit suppression.
+            t_clr_until = await client.patch(
+                f"/api/v1/knowledge/facts/{fact_id}",
+                headers=hdr_a,
+                json={"expected_version": 1, "valid_until": None},
+            )
+            assert t_clr_until.status_code == 200
+            assert t_clr_until.json()["version"] == 2
+            assert t_clr_until.json()["valid_from"] is not None
+            assert t_clr_until.json()["valid_until"] is None
+
+            audits_before_bad_temporal = len(audit_events)
+            t_set_bounds = await client.patch(
+                f"/api/v1/knowledge/facts/{fact_id}",
+                headers=hdr_a,
+                json={"expected_version": 2, "valid_from": None},
+            )
+            assert t_set_bounds.status_code == 200
+            assert t_set_bounds.json()["version"] == 3
+            assert t_set_bounds.json()["valid_from"] is None
+
+            t_invalid = await client.patch(
+                f"/api/v1/knowledge/facts/{fact_id}",
+                headers=hdr_a,
+                json={
+                    "expected_version": 3,
+                    "valid_from": "2026-12-01T00:00:00Z",
+                    "valid_until": "2026-01-01T00:00:00Z",
+                },
+            )
+            assert t_invalid.status_code == 422
+            # Only the valid v2->v3 transition emitted an audit event, not the failed 422.
+            assert (
+                len(
+                    [
+                        ev
+                        for ev in audit_events[audits_before_bad_temporal:]
+                        if ev.action == "knowledge.fact_updated"
+                    ]
+                )
+                == 1
+            )
+
+            # Confirm zero raw secrets or titles leaked into any audit event metadata.
+            for ev in audit_events:
+                for _k, val in ev.metadata:
+                    assert secret_excerpt not in str(val)
+                    assert tag not in str(val)
+    finally:
+        _cleanup_knowledge_api_pg_rows(
+            live_postgres_settings,
+            user_ids=created_user_ids,
+            slug_tag=tag,
+            entity_ids=created_entity_ids,
+            relation_ids=created_relation_ids,
+            source_ids=created_source_ids,
+        )
+
+
+async def test_knowledge_api_postgres_archive_graph_pagination_semantic_reauth_and_rate_limits(
+    live_postgres_settings: Settings,
+    open_integration_app: Callable[..., Any],
+) -> None:
+    from nexa_ai.knowledge.embeddings import DeterministicMockEmbeddingProvider
+    from nexa_ai.knowledge.qdrant import SemanticSearchFilter, VectorPoint, VectorSearchHit
+
+    class _MixedPgSemanticIndex:
+        def __init__(self) -> None:
+            self.hits: list[VectorSearchHit] = []
+
+        async def ready(self) -> bool:
+            return True
+
+        async def ensure_collection(
+            self, collection_name: str, *, vector_size: int, distance: Any = "Cosine"
+        ) -> None:
+            del collection_name, vector_size, distance
+
+        async def upsert_points(
+            self, collection_name: str, points: Sequence[VectorPoint], *, expected_dimensions: int
+        ) -> None:
+            del collection_name, points, expected_dimensions
+
+        async def delete_points(self, collection_name: str, point_ids: Sequence[uuid.UUID]) -> None:
+            del collection_name, point_ids
+
+        async def search(
+            self,
+            collection_name: str,
+            *,
+            query_vector: Sequence[float],
+            search_filter: SemanticSearchFilter,
+            limit: int = 10,
+            score_threshold: float | None = None,
+        ) -> tuple[VectorSearchHit, ...]:
+            del collection_name, query_vector, search_filter, score_threshold
+            return tuple(self.hits[:limit])
+
+        async def aclose(self) -> None:
+            return None
+
+    tag = uuid.uuid4().hex[:8]
+    pg_pw = "PG-Knowledge-Graph-40c-2026!"
+    created_user_ids: list[uuid.UUID] = []
+    created_entity_ids: list[uuid.UUID] = []
+    created_relation_ids: list[uuid.UUID] = []
+    created_source_ids: list[uuid.UUID] = []
+
+    app_settings = Settings(
+        _env_file=None,
+        app_name="Nexa-AI-Knowledge-Graph-PG-IT",
+        env="testing",
+        secret_key=SecretStr(secrets.token_urlsafe(48)),
+        database_url=live_postgres_settings.database_url,
+        cors_origins="http://localhost:3000",
+        allowed_hosts="testserver",
+        embedding_provider="mock",
+        qdrant_url="http://127.0.0.1:6333",
+        rate_limit_knowledge_mutation_requests=100,
+        rate_limit_knowledge_mutation_window_seconds=60,
+        rate_limit_knowledge_ingestion_requests=50,
+        rate_limit_knowledge_ingestion_window_seconds=60,
+        rate_limit_knowledge_query_requests=4,
+        rate_limit_knowledge_query_window_seconds=60,
+    )
+
+    try:
+        async with open_integration_app(settings=app_settings) as (app, client):
+            uid_a, hdr_a = await _register_pg_api_user(
+                client, email=f"kgraph-a-{tag}@example.com", display_name="Graph A", password=pg_pw
+            )
+            uid_b, hdr_b = await _register_pg_api_user(
+                client, email=f"kgraph-b-{tag}@example.com", display_name="Graph B", password=pg_pw
+            )
+            uid_adm, hdr_adm = await _register_pg_api_user(
+                client,
+                email=f"kgraph-adm-{tag}@example.com",
+                display_name="Graph Adm",
+                password=pg_pw,
+            )
+            created_user_ids.extend([uid_a, uid_b, uid_adm])
+
+            with create_unit_of_work(app.state.db_manager) as uow:
+                adm_row = uow.session.get(User, uid_adm)
+                assert adm_row is not None
+                adm_row.role = "admin"
+                uow.commit()
+
+            # 1. Document acquisition, segments, idempotent archive & outbox cleanup on PG.
+            doc_a_active = (
+                await client.post(
+                    "/api/v1/knowledge/acquire/document",
+                    headers=hdr_a,
+                    json={
+                        "title": f"PG Doc Active {tag}",
+                        "format": "markdown",
+                        "content": "# Root\n\nActive PostgreSQL grounded knowledge.",
+                    },
+                )
+            ).json()
+            created_source_ids.append(uuid.UUID(doc_a_active["source"]["id"]))
+
+            doc_a_arch = (
+                await client.post(
+                    "/api/v1/knowledge/acquire/document",
+                    headers=hdr_a,
+                    json={
+                        "title": f"PG Doc Archived {tag}",
+                        "format": "plain_text",
+                        "content": "To be archived on PostgreSQL.",
+                    },
+                )
+            ).json()
+            arch_src_id = doc_a_arch["source"]["id"]
+            created_source_ids.append(uuid.UUID(arch_src_id))
+
+            assert (
+                await client.get(f"/api/v1/knowledge/sources/{arch_src_id}/segments", headers=hdr_a)
+            ).status_code == 200
+            assert (
+                await client.post(f"/api/v1/knowledge/sources/{arch_src_id}/archive", headers=hdr_a)
+            ).status_code == 200
+            assert (
+                await client.post(f"/api/v1/knowledge/sources/{arch_src_id}/archive", headers=hdr_a)
+            ).status_code == 200
+            assert (
+                await client.get(f"/api/v1/knowledge/sources/{arch_src_id}/segments", headers=hdr_a)
+            ).status_code == 404
+            src_get = await client.get(f"/api/v1/knowledge/sources/{arch_src_id}", headers=hdr_a)
+            assert src_get.status_code == 200
+            assert src_get.json()["status"] == "archived"
+
+            with create_unit_of_work(app.state.db_manager) as uow:
+                del_jobs = [
+                    j
+                    for j in KnowledgeSemanticOutboxRepository(uow.session).list_for_source(
+                        uuid.UUID(arch_src_id)
+                    )
+                    if j.operation == "delete"
+                ]
+                assert len(del_jobs) == 1
+
+            doc_b = (
+                await client.post(
+                    "/api/v1/knowledge/acquire/document",
+                    headers=hdr_b,
+                    json={
+                        "title": f"PG Doc B {tag}",
+                        "format": "plain_text",
+                        "content": "User B confidential segment.",
+                    },
+                )
+            ).json()
+            created_source_ids.append(uuid.UUID(doc_b["source"]["id"]))
+
+            doc_sys = (
+                await client.post(
+                    "/api/v1/knowledge/system/acquire/document",
+                    headers=hdr_adm,
+                    json={
+                        "title": f"PG Doc Sys {tag}",
+                        "format": "plain_text",
+                        "content": "Shared system document.",
+                    },
+                )
+            ).json()
+            created_source_ids.append(uuid.UUID(doc_sys["source"]["id"]))
+
+            # 2. Visibility before pagination limits + shared system-entity traversal.
+            sys_hub = (
+                await client.post(
+                    "/api/v1/knowledge/system/entities",
+                    headers=hdr_adm,
+                    json={"slug": f"hub-{tag}", "name": "Sys Hub", "entity_type": "concept"},
+                )
+            ).json()
+            e_a1 = (
+                await client.post(
+                    "/api/v1/knowledge/entities",
+                    headers=hdr_a,
+                    json={"slug": f"ua-1-{tag}", "name": "UA 1", "entity_type": "concept"},
+                )
+            ).json()
+            e_a2 = (
+                await client.post(
+                    "/api/v1/knowledge/entities",
+                    headers=hdr_a,
+                    json={"slug": f"ua-2-{tag}", "name": "UA 2", "entity_type": "concept"},
+                )
+            ).json()
+            e_b1 = (
+                await client.post(
+                    "/api/v1/knowledge/entities",
+                    headers=hdr_b,
+                    json={"slug": f"ub-1-{tag}", "name": "UB Secret", "entity_type": "concept"},
+                )
+            ).json()
+            created_entity_ids.extend(
+                [uuid.UUID(x["id"]) for x in (sys_hub, e_a1, e_a2, e_b1)]
+            )
+
+            rel_sys = (
+                await client.post(
+                    "/api/v1/knowledge/system/relations",
+                    headers=hdr_adm,
+                    json={"slug": f"connects-{tag}", "name": "Connects"},
+                )
+            ).json()
+            created_relation_ids.append(uuid.UUID(rel_sys["id"]))
+
+            await client.post(
+                "/api/v1/knowledge/facts",
+                headers=hdr_a,
+                json={
+                    "subject_entity_id": e_a1["id"],
+                    "relation_id": rel_sys["id"],
+                    "object_entity_id": sys_hub["id"],
+                    "evidence": [
+                        {"source_id": doc_a_active["source"]["id"], "locator": "edge-a1"}
+                    ],
+                },
+            )
+            await client.post(
+                "/api/v1/knowledge/facts",
+                headers=hdr_b,
+                json={
+                    "subject_entity_id": sys_hub["id"],
+                    "relation_id": rel_sys["id"],
+                    "object_entity_id": e_b1["id"],
+                    "evidence": [{"source_id": doc_b["source"]["id"], "locator": "edge-b1"}],
+                },
+            )
+
+            page1 = await client.get(
+                f"/api/v1/knowledge/entities?scope=user&query={tag}&limit=1&offset=0",
+                headers=hdr_a,
+            )
+            assert page1.status_code == 200
+            assert page1.json()["total"] == 2
+            assert page1.json()["has_more"] is True
+            assert len(page1.json()["items"]) == 1
+            page2 = await client.get(
+                f"/api/v1/knowledge/entities?scope=user&query={tag}&limit=1&offset=1",
+                headers=hdr_a,
+            )
+            assert page2.status_code == 200
+            assert page2.json()["total"] == 2
+            assert page2.json()["has_more"] is False
+            assert {page1.json()["items"][0]["id"], page2.json()["items"][0]["id"]} == {
+                e_a1["id"],
+                e_a2["id"],
+            }
+
+            # Query call #1: traverse from UA 1 through shared Sys Hub -> must NOT expose UB Secret.
+            trav = await client.post(
+                "/api/v1/knowledge/graph/traverse",
+                headers=hdr_a,
+                json={"root_entity_id": e_a1["id"], "max_depth": 3, "direction": "outgoing"},
+            )
+            assert trav.status_code == 200
+            trav_node_ids = {n["id"] for n in trav.json()["nodes"]}
+            assert trav_node_ids == {e_a1["id"], sys_hub["id"]}
+            assert e_b1["id"] not in trav_node_ids
+
+            # Query call #2: shortest path to User B's secret returns 404 (invisible target).
+            assert (
+                await client.post(
+                    "/api/v1/knowledge/graph/shortest-path",
+                    headers=hdr_a,
+                    json={"source_entity_id": e_a1["id"], "target_entity_id": e_b1["id"]},
+                )
+            ).status_code == 404
+
+            # 3. Semantic search PostgreSQL reauthorization (Query calls #3 & #4).
+            fake_index = _MixedPgSemanticIndex()
+            fake_index.hits = [
+                VectorSearchHit(
+                    point_id=uuid.UUID(doc_a_active["segments"][0]["id"]),
+                    score=0.99,
+                    payload=MappingProxyType({"source_id": doc_a_active["source"]["id"]}),
+                ),
+                VectorSearchHit(
+                    point_id=uuid.UUID(doc_a_arch["segments"][0]["id"]),
+                    score=0.98,
+                    payload=MappingProxyType({"source_id": arch_src_id}),
+                ),
+                VectorSearchHit(
+                    point_id=uuid.UUID(doc_b["segments"][0]["id"]),
+                    score=0.97,
+                    payload=MappingProxyType({"source_id": doc_b["source"]["id"]}),
+                ),
+                VectorSearchHit(
+                    point_id=uuid.UUID(doc_sys["segments"][0]["id"]),
+                    score=0.96,
+                    payload=MappingProxyType({"source_id": doc_sys["source"]["id"]}),
+                ),
+            ]
+            app.state.embedding_provider = DeterministicMockEmbeddingProvider(dimensions=16)
+            app.state.qdrant_index = fake_index
+
+            sem_all = await client.post(
+                "/api/v1/knowledge/search/semantic",
+                headers=hdr_a,
+                json={"query": "grounded", "include_system": True, "limit": 10},
+            )
+            assert sem_all.status_code == 200
+            assert {h["source"]["id"] for h in sem_all.json()["hits"]} == {
+                doc_a_active["source"]["id"],
+                doc_sys["source"]["id"],
+            }
+
+            sem_user = await client.post(
+                "/api/v1/knowledge/search/semantic",
+                headers=hdr_a,
+                json={"query": "grounded", "include_system": False, "limit": 10},
+            )
+            assert sem_user.status_code == 200
+            assert [h["source"]["id"] for h in sem_user.json()["hits"]] == [
+                doc_a_active["source"]["id"]
+            ]
+
+            # 4. Rate limit on shared app.state: 5th query for User A -> 429 + Retry-After,
+            #    while User B succeeds and User A calling /system/* still gets 403.
+            rl_hit = await client.post(
+                "/api/v1/knowledge/search/semantic",
+                headers=hdr_a,
+                json={"query": "grounded", "limit": 5},
+            )
+            assert rl_hit.status_code == 429
+            assert "Retry-After" in rl_hit.headers
+
+            b_sem = await client.post(
+                "/api/v1/knowledge/search/semantic",
+                headers=hdr_b,
+                json={"query": "confidential", "include_system": False, "limit": 5},
+            )
+            assert b_sem.status_code == 200
+            assert [h["source"]["id"] for h in b_sem.json()["hits"]] == [
+                doc_b["source"]["id"]
+            ]
+
+            assert (
+                await client.post(
+                    "/api/v1/knowledge/system/entities",
+                    headers=hdr_a,
+                    json={"slug": f"forb-rl-{tag}", "name": "Forb", "entity_type": "concept"},
+                )
+            ).status_code == 403
+    finally:
+        _cleanup_knowledge_api_pg_rows(
+            live_postgres_settings,
+            user_ids=created_user_ids,
+            slug_tag=tag,
+            entity_ids=created_entity_ids,
+            relation_ids=created_relation_ids,
+            source_ids=created_source_ids,
+        )

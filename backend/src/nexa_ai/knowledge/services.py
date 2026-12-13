@@ -22,7 +22,7 @@ import uuid
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy.exc import IntegrityError
@@ -50,14 +50,18 @@ from nexa_ai.knowledge.contracts import (
     KnowledgeRelationSpec,
     KnowledgeScope,
     KnowledgeSourceSpec,
+    KnowledgeStatus,
     ObjectDatatype,
     SourceType,
     VerificationStatus,
+    _has_ascii_control_chars,
+    _require_valid_utf8,
     normalize_aliases,
     normalize_entity_type,
     normalize_knowledge_description,
     normalize_knowledge_name,
     normalize_knowledge_slug,
+    normalize_utc_datetime,
     validate_confidence,
     validate_content_hash,
     validate_knowledge_metadata,
@@ -82,12 +86,57 @@ from nexa_ai.knowledge.repositories import (
 )
 
 
+class _UnsetType:
+    """Sentinel distinguishing omitted PATCH fields from explicit None."""
+
+
+UNSET = _UnsetType()
+
+
 def _require_expected_version(expected_version: int) -> None:
-    if expected_version < 1:
+    if (
+        isinstance(expected_version, bool)
+        or not isinstance(expected_version, int)
+        or expected_version < 1
+    ):
         raise ValidationError(
             "expected_version must be >= 1.",
             details={"field": "expected_version"},
         )
+
+
+def _enforce_required_scope(
+    record: KnowledgeEntity | KnowledgeRelation | KnowledgeSource | KnowledgeFact,
+    *,
+    required_scope: KnowledgeScope | None,
+    resource_name: str,
+) -> None:
+    if required_scope is not None and record.scope != required_scope:
+        raise NotFoundError(f"{resource_name.capitalize()} not found.")
+
+
+def _as_utc_or_none(value: datetime | None) -> datetime | None:
+    if value is None:
+        return None
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+
+
+def _is_source_content_hash_conflict(exc: IntegrityError) -> bool:
+    diag = getattr(exc.orig, "diag", None)
+    constraint_name = getattr(diag, "constraint_name", None)
+    if constraint_name in {
+        "uq_knowledge_sources_system_content_hash",
+        "uq_knowledge_sources_owner_content_hash",
+    }:
+        return True
+    msg = str(exc.orig).lower()
+    return (
+        "uq_knowledge_sources_system_content_hash" in msg
+        or "uq_knowledge_sources_owner_content_hash" in msg
+        or "unique constraint failed: knowledge_sources.content_hash" in msg
+        or "unique constraint failed: knowledge_sources.owner_id, knowledge_sources.content_hash"
+        in msg
+    )
 
 
 def _resolve_actor_scope(
@@ -438,10 +487,40 @@ def _same_fact_target(a: KnowledgeFact, b: KnowledgeFact) -> bool:
 
 
 @dataclass(frozen=True, slots=True)
+class KnowledgeEntityListPage:
+    """Paginated slice of immutable ``KnowledgeEntitySpec`` items."""
+
+    items: tuple[KnowledgeEntitySpec, ...]
+    total: int
+    limit: int
+    offset: int
+
+
+@dataclass(frozen=True, slots=True)
 class KnowledgeFactPage:
     """Paginated slice of immutable ``KnowledgeFactSpec`` items."""
 
     items: tuple[KnowledgeFactSpec, ...]
+    total: int
+    limit: int
+    offset: int
+
+
+@dataclass(frozen=True, slots=True)
+class KnowledgeRelationPage:
+    """Paginated slice of immutable ``KnowledgeRelationSpec`` items."""
+
+    items: tuple[KnowledgeRelationSpec, ...]
+    total: int
+    limit: int
+    offset: int
+
+
+@dataclass(frozen=True, slots=True)
+class KnowledgeSourcePage:
+    """Paginated slice of immutable ``KnowledgeSourceSpec`` items."""
+
+    items: tuple[KnowledgeSourceSpec, ...]
     total: int
     limit: int
     offset: int
@@ -503,6 +582,47 @@ class KnowledgeService:
             uow.session.refresh(entity)
             return KnowledgeEntitySpec.from_orm_model(entity)
 
+    def list_entities(
+        self,
+        *,
+        actor_user_id: uuid.UUID | None = None,
+        limit: int = 50,
+        offset: int = 0,
+        scope: KnowledgeScope | None = None,
+        status: KnowledgeStatus | None = None,
+        entity_type: str | None = None,
+        query: str = "",
+    ) -> KnowledgeEntityListPage:
+        """List non-deleted (or status-filtered) entities visible to ``actor_user_id``."""
+        if not isinstance(query, str):
+            raise ValidationError("query must be a string.", details={"field": "query"})
+        _require_valid_utf8(query, field="query")
+        if _has_ascii_control_chars(query):
+            raise ValidationError(
+                "query cannot contain control characters.",
+                details={"field": "query"},
+            )
+        if len(query) > 200:
+            raise ValidationError("query cannot exceed 200 characters.", details={"field": "query"})
+        clean_type = normalize_entity_type(entity_type) if entity_type is not None else None
+        page_req = PageRequest(limit=limit, offset=offset)
+        with self._uow_factory() as uow:
+            repo = KnowledgeEntityRepository(uow.session)
+            page = repo.list_visible(
+                actor_user_id=actor_user_id,
+                page=page_req,
+                scope=scope,
+                status=status,
+                entity_type=clean_type,
+                query=query,
+            )
+            return KnowledgeEntityListPage(
+                items=tuple(KnowledgeEntitySpec.from_orm_model(item) for item in page.items),
+                total=page.total,
+                limit=page.limit,
+                offset=page.offset,
+            )
+
     def get_entity(
         self,
         entity_id: uuid.UUID,
@@ -527,6 +647,7 @@ class KnowledgeService:
         metadata: Mapping[str, Any] | None = None,
         actor_user_id: uuid.UUID | None = None,
         is_admin: bool = False,
+        required_scope: KnowledgeScope | None = None,
     ) -> KnowledgeEntitySpec:
         _require_expected_version(expected_version)
 
@@ -539,6 +660,11 @@ class KnowledgeService:
             )
             if entity is None:
                 raise NotFoundError("Knowledge entity not found.")
+            _enforce_required_scope(
+                entity,
+                required_scope=required_scope,
+                resource_name="knowledge entity",
+            )
             _assert_mutation_permission(
                 entity,
                 actor_user_id=actor_user_id,
@@ -587,6 +713,7 @@ class KnowledgeService:
         expected_version: int,
         actor_user_id: uuid.UUID | None = None,
         is_admin: bool = False,
+        required_scope: KnowledgeScope | None = None,
     ) -> KnowledgeEntitySpec:
         _require_expected_version(expected_version)
 
@@ -599,6 +726,11 @@ class KnowledgeService:
             )
             if entity is None:
                 raise NotFoundError("Knowledge entity not found.")
+            _enforce_required_scope(
+                entity,
+                required_scope=required_scope,
+                resource_name="knowledge entity",
+            )
             _assert_mutation_permission(
                 entity,
                 actor_user_id=actor_user_id,
@@ -677,6 +809,174 @@ class KnowledgeService:
             uow.session.refresh(relation)
             return KnowledgeRelationSpec.from_orm_model(relation)
 
+    def list_relations(
+        self,
+        *,
+        actor_user_id: uuid.UUID | None = None,
+        limit: int = 50,
+        offset: int = 0,
+        scope: KnowledgeScope | None = None,
+        status: KnowledgeStatus | None = None,
+        query: str = "",
+    ) -> KnowledgeRelationPage:
+        """List non-deleted (or status-filtered) relations visible to ``actor_user_id``."""
+        if not isinstance(query, str):
+            raise ValidationError("query must be a string.", details={"field": "query"})
+        _require_valid_utf8(query, field="query")
+        if _has_ascii_control_chars(query):
+            raise ValidationError(
+                "query cannot contain control characters.",
+                details={"field": "query"},
+            )
+        if len(query) > 200:
+            raise ValidationError("query cannot exceed 200 characters.", details={"field": "query"})
+        page_req = PageRequest(limit=limit, offset=offset)
+        with self._uow_factory() as uow:
+            repo = KnowledgeRelationRepository(uow.session)
+            page = repo.list_visible(
+                actor_user_id=actor_user_id,
+                page=page_req,
+                scope=scope,
+                status=status,
+                query=query,
+            )
+            return KnowledgeRelationPage(
+                items=tuple(KnowledgeRelationSpec.from_orm_model(item) for item in page.items),
+                total=page.total,
+                limit=page.limit,
+                offset=page.offset,
+            )
+
+    def get_relation(
+        self,
+        relation_id: uuid.UUID,
+        *,
+        actor_user_id: uuid.UUID | None = None,
+    ) -> KnowledgeRelationSpec:
+        """Retrieve a visible non-deleted knowledge relation."""
+        with self._uow_factory() as uow:
+            repo = KnowledgeRelationRepository(uow.session)
+            relation = repo.get_visible_by_id(relation_id, actor_user_id=actor_user_id)
+            if relation is None:
+                raise NotFoundError("Knowledge relation not found.")
+            return KnowledgeRelationSpec.from_orm_model(relation)
+
+    def update_relation(
+        self,
+        relation_id: uuid.UUID,
+        *,
+        expected_version: int,
+        name: str | None = None,
+        description: str | None = None,
+        metadata: Mapping[str, Any] | None = None,
+        actor_user_id: uuid.UUID | None = None,
+        is_admin: bool = False,
+        required_scope: KnowledgeScope | None = None,
+    ) -> KnowledgeRelationSpec:
+        """Update mutable descriptive fields on a relation with ``expected_version``."""
+        _require_expected_version(expected_version)
+
+        with self._uow_factory() as uow:
+            repo = KnowledgeRelationRepository(uow.session)
+            relation = repo.get_visible_by_id(
+                relation_id,
+                actor_user_id=actor_user_id,
+                for_update=True,
+            )
+            if relation is None:
+                raise NotFoundError("Knowledge relation not found.")
+            _enforce_required_scope(
+                relation,
+                required_scope=required_scope,
+                resource_name="knowledge relation",
+            )
+            _assert_mutation_permission(
+                relation,
+                actor_user_id=actor_user_id,
+                is_admin=is_admin,
+                resource_name="knowledge relation",
+            )
+            if relation.version != expected_version:
+                raise ConflictError(
+                    "Knowledge relation version conflict.",
+                    error_code="knowledge_version_conflict",
+                )
+
+            changed = False
+            if name is not None:
+                clean_name = normalize_knowledge_name(name, max_length=120)
+                if clean_name != relation.name:
+                    relation.name = clean_name
+                    changed = True
+            if description is not None:
+                clean_desc = normalize_knowledge_description(description)
+                if clean_desc != relation.description:
+                    relation.description = clean_desc
+                    changed = True
+            if metadata is not None:
+                clean_meta = validate_knowledge_metadata(metadata)
+                if clean_meta != relation.metadata_json:
+                    relation.metadata_json = clean_meta
+                    changed = True
+
+            if changed:
+                relation.version += 1
+                uow.session.flush()
+                uow.commit()
+                uow.session.refresh(relation)
+            return KnowledgeRelationSpec.from_orm_model(relation)
+
+    def delete_relation(
+        self,
+        relation_id: uuid.UUID,
+        *,
+        expected_version: int,
+        actor_user_id: uuid.UUID | None = None,
+        is_admin: bool = False,
+        required_scope: KnowledgeScope | None = None,
+    ) -> KnowledgeRelationSpec:
+        """Soft-delete a knowledge relation unless referenced by active facts."""
+        _require_expected_version(expected_version)
+
+        with self._uow_factory() as uow:
+            repo = KnowledgeRelationRepository(uow.session)
+            fact_repo = KnowledgeFactRepository(uow.session)
+            relation = repo.get_visible_by_id(
+                relation_id,
+                actor_user_id=actor_user_id,
+                for_update=True,
+            )
+            if relation is None:
+                raise NotFoundError("Knowledge relation not found.")
+            _enforce_required_scope(
+                relation,
+                required_scope=required_scope,
+                resource_name="knowledge relation",
+            )
+            _assert_mutation_permission(
+                relation,
+                actor_user_id=actor_user_id,
+                is_admin=is_admin,
+                resource_name="knowledge relation",
+            )
+            if relation.version != expected_version:
+                raise ConflictError(
+                    "Knowledge relation version conflict.",
+                    error_code="knowledge_version_conflict",
+                )
+            if fact_repo.has_active_facts_for_relation(relation.id):
+                raise ConflictError(
+                    "Cannot delete a knowledge relation referenced by active facts.",
+                    error_code="knowledge_relation_in_use",
+                )
+            relation.status = "deleted"
+            relation.deleted_at = utc_now()
+            relation.version += 1
+            uow.session.flush()
+            uow.commit()
+            uow.session.refresh(relation)
+            return KnowledgeRelationSpec.from_orm_model(relation)
+
     def create_source(
         self,
         *,
@@ -716,25 +1016,72 @@ class KnowledgeService:
                 metadata_json=clean_meta,
             )
             repo.add(source)
-            uow.session.flush()
-            uow.commit()
+            try:
+                uow.session.flush()
+                uow.commit()
+            except IntegrityError as exc:
+                uow.rollback()
+                if clean_hash is not None and _is_source_content_hash_conflict(exc):
+                    raise ConflictError(
+                        "Active knowledge source with this content_hash already exists "
+                        "in this scope.",
+                        error_code="knowledge_source_hash_conflict",
+                    ) from exc
+                raise
             uow.session.refresh(source)
             return KnowledgeSourceSpec.from_orm_model(source)
 
-    def archive_source(
+    def list_sources(
+        self,
+        *,
+        actor_user_id: uuid.UUID | None = None,
+        limit: int = 50,
+        offset: int = 0,
+        scope: KnowledgeScope | None = None,
+        status: KnowledgeStatus | None = None,
+        source_type: SourceType | None = None,
+    ) -> KnowledgeSourcePage:
+        """List non-deleted (or status-filtered) sources visible to ``actor_user_id``."""
+        page_req = PageRequest(limit=limit, offset=offset)
+        with self._uow_factory() as uow:
+            repo = KnowledgeSourceRepository(uow.session)
+            page = repo.list_visible(
+                actor_user_id=actor_user_id,
+                page=page_req,
+                scope=scope,
+                status=status,
+                source_type=source_type,
+            )
+            return KnowledgeSourcePage(
+                items=tuple(KnowledgeSourceSpec.from_orm_model(item) for item in page.items),
+                total=page.total,
+                limit=page.limit,
+                offset=page.offset,
+            )
+
+    def get_source(
+        self,
+        source_id: uuid.UUID,
+        *,
+        actor_user_id: uuid.UUID | None = None,
+    ) -> KnowledgeSourceSpec:
+        """Retrieve a visible non-deleted knowledge source."""
+        with self._uow_factory() as uow:
+            repo = KnowledgeSourceRepository(uow.session)
+            source = repo.get_visible_by_id(source_id, actor_user_id=actor_user_id)
+            if source is None:
+                raise NotFoundError("Knowledge source not found.")
+            return KnowledgeSourceSpec.from_orm_model(source)
+
+    def archive_source_with_change(
         self,
         source_id: uuid.UUID,
         *,
         actor_user_id: uuid.UUID | None = None,
         is_admin: bool = False,
-    ) -> KnowledgeSourceSpec:
-        """Archive an active source, hiding segments while preserving fact provenance.
-
-        Archival is idempotent: calling ``archive_source`` on an already-archived
-        source returns its current specification without modifying timestamps.
-        Unlike deletion, archival can later be superseded by a new active source
-        with the same ``content_hash``.
-        """
+        required_scope: KnowledgeScope | None = None,
+    ) -> tuple[KnowledgeSourceSpec, bool]:
+        """Archive an active source and return ``(spec, changed)``."""
         with self._uow_factory() as uow:
             repo = KnowledgeSourceRepository(uow.session)
             source = repo.get_visible_by_id(
@@ -744,6 +1091,11 @@ class KnowledgeService:
             )
             if source is None:
                 raise NotFoundError("Knowledge source not found.")
+            _enforce_required_scope(
+                source,
+                required_scope=required_scope,
+                resource_name="knowledge source",
+            )
             _assert_mutation_permission(
                 source,
                 actor_user_id=actor_user_id,
@@ -751,14 +1103,37 @@ class KnowledgeService:
                 resource_name="knowledge source",
             )
             if source.status == "archived":
-                return KnowledgeSourceSpec.from_orm_model(source)
+                return KnowledgeSourceSpec.from_orm_model(source), False
             source.status = "archived"
             source.deleted_at = None
             uow.session.flush()
             _enqueue_source_cleanup_outbox(uow.session, source=source)
             uow.commit()
             uow.session.refresh(source)
-            return KnowledgeSourceSpec.from_orm_model(source)
+            return KnowledgeSourceSpec.from_orm_model(source), True
+
+    def archive_source(
+        self,
+        source_id: uuid.UUID,
+        *,
+        actor_user_id: uuid.UUID | None = None,
+        is_admin: bool = False,
+        required_scope: KnowledgeScope | None = None,
+    ) -> KnowledgeSourceSpec:
+        """Archive an active source, hiding segments while preserving fact provenance.
+
+        Archival is idempotent: calling ``archive_source`` on an already-archived
+        source returns its current specification without modifying timestamps.
+        Unlike deletion, archival can later be superseded by a new active source
+        with the same ``content_hash``.
+        """
+        spec, _changed = self.archive_source_with_change(
+            source_id,
+            actor_user_id=actor_user_id,
+            is_admin=is_admin,
+            required_scope=required_scope,
+        )
+        return spec
 
     def delete_source(
         self,
@@ -766,6 +1141,7 @@ class KnowledgeService:
         *,
         actor_user_id: uuid.UUID | None = None,
         is_admin: bool = False,
+        required_scope: KnowledgeScope | None = None,
     ) -> KnowledgeSourceSpec:
         """Soft-delete a visible source while preserving fact evidence provenance.
 
@@ -781,6 +1157,11 @@ class KnowledgeService:
             )
             if source is None:
                 raise NotFoundError("Knowledge source not found.")
+            _enforce_required_scope(
+                source,
+                required_scope=required_scope,
+                resource_name="knowledge source",
+            )
             _assert_mutation_permission(
                 source,
                 actor_user_id=actor_user_id,
@@ -868,6 +1249,20 @@ class KnowledgeService:
             assert loaded is not None
             return KnowledgeFactSpec.from_orm_model(loaded)
 
+    def get_fact(
+        self,
+        fact_id: uuid.UUID,
+        *,
+        actor_user_id: uuid.UUID | None = None,
+    ) -> KnowledgeFactSpec:
+        """Retrieve a visible non-deleted fact with eager-loaded evidence links."""
+        with self._uow_factory() as uow:
+            fact_repo = KnowledgeFactRepository(uow.session)
+            fact = fact_repo.get_visible_by_id(fact_id, actor_user_id=actor_user_id)
+            if fact is None:
+                raise NotFoundError("Knowledge fact not found.")
+            return KnowledgeFactSpec.from_orm_model(fact)
+
     def add_fact_evidence(
         self,
         fact_id: uuid.UUID,
@@ -875,6 +1270,7 @@ class KnowledgeService:
         evidence: EvidenceInput,
         actor_user_id: uuid.UUID | None = None,
         is_admin: bool = False,
+        required_scope: KnowledgeScope | None = None,
     ) -> KnowledgeFactSpec:
         with self._uow_factory() as uow:
             source_repo = KnowledgeSourceRepository(uow.session)
@@ -894,8 +1290,13 @@ class KnowledgeService:
                 actor_user_id=actor_user_id,
                 for_update=True,
             )
-            if fact is None:
+            if fact is None or fact.status != "active":
                 raise NotFoundError("Knowledge fact not found.")
+            _enforce_required_scope(
+                fact,
+                required_scope=required_scope,
+                resource_name="knowledge fact",
+            )
             _assert_mutation_permission(
                 fact,
                 actor_user_id=actor_user_id,
@@ -939,12 +1340,13 @@ class KnowledgeService:
         expected_version: int,
         confidence: float | None = None,
         verification_status: VerificationStatus | None = None,
-        valid_from: datetime | None = None,
-        valid_until: datetime | None = None,
+        valid_from: datetime | None | _UnsetType = UNSET,
+        valid_until: datetime | None | _UnsetType = UNSET,
         update_temporal_bounds: bool = False,
         metadata: Mapping[str, Any] | None = None,
         actor_user_id: uuid.UUID | None = None,
         is_admin: bool = False,
+        required_scope: KnowledgeScope | None = None,
     ) -> KnowledgeFactSpec:
         _require_expected_version(expected_version)
 
@@ -955,8 +1357,13 @@ class KnowledgeService:
                 actor_user_id=actor_user_id,
                 for_update=True,
             )
-            if fact is None:
+            if fact is None or fact.status != "active":
                 raise NotFoundError("Knowledge fact not found.")
+            _enforce_required_scope(
+                fact,
+                required_scope=required_scope,
+                resource_name="knowledge fact",
+            )
             _assert_mutation_permission(
                 fact,
                 actor_user_id=actor_user_id,
@@ -992,9 +1399,23 @@ class KnowledgeService:
                         fact.verified_at = None
                     changed = True
 
+            existing_from = _as_utc_or_none(fact.valid_from)
+            existing_until = _as_utc_or_none(fact.valid_until)
             if update_temporal_bounds:
-                norm_from, norm_until = validate_temporal_bounds(valid_from, valid_until)
-                if norm_from != fact.valid_from or norm_until != fact.valid_until:
+                raw_from = None if isinstance(valid_from, _UnsetType) else valid_from
+                raw_until = None if isinstance(valid_until, _UnsetType) else valid_until
+                norm_from, norm_until = validate_temporal_bounds(raw_from, raw_until)
+                if norm_from != existing_from or norm_until != existing_until:
+                    fact.valid_from = norm_from
+                    fact.valid_until = norm_until
+                    changed = True
+            elif not isinstance(valid_from, _UnsetType) or not isinstance(valid_until, _UnsetType):
+                raw_from = existing_from if isinstance(valid_from, _UnsetType) else valid_from
+                raw_until = (
+                    existing_until if isinstance(valid_until, _UnsetType) else valid_until
+                )
+                norm_from, norm_until = validate_temporal_bounds(raw_from, raw_until)
+                if norm_from != existing_from or norm_until != existing_until:
                     fact.valid_from = norm_from
                     fact.valid_until = norm_until
                     changed = True
@@ -1021,6 +1442,7 @@ class KnowledgeService:
         expected_version: int,
         actor_user_id: uuid.UUID | None = None,
         is_admin: bool = False,
+        required_scope: KnowledgeScope | None = None,
     ) -> KnowledgeFactSpec:
         _require_expected_version(expected_version)
 
@@ -1031,8 +1453,13 @@ class KnowledgeService:
                 actor_user_id=actor_user_id,
                 for_update=True,
             )
-            if fact is None:
+            if fact is None or fact.status != "active":
                 raise NotFoundError("Knowledge fact not found.")
+            _enforce_required_scope(
+                fact,
+                required_scope=required_scope,
+                resource_name="knowledge fact",
+            )
             _assert_mutation_permission(
                 fact,
                 actor_user_id=actor_user_id,
@@ -1070,7 +1497,7 @@ class KnowledgeService:
         verification_status: VerificationStatus | None = None,
         as_of: datetime | None = None,
     ) -> KnowledgeFactPage:
-        norm_as_of = validate_temporal_bounds(as_of, None)[0]
+        norm_as_of = normalize_utc_datetime(as_of, field="as_of") if as_of is not None else None
         page_req = PageRequest(limit=limit, offset=offset)
         with self._uow_factory() as uow:
             fact_repo = KnowledgeFactRepository(uow.session)

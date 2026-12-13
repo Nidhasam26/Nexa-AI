@@ -27,8 +27,18 @@ from nexa_ai.core.exceptions import (
     RateLimitError,
     ServiceUnavailableError,
 )
+from nexa_ai.core.unit_of_work import create_unit_of_work
 from nexa_ai.inference import InferenceProvider
 from nexa_ai.intelligence import ActiveTurnGuard, TurnOrchestrator
+from nexa_ai.knowledge import (
+    EmbeddingProvider,
+    KnowledgeAcquisitionService,
+    KnowledgeGraphService,
+    KnowledgeService,
+    SemanticIndex,
+    SemanticIndexingPolicy,
+    SemanticSearchService,
+)
 from nexa_ai.monitoring import (
     AdminDiagnosticsService,
     OperationalMetrics,
@@ -209,6 +219,66 @@ def get_agent_service(
     if not db_manager.is_configured:
         raise ServiceUnavailableError("Database is not configured.")
     return AgentService(db_manager=db_manager, policy_resolver=policy_resolver)
+
+
+def get_knowledge_service(
+    db_manager: DatabaseManager = Depends(get_db_manager),  # noqa: B008
+) -> KnowledgeService:
+    """Provide a request-wired ``KnowledgeService`` backed by the app's DB manager."""
+    if not db_manager.is_configured:
+        raise ServiceUnavailableError("Database is not configured.")
+    return KnowledgeService(lambda: create_unit_of_work(db_manager))
+
+
+def get_knowledge_graph_service(
+    db_manager: DatabaseManager = Depends(get_db_manager),  # noqa: B008
+) -> KnowledgeGraphService:
+    """Provide a request-wired ``KnowledgeGraphService`` backed by the app's DB manager."""
+    if not db_manager.is_configured:
+        raise ServiceUnavailableError("Database is not configured.")
+    return KnowledgeGraphService(lambda: create_unit_of_work(db_manager))
+
+
+def get_semantic_indexing_policy(
+    settings: Settings = Depends(get_settings_dep),  # noqa: B008
+) -> SemanticIndexingPolicy:
+    """Resolve the active ``SemanticIndexingPolicy`` from application runtime settings."""
+    return SemanticIndexingPolicy.from_settings(settings)
+
+
+def get_knowledge_acquisition_service(
+    db_manager: DatabaseManager = Depends(get_db_manager),  # noqa: B008
+    policy: SemanticIndexingPolicy = Depends(get_semantic_indexing_policy),  # noqa: B008
+) -> KnowledgeAcquisitionService:
+    """Provide a request-wired ``KnowledgeAcquisitionService``."""
+    if not db_manager.is_configured:
+        raise ServiceUnavailableError("Database is not configured.")
+    return KnowledgeAcquisitionService(
+        lambda: create_unit_of_work(db_manager),
+        indexing_policy=policy,
+    )
+
+
+def get_semantic_search_service(
+    request: Request,
+    db_manager: DatabaseManager = Depends(get_db_manager),  # noqa: B008
+    settings: Settings = Depends(get_settings_dep),  # noqa: B008
+) -> SemanticSearchService:
+    """Provide a request-wired ``SemanticSearchService`` with optional Qdrant/embeddings."""
+    if not db_manager.is_configured:
+        raise ServiceUnavailableError("Database is not configured.")
+    embedding_provider: EmbeddingProvider | None = getattr(
+        request.app.state,
+        "embedding_provider",
+        None,
+    )
+    qdrant_index: SemanticIndex | None = getattr(request.app.state, "qdrant_index", None)
+    return SemanticSearchService(
+        uow_factory=lambda: create_unit_of_work(db_manager),
+        embedding_provider=embedding_provider,
+        qdrant_index=qdrant_index,
+        collection_prefix=settings.qdrant_collection_prefix,
+    )
 
 
 def get_turn_orchestrator(
@@ -461,6 +531,102 @@ async def enforce_agent_mutation_rate_limit(
             ),
         )
         raise
+
+
+async def _enforce_user_rate_limit(
+    *,
+    key: str,
+    policy: RateLimitPolicy,
+    limit_reason: AuditReason,
+    actor: ActorContext,
+    rate_limiter: InMemoryRateLimiter,
+    dispatcher: EventDispatcher,
+) -> None:
+    try:
+        rate_limiter.check(key, policy)
+    except RateLimitError as exc:
+        rl_reason: AuditReason = (
+            "rate_limiter_saturated"
+            if exc.details.get("saturated") is True
+            else limit_reason
+        )
+        rl_meta = (
+            (("retry_after_seconds", exc.retry_after_seconds),)
+            if exc.retry_after_seconds is not None
+            else ()
+        )
+        await publish_audit_event(
+            dispatcher,
+            SecurityAuditEvent(
+                action="security.rate_limit",
+                outcome="throttled",
+                actor_user_id=actor.user_id,
+                reason=rl_reason,
+                metadata=rl_meta,
+                source="api",
+            ),
+        )
+        raise
+
+
+async def enforce_knowledge_mutation_rate_limit(
+    actor: ActorContext = Depends(get_actor_context),  # noqa: B008
+    settings: Settings = Depends(get_settings_dep),  # noqa: B008
+    rate_limiter: InMemoryRateLimiter = Depends(get_rate_limiter),  # noqa: B008
+    dispatcher: EventDispatcher = Depends(get_event_dispatcher),  # noqa: B008
+) -> None:
+    """Enforce per-user rate limiting across knowledge write endpoints."""
+    await _enforce_user_rate_limit(
+        key=f"knowledge:mutate:user:{actor.user_id}",
+        policy=RateLimitPolicy(
+            max_requests=settings.rate_limit_knowledge_mutation_requests,
+            window_seconds=float(settings.rate_limit_knowledge_mutation_window_seconds),
+        ),
+        limit_reason="knowledge_mutation_rate_limited",
+        actor=actor,
+        rate_limiter=rate_limiter,
+        dispatcher=dispatcher,
+    )
+
+
+async def enforce_knowledge_ingestion_rate_limit(
+    actor: ActorContext = Depends(get_actor_context),  # noqa: B008
+    settings: Settings = Depends(get_settings_dep),  # noqa: B008
+    rate_limiter: InMemoryRateLimiter = Depends(get_rate_limiter),  # noqa: B008
+    dispatcher: EventDispatcher = Depends(get_event_dispatcher),  # noqa: B008
+) -> None:
+    """Enforce per-user rate limiting across knowledge acquisition and admin index endpoints."""
+    await _enforce_user_rate_limit(
+        key=f"knowledge:ingest:user:{actor.user_id}",
+        policy=RateLimitPolicy(
+            max_requests=settings.rate_limit_knowledge_ingestion_requests,
+            window_seconds=float(settings.rate_limit_knowledge_ingestion_window_seconds),
+        ),
+        limit_reason="knowledge_ingestion_rate_limited",
+        actor=actor,
+        rate_limiter=rate_limiter,
+        dispatcher=dispatcher,
+    )
+
+
+async def enforce_knowledge_query_rate_limit(
+    actor: ActorContext = Depends(get_actor_context),  # noqa: B008
+    settings: Settings = Depends(get_settings_dep),  # noqa: B008
+    rate_limiter: InMemoryRateLimiter = Depends(get_rate_limiter),  # noqa: B008
+    dispatcher: EventDispatcher = Depends(get_event_dispatcher),  # noqa: B008
+) -> None:
+    """Enforce per-user rate limiting across graph traversal and semantic search endpoints."""
+    await _enforce_user_rate_limit(
+        key=f"knowledge:query:user:{actor.user_id}",
+        policy=RateLimitPolicy(
+            max_requests=settings.rate_limit_knowledge_query_requests,
+            window_seconds=float(settings.rate_limit_knowledge_query_window_seconds),
+        ),
+        limit_reason="knowledge_query_rate_limited",
+        actor=actor,
+        rate_limiter=rate_limiter,
+        dispatcher=dispatcher,
+    )
 
 
 def _extract_origin_from_referer(referer: str) -> str | None:

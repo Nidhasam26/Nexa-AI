@@ -20,10 +20,12 @@ from nexa_ai.knowledge.contracts import (
     FACT_POLARITY_VALUES,
     KNOWLEDGE_SCOPE_VALUES,
     KNOWLEDGE_STATUS_VALUES,
+    SOURCE_TYPE_VALUES,
     VERIFICATION_STATUS_VALUES,
     FactPolarity,
     KnowledgeScope,
     KnowledgeStatus,
+    SourceType,
     VerificationStatus,
     validate_confidence,
 )
@@ -172,6 +174,7 @@ class KnowledgeEntityRepository:
         scope: KnowledgeScope | None = None,
         status: KnowledgeStatus | None = None,
         entity_type: str | None = None,
+        query: str = "",
     ) -> Page[KnowledgeEntity]:
         _validate_scope_filter(scope)
         _validate_status_filter(status)
@@ -187,6 +190,15 @@ class KnowledgeEntityRepository:
             filters.append(KnowledgeEntity.status != "deleted")
         if entity_type is not None:
             filters.append(KnowledgeEntity.entity_type == entity_type)
+        trimmed = query.strip()
+        if trimmed:
+            pattern = f"%{_escape_like_pattern(trimmed.lower())}%"
+            filters.append(
+                or_(
+                    func.lower(KnowledgeEntity.slug).like(pattern, escape="\\"),
+                    func.lower(KnowledgeEntity.name).like(pattern, escape="\\"),
+                )
+            )
 
         base_stmt = select(KnowledgeEntity).where(
             *filters
@@ -329,6 +341,49 @@ class KnowledgeRelationRepository:
         )
         return list(self._session.scalars(stmt).all())
 
+    def list_visible(
+        self,
+        *,
+        actor_user_id: uuid.UUID | None,
+        page: PageRequest,
+        scope: KnowledgeScope | None = None,
+        status: KnowledgeStatus | None = None,
+        query: str = "",
+    ) -> Page[KnowledgeRelation]:
+        """List non-deleted (or status-filtered) relations visible to ``actor_user_id``."""
+        _validate_scope_filter(scope)
+        _validate_status_filter(status)
+
+        filters: list[AnyClause] = [
+            _visibility_clause(KnowledgeRelation, actor_user_id=actor_user_id)
+        ]
+        if scope is not None:
+            filters.append(KnowledgeRelation.scope == scope)
+        if status is not None:
+            filters.append(KnowledgeRelation.status == status)
+        else:
+            filters.append(KnowledgeRelation.status != "deleted")
+        trimmed = query.strip()
+        if trimmed:
+            pattern = f"%{_escape_like_pattern(trimmed.lower())}%"
+            filters.append(
+                or_(
+                    func.lower(KnowledgeRelation.slug).like(pattern, escape="\\"),
+                    func.lower(KnowledgeRelation.name).like(pattern, escape="\\"),
+                )
+            )
+
+        base_stmt = select(KnowledgeRelation).where(*filters)
+        count_stmt = select(func.count()).select_from(base_stmt.subquery())
+        total = int(self._session.scalar(count_stmt) or 0)
+        items_stmt = (
+            base_stmt.order_by(KnowledgeRelation.updated_at.desc(), KnowledgeRelation.id.asc())
+            .limit(page.limit)
+            .offset(page.offset)
+        )
+        items = tuple(self._session.scalars(items_stmt).all())
+        return Page(items=items, total=total, limit=page.limit, offset=page.offset)
+
 
 class KnowledgeSourceRepository:
     """Data access methods for ``KnowledgeSource`` provenance records."""
@@ -438,6 +493,47 @@ class KnowledgeSourceRepository:
             .limit(limit)
         )
         return tuple(self._session.scalars(stmt).all())
+
+    def list_visible(
+        self,
+        *,
+        actor_user_id: uuid.UUID | None,
+        page: PageRequest,
+        scope: KnowledgeScope | None = None,
+        status: KnowledgeStatus | None = None,
+        source_type: SourceType | None = None,
+    ) -> Page[KnowledgeSource]:
+        """List non-deleted (or status-filtered) sources visible to ``actor_user_id``."""
+        _validate_scope_filter(scope)
+        _validate_status_filter(status)
+        if source_type is not None and source_type not in SOURCE_TYPE_VALUES:
+            raise ValidationError(
+                "Unsupported source_type.",
+                details={"field": "source_type"},
+            )
+
+        filters: list[AnyClause] = [
+            _visibility_clause(KnowledgeSource, actor_user_id=actor_user_id)
+        ]
+        if scope is not None:
+            filters.append(KnowledgeSource.scope == scope)
+        if status is not None:
+            filters.append(KnowledgeSource.status == status)
+        else:
+            filters.append(KnowledgeSource.status != "deleted")
+        if source_type is not None:
+            filters.append(KnowledgeSource.source_type == source_type)
+
+        base_stmt = select(KnowledgeSource).where(*filters)
+        count_stmt = select(func.count()).select_from(base_stmt.subquery())
+        total = int(self._session.scalar(count_stmt) or 0)
+        items_stmt = (
+            base_stmt.order_by(KnowledgeSource.updated_at.desc(), KnowledgeSource.id.asc())
+            .limit(page.limit)
+            .offset(page.offset)
+        )
+        items = tuple(self._session.scalars(items_stmt).all())
+        return Page(items=items, total=total, limit=page.limit, offset=page.offset)
 
 
 class KnowledgeFactRepository:
@@ -632,6 +728,8 @@ class KnowledgeFactRepository:
         filters: list[AnyClause] = [
             _visibility_clause(KnowledgeFact, actor_user_id=actor_user_id),
             KnowledgeFact.status == "active",
+            KnowledgeRelation.status == "active",
+            _visibility_clause(KnowledgeRelation, actor_user_id=actor_user_id),
             subject_ent.status == "active",
             _visibility_clause(subject_ent, actor_user_id=actor_user_id),
             or_(
@@ -672,6 +770,7 @@ class KnowledgeFactRepository:
 
         stmt = (
             select(KnowledgeFact)
+            .join(KnowledgeRelation, KnowledgeFact.relation_id == KnowledgeRelation.id)
             .join(subject_ent, KnowledgeFact.subject_entity_id == subject_ent.id)
             .outerjoin(object_ent, KnowledgeFact.object_entity_id == object_ent.id)
             .options(selectinload(KnowledgeFact.evidence_links))
@@ -680,6 +779,18 @@ class KnowledgeFactRepository:
             .limit(limit)
         )
         return tuple(self._session.scalars(stmt).all())
+
+    def has_active_facts_for_relation(self, relation_id: uuid.UUID) -> bool:
+        """Return True if any active fact currently references ``relation_id``."""
+        stmt = (
+            select(KnowledgeFact.id)
+            .where(
+                KnowledgeFact.relation_id == relation_id,
+                KnowledgeFact.status == "active",
+            )
+            .limit(1)
+        )
+        return self._session.scalars(stmt).first() is not None
 
     def find_matching_active_fact(
         self,
