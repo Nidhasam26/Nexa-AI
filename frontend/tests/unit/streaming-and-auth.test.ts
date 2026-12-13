@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { resolve } from "node:path";
 import { describe, it } from "node:test";
@@ -49,6 +49,49 @@ function loadTsxModule<T extends Record<string, unknown>>(relativePath: string):
   const fn = new Function("exports", "module", "require", outputText);
   fn(mod.exports, mod, nodeRequire);
   return mod.exports;
+}
+
+function loadAliasTsModule<T extends Record<string, unknown>>(
+  relativePath: string,
+  moduleCache: Map<string, Record<string, unknown>>
+): T {
+  const fullPath = resolve(process.cwd(), relativePath);
+  const cached = moduleCache.get(fullPath);
+  if (cached) {
+    return cached as T;
+  }
+
+  const source = readFileSync(fullPath, "utf-8");
+  const { outputText } = ts.transpileModule(source, {
+    compilerOptions: {
+      module: ts.ModuleKind.CommonJS,
+      jsx: ts.JsxEmit.ReactJSX,
+      target: ts.ScriptTarget.ES2022,
+      esModuleInterop: true,
+    },
+  });
+
+  const mod = { exports: {} as Record<string, unknown> };
+  moduleCache.set(fullPath, mod.exports);
+
+  const nodeRequire = createRequire(fullPath);
+  const customRequire = (specifier: string): unknown => {
+    if (specifier.startsWith("@/")) {
+      const baseTarget = resolve(process.cwd(), "src", specifier.slice(2));
+      const candidate =
+        existsSync(baseTarget)
+          ? baseTarget
+          : existsSync(`${baseTarget}.ts`)
+            ? `${baseTarget}.ts`
+            : `${baseTarget}.tsx`;
+      return loadAliasTsModule(candidate, moduleCache);
+    }
+    return nodeRequire(specifier);
+  };
+
+  const fn = new Function("exports", "module", "require", outputText);
+  fn(mod.exports, mod, customRequire);
+  return mod.exports as T;
 }
 
 function makeStreamReader(chunks: Uint8Array[]): ReadableStreamDefaultReader<Uint8Array> {
@@ -866,6 +909,347 @@ describe("Phase 3.0c-2b default agent resolution & assistant provenance", () => 
         hasInFlightLoad: true,
       }),
       false
+    );
+  });
+});
+
+describe("Phase 3.0c-2c-1 runtime agentApi & chatApi client tests", () => {
+  const moduleCache = new Map<string, Record<string, unknown>>();
+  const apiMod = loadAliasTsModule<{
+    ApiHttpError: new (
+      message: string,
+      status: number,
+      code?: string,
+      requestId?: string | null,
+      details?: Record<string, unknown> | unknown[]
+    ) => Error & {
+      status: number;
+      code?: string;
+      requestId?: string | null;
+      details?: Record<string, unknown> | unknown[];
+    };
+    setInMemoryAccessToken: (token: string | null) => void;
+    clearInMemoryAccessToken: () => void;
+  }>("src/lib/api.ts", moduleCache);
+
+  const agentApi = loadAliasTsModule<{
+    listAgents: (params?: {
+      scope?: string;
+      status?: string;
+      limit?: number;
+      offset?: number;
+    }) => Promise<{ items: unknown[]; total: number; limit: number; offset: number; has_more: boolean }>;
+    getAgent: (agentId: string) => Promise<Record<string, unknown>>;
+    createPrivateAgent: (payload: Record<string, unknown>) => Promise<Record<string, unknown>>;
+    updatePrivateAgent: (
+      agentId: string,
+      payload: Record<string, unknown>
+    ) => Promise<Record<string, unknown>>;
+    deletePrivateAgent: (agentId: string) => Promise<void>;
+    getSystemAgentOptions: () => Promise<Record<string, unknown>>;
+    createSystemAgent: (payload: Record<string, unknown>) => Promise<Record<string, unknown>>;
+    updateSystemAgent: (
+      agentId: string,
+      payload: Record<string, unknown>
+    ) => Promise<Record<string, unknown>>;
+    setDefaultSystemAgent: (
+      agentId: string,
+      payload: { expected_version: number }
+    ) => Promise<Record<string, unknown>>;
+    deleteSystemAgent: (agentId: string) => Promise<void>;
+  }>("src/lib/agentApi.ts", moduleCache);
+
+  const chatApi = loadAliasTsModule<{
+    updateConversationAgent: (
+      conversationId: string,
+      payload: { agent_id: string | null }
+    ) => Promise<Record<string, unknown>>;
+  }>("src/lib/chatApi.ts", moduleCache);
+
+  interface RecordedCall {
+    url: string;
+    method: string;
+    headers: Headers;
+    body: unknown;
+  }
+
+  async function withMockFetch(
+    handler: (call: RecordedCall) => Response,
+    run: (calls: RecordedCall[]) => Promise<void>
+  ): Promise<void> {
+    const originalFetch = globalThis.fetch;
+    const calls: RecordedCall[] = [];
+    globalThis.fetch = (async (
+      input: RequestInfo | URL,
+      init?: RequestInit
+    ): Promise<Response> => {
+      const headers = new Headers(init?.headers);
+      const body =
+        typeof init?.body === "string" ? JSON.parse(init.body) : init?.body;
+      const call: RecordedCall = {
+        url: typeof input === "string" ? input : input.toString(),
+        method: init?.method ?? "GET",
+        headers,
+        body,
+      };
+      calls.push(call);
+      return handler(call);
+    }) as typeof fetch;
+
+    try {
+      apiMod.setInMemoryAccessToken("unit-bearer-token");
+      await run(calls);
+    } finally {
+      globalThis.fetch = originalFetch;
+      apiMod.clearInMemoryAccessToken();
+    }
+  }
+
+  it("serializes requests, query parameters, auth headers, and 204 responses for all 10 agentApi functions", async () => {
+    await withMockFetch(
+      (call) => {
+        if (call.method === "DELETE") {
+          return new Response(null, { status: 204 });
+        }
+        if (call.url === "/api/v1/agents" || call.url.startsWith("/api/v1/agents?")) {
+          return new Response(
+            JSON.stringify({
+              items: [{ id: "a1", slug: "s1", version: 1 }],
+              total: 1,
+              limit: 50,
+              offset: 0,
+              has_more: false,
+            }),
+            { status: 200, headers: { "content-type": "application/json" } }
+          );
+        }
+        return new Response(JSON.stringify({ id: "a1", ok: true }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      },
+      async (calls) => {
+        const listed = await agentApi.listAgents({
+          scope: "user",
+          status: "active",
+          limit: 50,
+          offset: 0,
+        });
+        assert.equal(listed.total, 1);
+        assert.equal(
+          calls[0].url,
+          "/api/v1/agents?scope=user&status=active&limit=50&offset=0"
+        );
+        assert.equal(calls[0].method, "GET");
+        assert.equal(
+          calls[0].headers.get("authorization"),
+          "Bearer unit-bearer-token"
+        );
+
+        await agentApi.getAgent("id/with space");
+        assert.equal(calls[1].url, "/api/v1/agents/id%2Fwith%20space");
+        assert.equal(calls[1].method, "GET");
+
+        await agentApi.createPrivateAgent({
+          slug: "helper",
+          name: "Helper",
+          system_instructions: "Be brief.",
+        });
+        assert.equal(calls[2].url, "/api/v1/agents");
+        assert.equal(calls[2].method, "POST");
+        assert.equal(calls[2].headers.get("content-type"), "application/json");
+        assert.deepEqual(calls[2].body, {
+          slug: "helper",
+          name: "Helper",
+          system_instructions: "Be brief.",
+        });
+
+        await agentApi.updatePrivateAgent("agent-1", {
+          expected_version: 2,
+          status: "disabled",
+        });
+        assert.equal(calls[3].url, "/api/v1/agents/agent-1");
+        assert.equal(calls[3].method, "PATCH");
+        assert.deepEqual(calls[3].body, {
+          expected_version: 2,
+          status: "disabled",
+        });
+
+        const delPrivateRes = await agentApi.deletePrivateAgent("agent-1");
+        assert.equal(delPrivateRes, undefined);
+        assert.equal(calls[4].url, "/api/v1/agents/agent-1");
+        assert.equal(calls[4].method, "DELETE");
+
+        await agentApi.getSystemAgentOptions();
+        assert.equal(calls[5].url, "/api/v1/agents/system/options");
+        assert.equal(calls[5].method, "GET");
+
+        await agentApi.createSystemAgent({
+          slug: "sys-pro",
+          name: "System Pro",
+          model_override: "nexa-mock-pro",
+          is_default: false,
+        });
+        assert.equal(calls[6].url, "/api/v1/agents/system");
+        assert.equal(calls[6].method, "POST");
+        assert.deepEqual(calls[6].body, {
+          slug: "sys-pro",
+          name: "System Pro",
+          model_override: "nexa-mock-pro",
+          is_default: false,
+        });
+
+        await agentApi.updateSystemAgent("sys-1", {
+          expected_version: 3,
+          name: "System Pro v2",
+        });
+        assert.equal(calls[7].url, "/api/v1/agents/system/sys-1");
+        assert.equal(calls[7].method, "PATCH");
+        assert.deepEqual(calls[7].body, {
+          expected_version: 3,
+          name: "System Pro v2",
+        });
+
+        await agentApi.setDefaultSystemAgent("sys-1", { expected_version: 4 });
+        assert.equal(calls[8].url, "/api/v1/agents/system/sys-1/set-default");
+        assert.equal(calls[8].method, "POST");
+        assert.deepEqual(calls[8].body, { expected_version: 4 });
+
+        const delSystemRes = await agentApi.deleteSystemAgent("sys-1");
+        assert.equal(delSystemRes, undefined);
+        assert.equal(calls[9].url, "/api/v1/agents/system/sys-1");
+        assert.equal(calls[9].method, "DELETE");
+
+        await agentApi.listAgents();
+        assert.equal(calls[10].url, "/api/v1/agents");
+        assert.equal(calls[10].method, "GET");
+
+        for (const call of calls) {
+          assert.equal(
+            call.headers.get("authorization"),
+            "Bearer unit-bearer-token"
+          );
+        }
+      }
+    );
+  });
+
+  it("serializes chatApi.updateConversationAgent bind and unbind (null) requests", async () => {
+    await withMockFetch(
+      (call) =>
+        new Response(
+          JSON.stringify({
+            id: "conv-1",
+            agent_id: (call.body as { agent_id: string | null }).agent_id,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        ),
+      async (calls) => {
+        const bound = await chatApi.updateConversationAgent("conv-1", {
+          agent_id: "agent-1",
+        });
+        assert.equal(bound.agent_id, "agent-1");
+        assert.equal(calls[0].url, "/api/v1/conversations/conv-1/agent");
+        assert.equal(calls[0].method, "PATCH");
+        assert.deepEqual(calls[0].body, { agent_id: "agent-1" });
+
+        const unbound = await chatApi.updateConversationAgent("conv-1", {
+          agent_id: null,
+        });
+        assert.equal(unbound.agent_id, null);
+        assert.deepEqual(calls[1].body, { agent_id: null });
+
+        for (const call of calls) {
+          assert.equal(
+            call.headers.get("authorization"),
+            "Bearer unit-bearer-token"
+          );
+        }
+      }
+    );
+  });
+
+  it("propagates structured ApiHttpError for 404, 409, 422, and 429 responses", async () => {
+    const cases = [
+      { status: 404, code: "not_found", message: "Agent was not found." },
+      {
+        status: 409,
+        code: "agent_version_conflict",
+        message: "Agent has been modified concurrently.",
+      },
+      {
+        status: 422,
+        code: "validation_error",
+        message: "Validation failed.",
+      },
+      {
+        status: 429,
+        code: "rate_limited",
+        message: "Too many agent mutations.",
+      },
+    ];
+
+    for (const testCase of cases) {
+      await withMockFetch(
+        () =>
+          new Response(
+            JSON.stringify({
+              error: {
+                code: testCase.code,
+                message: testCase.message,
+                details: { field: "expected_version" },
+              },
+              request_id: `req-${testCase.status}`,
+            }),
+            {
+              status: testCase.status,
+              headers: {
+                "content-type": "application/json",
+                "x-request-id": `req-${testCase.status}`,
+              },
+            }
+          ),
+        async () => {
+          await assert.rejects(
+            () =>
+              agentApi.updatePrivateAgent("agent-1", {
+                expected_version: 1,
+                name: "Updated",
+              }),
+            (err: unknown) =>
+              err instanceof apiMod.ApiHttpError &&
+              err.status === testCase.status &&
+              err.code === testCase.code &&
+              err.message === testCase.message &&
+              err.requestId === `req-${testCase.status}` &&
+              typeof err.details === "object"
+          );
+        }
+      );
+    }
+  });
+
+  it("falls back safely to ApiHttpError when an error response body is non-JSON", async () => {
+    await withMockFetch(
+      () =>
+        new Response("Bad Gateway", {
+          status: 502,
+          headers: {
+            "content-type": "text/plain",
+            "x-request-id": "req-502",
+          },
+        }),
+      async () => {
+        await assert.rejects(
+          () => agentApi.listAgents(),
+          (err: unknown) =>
+            err instanceof apiMod.ApiHttpError &&
+            err.status === 502 &&
+            err.code === undefined &&
+            err.requestId === "req-502" &&
+            err.message === "Backend responded with HTTP 502"
+        );
+      }
     );
   });
 });
