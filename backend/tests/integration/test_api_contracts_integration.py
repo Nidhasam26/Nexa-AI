@@ -70,7 +70,7 @@ async def test_api_error_envelope_cors_and_request_id_consistency(
         assert "X-Request-ID" in modules.headers.get("Access-Control-Expose-Headers", "")
         assert modules.headers["X-Request-ID"] != "unsafe id <script>"
         assert len(modules.headers["X-Request-ID"]) == 36
-        assert modules.json()["active_modules"] == 7
+        assert modules.json()["active_modules"] == 8
         assert modules.json()["total_modules"] == 19
 
         # 3. Consistent error envelopes across 404, 405, 422, and 503 with CORS + security headers.

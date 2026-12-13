@@ -126,9 +126,10 @@ ARCHITECTURAL_MODULES: tuple[ModuleDescriptor, ...] = (
     ),
     ModuleDescriptor(
         name="agents",
-        status="scaffolded",
+        status="active",
         responsibility=(
-            "Autonomous agent lifecycles, role definitions, and multi-agent collaboration."
+            "Agent domain models, policy resolution, built-in system agents, and "
+            "REST CRUD/admin lifecycle management."
         ),
     ),
     ModuleDescriptor(

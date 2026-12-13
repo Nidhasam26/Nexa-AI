@@ -6,11 +6,14 @@ from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, Query, Request, status
 
+from nexa_ai.agents import Agent, AgentService
 from nexa_ai.api.dependencies import (
     ActorContext,
+    enforce_agent_mutation_rate_limit,
     enforce_turn_rate_limit,
     get_active_turn_guard,
     get_actor_context,
+    get_agent_service,
     get_conversation_service,
     get_event_dispatcher,
     get_turn_orchestrator,
@@ -26,19 +29,62 @@ from nexa_ai.api.v1.schemas import (
     MessageResponse,
     PageResponse,
     TurnResponse,
+    UpdateConversationAgentRequest,
     UpdateConversationTitleRequest,
 )
 from nexa_ai.api.v1.sse import TurnStreamingResponse, serialize_turn_stream_event
-from nexa_ai.communication import ConversationService, EventDispatcher
-from nexa_ai.core.exceptions import NotFoundError, RateLimitError
-from nexa_ai.core.repository import DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT, PageRequest
+from nexa_ai.communication import Conversation, ConversationService, EventDispatcher
+from nexa_ai.core.exceptions import ConflictError, NotFoundError, RateLimitError
+from nexa_ai.core.repository import DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT, Page, PageRequest
 from nexa_ai.intelligence import ActiveTurnGuard, TurnOrchestrator
 from nexa_ai.monitoring import publish_audit_event
-from nexa_ai.security import AuditReason, SecurityAuditEvent
+from nexa_ai.security import AuditMetadataValue, AuditReason, SecurityAuditEvent
 
 router = APIRouter(prefix="/conversations", tags=["conversations"])
 
 ListableConversationStatus = Literal["active", "archived"]
+
+
+async def _hydrate_conversation_response(
+    conversation: Conversation,
+    *,
+    owner_id: uuid.UUID,
+    agent_service: AgentService,
+) -> ConversationResponse:
+    bound_agent: Agent | None = None
+    if conversation.agent_id is not None:
+        agents_map = await run_blocking_db_call(
+            agent_service.get_bound_agents_map,
+            (conversation.agent_id,),
+            owner_id=owner_id,
+        )
+        bound_agent = agents_map.get(conversation.agent_id)
+    return ConversationResponse.from_model(conversation, agent=bound_agent)
+
+
+async def _hydrate_conversation_page(
+    page: Page[Conversation],
+    *,
+    owner_id: uuid.UUID,
+    agent_service: AgentService,
+) -> PageResponse[ConversationResponse]:
+    agent_ids = [item.agent_id for item in page.items if item.agent_id is not None]
+    agents_map: dict[uuid.UUID, Agent] = (
+        await run_blocking_db_call(
+            agent_service.get_bound_agents_map,
+            agent_ids,
+            owner_id=owner_id,
+        )
+        if agent_ids
+        else {}
+    )
+    return PageResponse.from_page(
+        page,
+        lambda convo: ConversationResponse.from_model(
+            convo,
+            agent=(agents_map.get(convo.agent_id) if convo.agent_id is not None else None),
+        ),
+    )
 
 
 @router.post(
@@ -51,6 +97,7 @@ async def create_conversation(
     payload: CreateConversationRequest,
     actor: ActorContext = Depends(get_actor_context),  # noqa: B008
     convo_service: ConversationService = Depends(get_conversation_service),  # noqa: B008
+    agent_service: AgentService = Depends(get_agent_service),  # noqa: B008
 ) -> ConversationResponse:
     """Create an active conversation owned by the verified acting user."""
     conversation = await run_async_db_call(
@@ -58,9 +105,19 @@ async def create_conversation(
             owner_id=actor.user_id,
             title=payload.title,
             metadata=payload.metadata,
+            agent_id=payload.agent_id,
+            agent_validator=(
+                agent_service.assert_bindable_in_session
+                if payload.agent_id is not None
+                else None
+            ),
         )
     )
-    return ConversationResponse.from_model(conversation)
+    return await _hydrate_conversation_response(
+        conversation,
+        owner_id=actor.user_id,
+        agent_service=agent_service,
+    )
 
 
 @router.get(
@@ -77,6 +134,7 @@ async def list_conversations(
     offset: Annotated[int, Query(ge=0)] = 0,
     actor: ActorContext = Depends(get_actor_context),  # noqa: B008
     convo_service: ConversationService = Depends(get_conversation_service),  # noqa: B008
+    agent_service: AgentService = Depends(get_agent_service),  # noqa: B008
 ) -> PageResponse[ConversationResponse]:
     """Return a bounded page of non-deleted conversations owned by the acting user."""
     page = await run_blocking_db_call(
@@ -85,7 +143,11 @@ async def list_conversations(
         status=conversation_status,
         page=PageRequest(limit=limit, offset=offset),
     )
-    return PageResponse.from_page(page, ConversationResponse.from_model)
+    return await _hydrate_conversation_page(
+        page,
+        owner_id=actor.user_id,
+        agent_service=agent_service,
+    )
 
 
 @router.get(
@@ -97,6 +159,7 @@ async def get_conversation(
     conversation_id: uuid.UUID,
     actor: ActorContext = Depends(get_actor_context),  # noqa: B008
     convo_service: ConversationService = Depends(get_conversation_service),  # noqa: B008
+    agent_service: AgentService = Depends(get_agent_service),  # noqa: B008
 ) -> ConversationResponse:
     """Fetch a non-deleted conversation owned by the acting user (404 otherwise)."""
     conversation = await run_blocking_db_call(
@@ -104,7 +167,11 @@ async def get_conversation(
         conversation_id=conversation_id,
         owner_id=actor.user_id,
     )
-    return ConversationResponse.from_model(conversation)
+    return await _hydrate_conversation_response(
+        conversation,
+        owner_id=actor.user_id,
+        agent_service=agent_service,
+    )
 
 
 @router.patch(
@@ -117,6 +184,7 @@ async def update_conversation_title(
     payload: UpdateConversationTitleRequest,
     actor: ActorContext = Depends(get_actor_context),  # noqa: B008
     convo_service: ConversationService = Depends(get_conversation_service),  # noqa: B008
+    agent_service: AgentService = Depends(get_agent_service),  # noqa: B008
 ) -> ConversationResponse:
     """Rename a non-deleted conversation owned by the acting user."""
     conversation = await run_async_db_call(
@@ -126,7 +194,72 @@ async def update_conversation_title(
             title=payload.title,
         )
     )
-    return ConversationResponse.from_model(conversation)
+    return await _hydrate_conversation_response(
+        conversation,
+        owner_id=actor.user_id,
+        agent_service=agent_service,
+    )
+
+
+@router.patch(
+    "/{conversation_id}/agent",
+    response_model=ConversationResponse,
+    summary="Bind or unbind the AI agent on an owned active conversation",
+    dependencies=[Depends(enforce_agent_mutation_rate_limit)],
+)
+async def update_conversation_agent(
+    conversation_id: uuid.UUID,
+    payload: UpdateConversationAgentRequest,
+    actor: ActorContext = Depends(get_actor_context),  # noqa: B008
+    convo_service: ConversationService = Depends(get_conversation_service),  # noqa: B008
+    agent_service: AgentService = Depends(get_agent_service),  # noqa: B008
+    active_turn_guard: ActiveTurnGuard = Depends(get_active_turn_guard),  # noqa: B008
+    dispatcher: EventDispatcher = Depends(get_event_dispatcher),  # noqa: B008
+) -> ConversationResponse:
+    """Rebind or unbind a conversation's agent unless a turn is active or chat is archived."""
+
+    def _ensure_no_active_turn() -> None:
+        if active_turn_guard.is_active(conversation_id, owner_id=actor.user_id):
+            raise ConflictError(
+                "Cannot change agent while a turn is active for this conversation.",
+                error_code="active_turn_in_progress",
+                details={"conversation_id": str(conversation_id)},
+            )
+
+    _ensure_no_active_turn()
+    conversation = await run_async_db_call(
+        convo_service.update_conversation_agent(
+            conversation_id=conversation_id,
+            owner_id=actor.user_id,
+            agent_id=payload.agent_id,
+            agent_validator=(
+                agent_service.assert_bindable_in_session
+                if payload.agent_id is not None
+                else None
+            ),
+            pre_commit_guard=_ensure_no_active_turn,
+        )
+    )
+    audit_meta: list[tuple[str, AuditMetadataValue]] = [
+        ("conversation_id", str(conversation.id)),
+    ]
+    if conversation.agent_id is not None:
+        audit_meta.append(("agent_id", str(conversation.agent_id)))
+    await publish_audit_event(
+        dispatcher,
+        SecurityAuditEvent(
+            action="conversation.agent_changed",
+            outcome="success",
+            actor_user_id=actor.user_id,
+            metadata=tuple(audit_meta),
+            source="api",
+        ),
+    )
+    return await _hydrate_conversation_response(
+        conversation,
+        owner_id=actor.user_id,
+        agent_service=agent_service,
+    )
 
 
 @router.post(
@@ -138,6 +271,7 @@ async def archive_conversation(
     conversation_id: uuid.UUID,
     actor: ActorContext = Depends(get_actor_context),  # noqa: B008
     convo_service: ConversationService = Depends(get_conversation_service),  # noqa: B008
+    agent_service: AgentService = Depends(get_agent_service),  # noqa: B008
 ) -> ConversationResponse:
     """Transition an owned active conversation to ``archived``."""
     conversation = await run_async_db_call(
@@ -146,7 +280,11 @@ async def archive_conversation(
             owner_id=actor.user_id,
         )
     )
-    return ConversationResponse.from_model(conversation)
+    return await _hydrate_conversation_response(
+        conversation,
+        owner_id=actor.user_id,
+        agent_service=agent_service,
+    )
 
 
 @router.post(
@@ -158,6 +296,7 @@ async def unarchive_conversation(
     conversation_id: uuid.UUID,
     actor: ActorContext = Depends(get_actor_context),  # noqa: B008
     convo_service: ConversationService = Depends(get_conversation_service),  # noqa: B008
+    agent_service: AgentService = Depends(get_agent_service),  # noqa: B008
 ) -> ConversationResponse:
     """Restore an owned archived conversation back to ``active``."""
     conversation = await run_async_db_call(
@@ -166,7 +305,11 @@ async def unarchive_conversation(
             owner_id=actor.user_id,
         )
     )
-    return ConversationResponse.from_model(conversation)
+    return await _hydrate_conversation_response(
+        conversation,
+        owner_id=actor.user_id,
+        agent_service=agent_service,
+    )
 
 
 @router.delete(
@@ -178,6 +321,7 @@ async def soft_delete_conversation(
     conversation_id: uuid.UUID,
     actor: ActorContext = Depends(get_actor_context),  # noqa: B008
     convo_service: ConversationService = Depends(get_conversation_service),  # noqa: B008
+    agent_service: AgentService = Depends(get_agent_service),  # noqa: B008
 ) -> ConversationResponse:
     """Soft-delete an owned conversation and return the updated resource DTO."""
     conversation = await run_async_db_call(
@@ -186,7 +330,11 @@ async def soft_delete_conversation(
             owner_id=actor.user_id,
         )
     )
-    return ConversationResponse.from_model(conversation)
+    return await _hydrate_conversation_response(
+        conversation,
+        owner_id=actor.user_id,
+        agent_service=agent_service,
+    )
 
 
 @router.get(

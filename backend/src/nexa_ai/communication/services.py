@@ -4,7 +4,7 @@ import asyncio
 import json
 import logging
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any, Literal, cast
 
 from sqlalchemy.exc import IntegrityError
@@ -172,26 +172,41 @@ class ConversationService:
         owner_id: uuid.UUID,
         title: str = DEFAULT_CONVERSATION_TITLE,
         metadata: Mapping[str, Any] | None = None,
+        agent_id: uuid.UUID | None = None,
+        agent_validator: Callable[[Session, uuid.UUID, uuid.UUID], None] | None = None,
     ) -> Conversation:
-        """Create a new active conversation owned by an active user."""
+        """Create a new active conversation owned by an active user.
+
+        When ``agent_id`` is provided, ``agent_validator(session, agent_id, owner_id)``
+        runs inside the same transaction so the communication module remains decoupled
+        from domain-specific agent persistence.
+        """
         normalized_title = normalize_conversation_title(title)
         validated_metadata = validate_metadata(metadata)
 
         def _create_tx() -> Conversation:
-            with create_unit_of_work(self._db_manager) as uow:
-                self._require_active_owner(uow.session, owner_id)
-                repo = ConversationRepository(uow.session)
-                created = repo.add(
-                    Conversation(
-                        owner_id=owner_id,
-                        title=normalized_title,
-                        status="active",
-                        metadata_json=validated_metadata,
-                    ),
-                    flush=True,
-                )
-                uow.commit()
-                return created
+            try:
+                with create_unit_of_work(self._db_manager) as uow:
+                    self._require_active_owner(uow.session, owner_id)
+                    if agent_id is not None and agent_validator is not None:
+                        agent_validator(uow.session, agent_id, owner_id)
+                    repo = ConversationRepository(uow.session)
+                    created = repo.add(
+                        Conversation(
+                            owner_id=owner_id,
+                            agent_id=agent_id,
+                            title=normalized_title,
+                            status="active",
+                            metadata_json=validated_metadata,
+                        ),
+                        flush=True,
+                    )
+                    uow.commit()
+                    return created
+            except IntegrityError as exc:
+                raise ConflictError(
+                    "Conversation could not be created due to a state conflict."
+                ) from exc
 
         conversation = await asyncio.to_thread(_create_tx)
 
@@ -272,6 +287,50 @@ class ConversationService:
                 return conversation
 
         return await asyncio.to_thread(_update_tx)
+
+    async def update_conversation_agent(
+        self,
+        *,
+        conversation_id: uuid.UUID,
+        owner_id: uuid.UUID,
+        agent_id: uuid.UUID | None,
+        agent_validator: Callable[[Session, uuid.UUID, uuid.UUID], None] | None = None,
+        pre_commit_guard: Callable[[], None] | None = None,
+    ) -> Conversation:
+        """Atomically bind or unbind ``agent_id`` on an owned active conversation."""
+
+        def _update_agent_tx() -> Conversation:
+            try:
+                with create_unit_of_work(self._db_manager) as uow:
+                    self._require_active_owner(uow.session, owner_id)
+                    conversation = ConversationRepository(uow.session).get_for_owner(
+                        conversation_id,
+                        owner_id,
+                        for_update=True,
+                    )
+                    if conversation is None:
+                        raise NotFoundError(
+                            "Conversation was not found.",
+                            details={"entity": "Conversation"},
+                        )
+                    if conversation.status != "active":
+                        raise ConflictError(
+                            "Agent binding can only be changed on active conversations."
+                        )
+                    if agent_id is not None and agent_validator is not None:
+                        agent_validator(uow.session, agent_id, owner_id)
+                    if pre_commit_guard is not None:
+                        pre_commit_guard()
+                    conversation.agent_id = agent_id
+                    uow.flush()
+                    uow.commit()
+                    return conversation
+            except IntegrityError as exc:
+                raise ConflictError(
+                    "Conversation agent binding conflicted with a concurrent state change."
+                ) from exc
+
+        return await asyncio.to_thread(_update_agent_tx)
 
     async def archive_conversation(
         self,

@@ -41,6 +41,7 @@ _THROTTLE_REASONS: frozenset[str] = frozenset(
         "refresh_ip_rate_limited",
         "refresh_family_rate_limited",
         "turn_rate_limited",
+        "agent_rate_limited",
         "rate_limiter_saturated",
         "concurrent_turn_limit_per_user",
         "concurrent_turn_limit_global",

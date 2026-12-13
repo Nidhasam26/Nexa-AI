@@ -1,11 +1,8 @@
-"""Agents module (domain & persistence active in Phase 3.0a; API pending Phase 3.0c).
-
-Status remains ``"scaffolded"`` in module metadata until orchestration and HTTP
-endpoints land in Phases 3.0b-3.0c.
-"""
+"""Agents module (domain, persistence, orchestration integration, and HTTP API)."""
 
 from nexa_ai.agents.builtins import (
     AGENT_BUILTIN_NAMESPACE,
+    BUILTIN_AGENT_IDS,
     BUILTIN_GENERAL_ASSISTANT,
     BUILTIN_SYSTEM_AGENTS,
     DEFAULT_GENERAL_ASSISTANT_ID,
@@ -50,14 +47,22 @@ from nexa_ai.agents.contracts import (
 from nexa_ai.agents.models import Agent
 from nexa_ai.agents.policy import AgentPolicyResolver, ValidatedAgentConfiguration
 from nexa_ai.agents.repositories import AgentRepository
+from nexa_ai.agents.services import (
+    AgentService,
+    DefaultAgentChangeResult,
+    PrivateAgentUpdateResult,
+    SystemAgentCreateResult,
+    SystemAgentUpdateResult,
+)
 
-MODULE_STATUS = "scaffolded"
+MODULE_STATUS = "active"
 
 __all__ = [
     "AGENT_BUILTIN_NAMESPACE",
     "AGENT_SCOPE_VALUES",
     "AGENT_SLUG_PATTERN",
     "AGENT_STATUS_VALUES",
+    "BUILTIN_AGENT_IDS",
     "BUILTIN_GENERAL_ASSISTANT",
     "BUILTIN_SYSTEM_AGENTS",
     "DEFAULT_GENERAL_ASSISTANT_ID",
@@ -82,10 +87,15 @@ __all__ = [
     "AgentPolicyResolver",
     "AgentRepository",
     "AgentScope",
+    "AgentService",
     "AgentSpec",
     "AgentStatus",
     "BuiltinAgentDefinition",
     "BuiltinAgentInitResult",
+    "DefaultAgentChangeResult",
+    "PrivateAgentUpdateResult",
+    "SystemAgentCreateResult",
+    "SystemAgentUpdateResult",
     "ValidatedAgentConfiguration",
     "ensure_builtin_agents",
     "freeze_json_value",

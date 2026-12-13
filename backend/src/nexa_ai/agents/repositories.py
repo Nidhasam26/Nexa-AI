@@ -8,8 +8,9 @@ transaction ownership belongs strictly to the calling service or ``UnitOfWork``.
 from __future__ import annotations
 
 import uuid
+from collections.abc import Sequence
 
-from sqlalchemy import and_, case, func, or_
+from sqlalchemy import and_, case, func, or_, text
 from sqlalchemy.dialects import postgresql, sqlite
 
 from nexa_ai.agents.contracts import (
@@ -30,6 +31,20 @@ class AgentRepository(BaseRepository[Agent, uuid.UUID]):
 
     model = Agent
     filterable_fields = frozenset({"scope", "owner_id", "status", "is_default"})
+    _SYSTEM_DEFAULT_ADVISORY_LOCK_KEY: int = 4_903_202_601
+
+    def acquire_system_default_lock(self) -> None:
+        """Acquire Level 0 PostgreSQL transaction-scoped advisory lock for default mutations.
+
+        Guarantees strict serialization across concurrent default promotions and
+        concurrent default system-agent creations, automatically released on commit
+        or rollback and bounded by ``lock_timeout``. No-op on SQLite.
+        """
+        if self._session.get_bind().dialect.name == "postgresql":
+            self._session.execute(
+                text("SELECT pg_advisory_xact_lock(:lock_key)"),
+                {"lock_key": self._SYSTEM_DEFAULT_ADVISORY_LOCK_KEY},
+            )
 
     def get_by_id_fresh(self, agent_id: uuid.UUID) -> Agent | None:
         """Fetch an agent directly from the database, refreshing any cached identity-map state."""
@@ -106,14 +121,95 @@ class AgentRepository(BaseRepository[Agent, uuid.UUID]):
         ).limit(1)
         return self._session.scalars(stmt).first()
 
-    def get_default_system_agent(self) -> Agent | None:
+    def get_default_system_agent(self, *, for_update: bool = False) -> Agent | None:
         """Fetch the single active default system agent, if configured."""
-        stmt = self._base_select().where(
-            Agent.scope == "system",
-            Agent.status == "active",
-            Agent.is_default.is_(True),
+        stmt = (
+            self._base_select()
+            .where(
+                Agent.scope == "system",
+                Agent.status == "active",
+                Agent.is_default.is_(True),
+            )
+            .order_by(Agent.id.asc())
         )
+        if for_update:
+            stmt = stmt.with_for_update().execution_options(populate_existing=True)
         return self._execute_scalar_one_or_none(stmt)
+
+    def get_system_for_update(
+        self,
+        agent_id: uuid.UUID,
+        *,
+        include_deleted: bool = False,
+    ) -> Agent | None:
+        """Fetch and row-lock a system-scoped agent cleanly for mutation."""
+        stmt = (
+            self._base_select()
+            .where(
+                Agent.id == agent_id,
+                Agent.scope == "system",
+            )
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        if not include_deleted:
+            stmt = stmt.where(Agent.status != "deleted")
+        return self._execute_scalar_one_or_none(stmt)
+
+    def lock_system_default_and_target(
+        self,
+        target_id: uuid.UUID,
+    ) -> tuple[Agent | None, Agent | None]:
+        """Atomically lock the current default and target system agent in ascending ID order.
+
+        Executes a single deterministic ``ORDER BY id ASC FOR UPDATE`` statement so
+        concurrent transactions can never acquire Level 3 agent row locks out of order.
+        """
+        stmt = (
+            self._base_select()
+            .where(
+                Agent.scope == "system",
+                Agent.status != "deleted",
+                or_(Agent.is_default.is_(True), Agent.id == target_id),
+            )
+            .order_by(Agent.id.asc())
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        rows = list(self._session.scalars(stmt).all())
+        current_default: Agent | None = None
+        target: Agent | None = None
+        for row in rows:
+            if row.is_default:
+                current_default = row
+            if row.id == target_id:
+                target = row
+        return current_default, target
+
+    def get_bound_by_ids(
+        self,
+        agent_ids: Sequence[uuid.UUID],
+        *,
+        owner_id: uuid.UUID,
+    ) -> dict[uuid.UUID, Agent]:
+        """Batch-fetch bound agents visible to ``owner_id`` including disabled/deleted states.
+
+        System agents and ``owner_id``'s own private agents are returned regardless
+        of lifecycle status so conversation responses can surface ``disabled`` or
+        ``deleted`` status safely. Other users' private agents are strictly excluded.
+        """
+        unique_ids = tuple(dict.fromkeys(agent_ids))
+        if not unique_ids:
+            return {}
+        stmt = self._base_select().where(
+            Agent.id.in_(unique_ids),
+            or_(
+                Agent.scope == "system",
+                and_(Agent.scope == "user", Agent.owner_id == owner_id),
+            ),
+        )
+        rows = list(self._session.scalars(stmt).all())
+        return {row.id: row for row in rows}
 
     def get_for_owner(
         self,
@@ -132,7 +228,7 @@ class AgentRepository(BaseRepository[Agent, uuid.UUID]):
         if not include_deleted:
             stmt = stmt.where(Agent.status != "deleted")
         if for_update:
-            stmt = stmt.with_for_update()
+            stmt = stmt.with_for_update().execution_options(populate_existing=True)
         return self._execute_scalar_one_or_none(stmt)
 
     def get_accessible_by_id(

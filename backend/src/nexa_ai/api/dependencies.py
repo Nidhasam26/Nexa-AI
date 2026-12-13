@@ -15,7 +15,7 @@ from jwt import ExpiredSignatureError
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from nexa_ai.agents import AgentPolicyResolver
+from nexa_ai.agents import AgentPolicyResolver, AgentService
 from nexa_ai.communication import BackgroundTaskManager, ConversationService, EventDispatcher
 from nexa_ai.core.config import Settings
 from nexa_ai.core.database import DatabaseManager
@@ -199,6 +199,16 @@ def get_agent_policy_resolver(request: Request) -> AgentPolicyResolver:
     if resolver is not None:
         return resolver
     return AgentPolicyResolver(get_settings_dep(request))
+
+
+def get_agent_service(
+    db_manager: DatabaseManager = Depends(get_db_manager),  # noqa: B008
+    policy_resolver: AgentPolicyResolver = Depends(get_agent_policy_resolver),  # noqa: B008
+) -> AgentService:
+    """Provide a request-wired ``AgentService`` backed by DB and policy resolver."""
+    if not db_manager.is_configured:
+        raise ServiceUnavailableError("Database is not configured.")
+    return AgentService(db_manager=db_manager, policy_resolver=policy_resolver)
 
 
 def get_turn_orchestrator(
@@ -393,6 +403,46 @@ async def enforce_turn_rate_limit(
             "rate_limiter_saturated"
             if exc.details.get("saturated") is True
             else "turn_rate_limited"
+        )
+        rl_meta = (
+            (("retry_after_seconds", exc.retry_after_seconds),)
+            if exc.retry_after_seconds is not None
+            else ()
+        )
+        await publish_audit_event(
+            dispatcher,
+            SecurityAuditEvent(
+                action="security.rate_limit",
+                outcome="throttled",
+                actor_user_id=actor.user_id,
+                reason=rl_reason,
+                metadata=rl_meta,
+                source="api",
+            ),
+        )
+        raise
+
+
+async def enforce_agent_mutation_rate_limit(
+    actor: ActorContext = Depends(get_actor_context),  # noqa: B008
+    settings: Settings = Depends(get_settings_dep),  # noqa: B008
+    rate_limiter: InMemoryRateLimiter = Depends(get_rate_limiter),  # noqa: B008
+    dispatcher: EventDispatcher = Depends(get_event_dispatcher),  # noqa: B008
+) -> None:
+    """Enforce per-user rate limiting across agent and conversation-binding writes."""
+    try:
+        rate_limiter.check(
+            f"agents:mutate:user:{actor.user_id}",
+            RateLimitPolicy(
+                max_requests=settings.rate_limit_agents_requests,
+                window_seconds=float(settings.rate_limit_agents_window_seconds),
+            ),
+        )
+    except RateLimitError as exc:
+        rl_reason: AuditReason = (
+            "rate_limiter_saturated"
+            if exc.details.get("saturated") is True
+            else "agent_rate_limited"
         )
         rl_meta = (
             (("retry_after_seconds", exc.retry_after_seconds),)

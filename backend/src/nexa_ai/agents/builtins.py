@@ -45,6 +45,7 @@ BUILTIN_GENERAL_ASSISTANT = BuiltinAgentDefinition(
 )
 
 BUILTIN_SYSTEM_AGENTS: tuple[BuiltinAgentDefinition, ...] = (BUILTIN_GENERAL_ASSISTANT,)
+BUILTIN_AGENT_IDS: frozenset[uuid.UUID] = frozenset(d.id for d in BUILTIN_SYSTEM_AGENTS)
 
 
 @dataclass(frozen=True, slots=True)
@@ -140,6 +141,7 @@ def ensure_builtin_agents(
 
 __all__ = [
     "AGENT_BUILTIN_NAMESPACE",
+    "BUILTIN_AGENT_IDS",
     "BUILTIN_GENERAL_ASSISTANT",
     "BUILTIN_SYSTEM_AGENTS",
     "DEFAULT_GENERAL_ASSISTANT_ID",

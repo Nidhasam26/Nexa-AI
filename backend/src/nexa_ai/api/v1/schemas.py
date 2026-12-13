@@ -5,8 +5,19 @@ from collections.abc import Callable
 from datetime import datetime
 from typing import Any, Literal, cast
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictFloat, StrictInt
 
+from nexa_ai.agents import (
+    BUILTIN_AGENT_IDS,
+    MAX_AGENT_DESCRIPTION_LENGTH,
+    MAX_AGENT_INSTRUCTIONS_LENGTH,
+    MAX_AGENT_MODEL_NAME_LENGTH,
+    MAX_AGENT_NAME_LENGTH,
+    MAX_AGENT_SLUG_LENGTH,
+    Agent,
+    AgentScope,
+    AgentStatus,
+)
 from nexa_ai.communication.models import (
     Conversation,
     ConversationStatus,
@@ -139,6 +150,7 @@ class CreateConversationRequest(BaseModel):
         max_length=MAX_CONVERSATION_TITLE_LENGTH,
     )
     metadata: dict[str, Any] | None = None
+    agent_id: uuid.UUID | None = None
 
 
 class UpdateConversationTitleRequest(BaseModel):
@@ -149,11 +161,48 @@ class UpdateConversationTitleRequest(BaseModel):
     title: str = Field(min_length=1, max_length=MAX_CONVERSATION_TITLE_LENGTH)
 
 
+class UpdateConversationAgentRequest(BaseModel):
+    """Request payload for binding or unbinding an agent on an active conversation."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    agent_id: uuid.UUID | None
+
+
+class ConversationAgentSummary(BaseModel):
+    """Safe, compact summary of a conversation's bound agent."""
+
+    id: uuid.UUID
+    slug: str
+    name: str
+    scope: AgentScope
+    status: AgentStatus
+    version: int
+    is_default: bool
+    is_builtin: bool
+
+    @classmethod
+    def from_model(cls, agent: Agent) -> "ConversationAgentSummary":
+        """Build a ``ConversationAgentSummary`` from an ``Agent`` ORM instance."""
+        return cls(
+            id=agent.id,
+            slug=agent.slug,
+            name=agent.name,
+            scope=cast(AgentScope, agent.scope),
+            status=cast(AgentStatus, agent.status),
+            version=agent.version,
+            is_default=agent.is_default,
+            is_builtin=agent.id in BUILTIN_AGENT_IDS,
+        )
+
+
 class ConversationResponse(BaseModel):
     """Public DTO representing an owner-scoped conversation."""
 
     id: uuid.UUID
     owner_id: uuid.UUID
+    agent_id: uuid.UUID | None = None
+    agent: ConversationAgentSummary | None = None
     title: str
     status: ConversationStatus
     last_message_at: datetime | None
@@ -164,11 +213,18 @@ class ConversationResponse(BaseModel):
     updated_at: datetime
 
     @classmethod
-    def from_model(cls, conversation: Conversation) -> "ConversationResponse":
+    def from_model(
+        cls,
+        conversation: Conversation,
+        *,
+        agent: Agent | None = None,
+    ) -> "ConversationResponse":
         """Build a ``ConversationResponse`` from a ``Conversation`` ORM instance."""
         return cls(
             id=conversation.id,
             owner_id=conversation.owner_id,
+            agent_id=conversation.agent_id,
+            agent=(ConversationAgentSummary.from_model(agent) if agent is not None else None),
             title=conversation.title,
             status=cast(ConversationStatus, conversation.status),
             last_message_at=conversation.last_message_at,
@@ -178,6 +234,144 @@ class ConversationResponse(BaseModel):
             created_at=conversation.created_at,
             updated_at=conversation.updated_at,
         )
+
+
+# ------------------------------------------------------------------------------
+# Agent DTOs
+# ------------------------------------------------------------------------------
+
+
+class AgentResponse(BaseModel):
+    """Public DTO representing an accessible agent definition (never leaks server policy)."""
+
+    id: uuid.UUID
+    slug: str
+    name: str
+    description: str
+    scope: AgentScope
+    owner_id: uuid.UUID | None
+    is_default: bool
+    is_builtin: bool
+    status: AgentStatus
+    version: int
+    system_instructions: str
+    model_override: str | None
+    temperature: float | None
+    max_output_tokens: int | None
+    top_p: float | None
+    metadata: dict[str, Any]
+    disabled_at: datetime | None
+    created_at: datetime
+    updated_at: datetime
+
+    @classmethod
+    def from_model(cls, agent: Agent) -> "AgentResponse":
+        """Build an ``AgentResponse`` from an ``Agent`` ORM instance."""
+        return cls(
+            id=agent.id,
+            slug=agent.slug,
+            name=agent.name,
+            description=agent.description,
+            scope=cast(AgentScope, agent.scope),
+            owner_id=agent.owner_id,
+            is_default=agent.is_default,
+            is_builtin=agent.id in BUILTIN_AGENT_IDS,
+            status=cast(AgentStatus, agent.status),
+            version=agent.version,
+            system_instructions=agent.system_instructions,
+            model_override=agent.model_override if agent.scope == "system" else None,
+            temperature=agent.temperature,
+            max_output_tokens=agent.max_output_tokens,
+            top_p=agent.top_p,
+            metadata=dict(agent.metadata_json),
+            disabled_at=agent.disabled_at,
+            created_at=agent.created_at,
+            updated_at=agent.updated_at,
+        )
+
+
+class CreatePrivateAgentRequest(BaseModel):
+    """Request payload for creating an owned private agent (model/scope/default forbidden)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    slug: str = Field(min_length=1, max_length=MAX_AGENT_SLUG_LENGTH)
+    name: str = Field(min_length=1, max_length=MAX_AGENT_NAME_LENGTH)
+    description: str = Field(default="", max_length=MAX_AGENT_DESCRIPTION_LENGTH)
+    system_instructions: str = Field(default="", max_length=MAX_AGENT_INSTRUCTIONS_LENGTH)
+    temperature: StrictFloat | StrictInt | None = Field(default=None, ge=0.0, le=2.0)
+    max_output_tokens: StrictInt | None = Field(default=None, ge=1, le=8192)
+    top_p: StrictFloat | StrictInt | None = Field(default=None, gt=0.0, le=1.0)
+    metadata: dict[str, Any] | None = None
+
+
+class UpdatePrivateAgentRequest(BaseModel):
+    """Request payload for updating an owned private agent (slug is immutable)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    expected_version: StrictInt = Field(ge=1)
+    name: str | None = Field(default=None, min_length=1, max_length=MAX_AGENT_NAME_LENGTH)
+    description: str | None = Field(default=None, max_length=MAX_AGENT_DESCRIPTION_LENGTH)
+    system_instructions: str | None = Field(default=None, max_length=MAX_AGENT_INSTRUCTIONS_LENGTH)
+    temperature: StrictFloat | StrictInt | None = Field(default=None, ge=0.0, le=2.0)
+    max_output_tokens: StrictInt | None = Field(default=None, ge=1, le=8192)
+    top_p: StrictFloat | StrictInt | None = Field(default=None, gt=0.0, le=1.0)
+    metadata: dict[str, Any] | None = None
+    status: Literal["active", "disabled"] | None = None
+
+
+class CreateSystemAgentRequest(BaseModel):
+    """Admin-only payload for creating a system-scoped agent."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    slug: str = Field(min_length=1, max_length=MAX_AGENT_SLUG_LENGTH)
+    name: str = Field(min_length=1, max_length=MAX_AGENT_NAME_LENGTH)
+    description: str = Field(default="", max_length=MAX_AGENT_DESCRIPTION_LENGTH)
+    system_instructions: str = Field(default="", max_length=MAX_AGENT_INSTRUCTIONS_LENGTH)
+    model_override: str | None = Field(default=None, max_length=MAX_AGENT_MODEL_NAME_LENGTH)
+    temperature: StrictFloat | StrictInt | None = Field(default=None, ge=0.0, le=2.0)
+    max_output_tokens: StrictInt | None = Field(default=None, ge=1, le=8192)
+    top_p: StrictFloat | StrictInt | None = Field(default=None, gt=0.0, le=1.0)
+    metadata: dict[str, Any] | None = None
+    is_default: StrictBool = False
+
+
+class UpdateSystemAgentRequest(BaseModel):
+    """Admin-only payload for updating a system agent (requires expected_version)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    expected_version: StrictInt = Field(ge=1)
+    slug: str | None = Field(default=None, min_length=1, max_length=MAX_AGENT_SLUG_LENGTH)
+    name: str | None = Field(default=None, min_length=1, max_length=MAX_AGENT_NAME_LENGTH)
+    description: str | None = Field(default=None, max_length=MAX_AGENT_DESCRIPTION_LENGTH)
+    system_instructions: str | None = Field(default=None, max_length=MAX_AGENT_INSTRUCTIONS_LENGTH)
+    model_override: str | None = Field(default=None, max_length=MAX_AGENT_MODEL_NAME_LENGTH)
+    temperature: StrictFloat | StrictInt | None = Field(default=None, ge=0.0, le=2.0)
+    max_output_tokens: StrictInt | None = Field(default=None, ge=1, le=8192)
+    top_p: StrictFloat | StrictInt | None = Field(default=None, gt=0.0, le=1.0)
+    metadata: dict[str, Any] | None = None
+    status: Literal["active", "disabled"] | None = None
+
+
+class SetDefaultAgentRequest(BaseModel):
+    """Admin-only payload for promoting a system agent to default."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    expected_version: StrictInt = Field(ge=1)
+
+
+class SystemAgentOptionsResponse(BaseModel):
+    """Admin-only sanitized runtime configuration limits and model allowlist."""
+
+    default_model: str
+    allowed_models: list[str]
+    max_output_tokens: int
+    max_instructions_length: int
+    max_agents_per_user: int
 
 
 class CreateUserMessageRequest(BaseModel):
@@ -289,20 +483,29 @@ class CancelTurnResponse(BaseModel):
 
 
 __all__ = [
+    "AgentResponse",
     "AuthLoginRequest",
     "AuthRegisterRequest",
     "AuthTokenResponse",
     "CancelTurnResponse",
+    "ConversationAgentSummary",
     "ConversationResponse",
     "CreateConversationRequest",
+    "CreatePrivateAgentRequest",
+    "CreateSystemAgentRequest",
     "CreateTurnRequest",
     "CreateUserMessageRequest",
     "LogoutResponse",
     "MessageResponse",
     "PageResponse",
+    "SetDefaultAgentRequest",
+    "SystemAgentOptionsResponse",
     "TokenUsageResponse",
     "TurnResponse",
+    "UpdateConversationAgentRequest",
     "UpdateConversationTitleRequest",
+    "UpdatePrivateAgentRequest",
+    "UpdateSystemAgentRequest",
     "UpdateUserProfileRequest",
     "UserResponse",
 ]

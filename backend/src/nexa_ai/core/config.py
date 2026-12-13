@@ -168,6 +168,18 @@ class Settings(BaseSettings):
         le=3600,
         description="Sliding window duration in seconds for AI turn endpoints.",
     )
+    rate_limit_agents_requests: int = Field(
+        default=30,
+        ge=1,
+        le=1000,
+        description="Maximum agent and conversation-binding mutation requests per user per window.",
+    )
+    rate_limit_agents_window_seconds: int = Field(
+        default=60,
+        ge=10,
+        le=3600,
+        description="Sliding window duration in seconds for agent mutation endpoints.",
+    )
     rate_limit_max_keys: int = Field(
         default=10_000,
         ge=100,
