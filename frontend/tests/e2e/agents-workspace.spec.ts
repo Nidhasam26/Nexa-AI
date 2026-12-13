@@ -1301,3 +1301,285 @@ test.describe("Phase 3.0c-2c-3a Multi-User Isolation, Account Switching & Stale 
     }
   });
 });
+
+async function tabUntilFocused(
+  page: Page,
+  target: ReturnType<Page["locator"]>,
+  maxTabs = 25
+): Promise<void> {
+  for (let i = 0; i < maxTabs; i++) {
+    const isFocused = await target.evaluate(
+      (el) => el === document.activeElement
+    );
+    if (isFocused) {
+      return;
+    }
+    await page.keyboard.press("Tab");
+  }
+  await expect(target).toBeFocused();
+}
+
+test.describe("Phase 3.0c-2c-3b Accessibility E2E", () => {
+  test("supports keyboard-only PrivateAgentManager dialog focus containment and Escape restoration", async ({
+    page,
+    request,
+  }) => {
+    const email = uniqueEmail("a11y_dialog");
+    const password = "TestPassword123!";
+
+    try {
+      await registerWorkspaceUser(page, "A11y Dialog User", email, password);
+      await expect(page.getByTestId("new-chat-agent-selector")).toContainText(
+        "General Assistant"
+      );
+
+      const manageButton = page.getByRole("button", { name: "Manage Agents" });
+      await manageButton.focus();
+      await expect(manageButton).toBeFocused();
+      await page.keyboard.press("Enter");
+
+      const dialog = page.getByRole("dialog", { name: "My Private Agents" });
+      await expect(dialog).toBeVisible();
+      await expect(dialog).toHaveAttribute("aria-modal", "true");
+      await expect(dialog).toHaveAttribute(
+        "aria-labelledby",
+        "private-agent-manager-title"
+      );
+
+      const closeButton = dialog.getByRole("button", {
+        name: "Close private agent manager",
+      });
+      await expect(closeButton).toBeFocused();
+
+      // Wait for initial agent list load to settle so focusable controls are stable.
+      const createEmptyButton = dialog.getByRole("button", {
+        name: "Create private agent",
+      });
+      await expect(createEmptyButton).toBeVisible();
+
+      const newAgentHeaderButton = dialog.getByRole("button", {
+        name: "New Private Agent",
+      });
+
+      // Forward Tab from Close -> Create private agent -> wraps to New Private Agent.
+      await page.keyboard.press("Tab");
+      await expect(createEmptyButton).toBeFocused();
+
+      await page.keyboard.press("Tab");
+      await expect(newAgentHeaderButton).toBeFocused();
+
+      // Backward Shift+Tab from first focusable control -> wraps to last focusable control inside dialog.
+      await page.keyboard.press("Shift+Tab");
+      await expect(createEmptyButton).toBeFocused();
+
+      // Verify focus stayed inside the dialog container.
+      const focusInsideDialog = await dialog.evaluate((el) =>
+        el.contains(document.activeElement)
+      );
+      expect(focusInsideDialog).toBe(true);
+
+      // Escape closes the dialog and restores focus to Manage Agents.
+      await page.keyboard.press("Escape");
+      await expect(dialog).not.toBeVisible();
+      await expect(manageButton).toBeFocused();
+    } finally {
+      await cleanupUserResources(request, email, password);
+    }
+  });
+
+  test("supports keyboard-only private-agent CRUD, accessible labels, disabled states, and announcements", async ({
+    page,
+    request,
+  }) => {
+    const email = uniqueEmail("a11y_crud");
+    const password = "TestPassword123!";
+
+    try {
+      await registerWorkspaceUser(page, "A11y CRUD User", email, password);
+
+      const manageButton = page.getByRole("button", { name: "Manage Agents" });
+      await manageButton.focus();
+      await page.keyboard.press("Enter");
+
+      const dialog = page.getByRole("dialog", { name: "My Private Agents" });
+      await expect(dialog).toBeVisible();
+      await expect(
+        dialog.getByRole("button", { name: "Create private agent" })
+      ).toBeVisible();
+
+      // Navigate with Tab to New Private Agent and activate with Enter.
+      const newAgentHeaderButton = dialog.getByRole("button", {
+        name: "New Private Agent",
+      });
+      await tabUntilFocused(page, newAgentHeaderButton);
+      await page.keyboard.press("Enter");
+
+      const slugInput = dialog.getByLabel("Slug");
+      const nameInput = dialog.getByLabel("Name");
+      const tempInput = dialog.getByLabel("Temperature (0–2)");
+      const createSubmit = dialog.getByRole("button", { name: "Create Agent" });
+
+      await expect(slugInput).toBeVisible();
+      await expect(createSubmit).toBeDisabled();
+
+      // Tab through form controls and trigger accessible validation alert.
+      await tabUntilFocused(page, slugInput);
+      await page.keyboard.type("a11y-helper");
+
+      await tabUntilFocused(page, nameInput);
+      await page.keyboard.type("A11y Helper");
+
+      await tabUntilFocused(page, tempInput);
+      await page.keyboard.type("not-a-number");
+
+      await tabUntilFocused(page, createSubmit);
+      await expect(createSubmit).toBeEnabled();
+      await page.keyboard.press("Enter");
+
+      await expect(dialog.getByRole("alert")).toContainText(
+        "Temperature must be a finite number."
+      );
+
+      // Fix temperature via keyboard and submit creation.
+      await tempInput.fill("0.4");
+      await tabUntilFocused(page, createSubmit);
+      await page.keyboard.press("Enter");
+
+      await expect(dialog.getByRole("status")).toContainText(
+        'Created private agent "A11y Helper".'
+      );
+      const item = dialog.getByTestId("private-agent-item-a11y-helper");
+      await expect(item).toBeVisible();
+
+      // Keyboard-only Edit: verify disabled immutable Slug and status announcement.
+      const editButton = item.getByRole("button", { name: "Edit" });
+      await tabUntilFocused(page, editButton);
+      await page.keyboard.press("Enter");
+
+      await expect(dialog.getByLabel("Slug (immutable)")).toBeDisabled();
+      const editNameInput = dialog.getByLabel("Name");
+      await tabUntilFocused(page, editNameInput);
+      await editNameInput.fill("A11y Helper Updated");
+
+      const saveChangesButton = dialog.getByRole("button", {
+        name: "Save Changes",
+      });
+      await tabUntilFocused(page, saveChangesButton);
+      await page.keyboard.press("Enter");
+
+      await expect(dialog.getByRole("status")).toContainText(
+        'Updated "A11y Helper Updated" (v2).'
+      );
+
+      // Keyboard-only status toggle (Disable) and Delete confirmation.
+      const disableButton = item.getByRole("button", { name: "Disable" });
+      await tabUntilFocused(page, disableButton);
+      await page.keyboard.press("Enter");
+      await expect(dialog.getByRole("status")).toContainText(
+        "A11y Helper Updated is now disabled (v3)."
+      );
+
+      const deleteButton = item.getByRole("button", { name: "Delete" });
+      await tabUntilFocused(page, deleteButton);
+      await page.keyboard.press("Enter");
+
+      const confirmDeleteButton = item.getByRole("button", {
+        name: "Confirm delete",
+      });
+      await tabUntilFocused(page, confirmDeleteButton);
+      await page.keyboard.press("Enter");
+
+      await expect(dialog.getByRole("status")).toContainText(
+        'Deleted private agent "A11y Helper Updated".'
+      );
+      await expect(item).toHaveCount(0);
+    } finally {
+      await cleanupUserResources(request, email, password);
+    }
+  });
+
+  test("supports keyboard agent selection, composer Shift+Enter/Enter, live-region streaming, and disabled selector states", async ({
+    page,
+    request,
+  }) => {
+    const email = uniqueEmail("a11y_chat");
+    const password = "TestPassword123!";
+
+    let releaseStreamGate!: () => void;
+    const streamGate = new Promise<void>((resolve) => {
+      releaseStreamGate = resolve;
+    });
+    let interceptNextStream = false;
+
+    await page.route("**/api/v1/conversations/*/turns/stream", async (route) => {
+      if (!interceptNextStream) {
+        await route.continue();
+        return;
+      }
+      interceptNextStream = false;
+      await streamGate;
+      await route.continue();
+    });
+
+    try {
+      await registerWorkspaceUser(page, "A11y Chat User", email, password);
+
+      const newSelector = page.getByTestId("new-chat-agent-selector");
+      await expect(newSelector).toContainText("General Assistant");
+      const defaultAgentId = await newSelector.inputValue();
+      expect(defaultAgentId).not.toBe(STANDARD_CHAT_VALUE);
+
+      // Native keyboard selection on <select>: ArrowUp switches to Standard Chat, ArrowDown restores default.
+      await newSelector.focus();
+      await expect(newSelector).toBeFocused();
+      await page.keyboard.press("ArrowUp");
+      await expect(newSelector).toHaveValue(STANDARD_CHAT_VALUE);
+      await page.keyboard.press("ArrowDown");
+      await expect(newSelector).toHaveValue(defaultAgentId);
+
+      // Composer Shift+Enter inserts newline without submitting; Enter submits.
+      const composer = page.getByLabel("Message Nexa-AI");
+      await composer.focus();
+      await expect(composer).toBeFocused();
+      await page.keyboard.type("First line");
+      await page.keyboard.press("Shift+Enter");
+      await page.keyboard.type("Second line");
+      await expect(composer).toHaveValue("First line\nSecond line");
+      await expect(page.getByTestId("message-bubble-user")).toHaveCount(0);
+
+      interceptNextStream = true;
+      await page.keyboard.press("Enter");
+
+      // While streaming is active, verify aria-live="polite" and disabled conversation-agent-selector.
+      const streamingBubble = page.getByTestId("streaming-assistant-bubble");
+      await expect(streamingBubble).toBeVisible();
+      await expect(streamingBubble).toHaveAttribute("aria-live", "polite");
+
+      const convSelector = page.getByTestId("conversation-agent-selector");
+      await expect(convSelector).toBeVisible();
+      await expect(convSelector).toBeDisabled();
+
+      releaseStreamGate();
+      await expect(streamingBubble).not.toBeVisible({ timeout: 15_000 });
+      await expect(convSelector).toBeEnabled();
+
+      // Archive conversation and verify selector remains disabled in archived view.
+      await page
+        .getByRole("button", { name: /^Archive First line/i })
+        .click();
+      const archivedTab = page.getByRole("tab", { name: "Archived" });
+      await archivedTab.click();
+      await expect(archivedTab).toHaveAttribute("aria-selected", "true");
+      await page.getByRole("button", { name: /^First line/i }).click();
+
+      await expect(
+        page.getByRole("button", { name: "Unarchive conversation" })
+      ).toBeVisible();
+      await expect(convSelector).toBeDisabled();
+    } finally {
+      releaseStreamGate();
+      await page.unroute("**/api/v1/conversations/*/turns/stream");
+      await cleanupUserResources(request, email, password);
+    }
+  });
+});
