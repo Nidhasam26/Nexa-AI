@@ -1,0 +1,533 @@
+"""SQLAlchemy 2.0 ORM models for the Nexa-AI structured knowledge base.
+
+Portable Constraint Alignment:
+- PostgreSQL and SQLite ``CHECK`` constraints enforce scope/owner consistency,
+  lifecycle timestamp consistency, structural slug invariants, confidence
+  bounds, temporal validity ordering, and mutually exclusive SPO targets.
+- Strict ASCII slug regexes, UTF-8 surrogate checks, and bounded cycle checks
+  are enforced at the application boundary in ``nexa_ai.knowledge.contracts``
+  and ``nexa_ai.knowledge.services``.
+"""
+
+from __future__ import annotations
+
+import uuid
+from datetime import datetime
+from typing import Any
+
+from sqlalchemy import (
+    JSON,
+    Boolean,
+    CheckConstraint,
+    DateTime,
+    Float,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+    text,
+)
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+# Ensure `users` is registered on `Base.metadata` even in isolated metadata tests.
+import nexa_ai.security.models  # noqa: F401
+from nexa_ai.core.orm import EntityBase, utc_now
+
+_METADATA_JSON_TYPE = JSON().with_variant(JSONB(), "postgresql")
+
+
+class KnowledgeEntity(EntityBase):
+    """Persistent entity or concept node in the structured knowledge base."""
+
+    __tablename__ = "knowledge_entities"
+    __table_args__ = (
+        CheckConstraint("length(trim(slug)) > 0", name="slug_non_empty"),
+        CheckConstraint("length(slug) <= 80", name="slug_max_length"),
+        CheckConstraint("slug = lower(slug)", name="slug_lowercase"),
+        CheckConstraint(
+            "slug = trim(slug) AND slug NOT LIKE '% %' AND slug NOT LIKE '-%' "
+            "AND slug NOT LIKE '%-' AND slug NOT LIKE '%--%'",
+            name="slug_format_portable",
+        ),
+        CheckConstraint(
+            "length(trim(name)) > 0 AND name = trim(name)",
+            name="name_non_empty",
+        ),
+        CheckConstraint("length(name) <= 160", name="name_max_length"),
+        CheckConstraint(
+            "length(trim(entity_type)) > 0 AND entity_type = lower(entity_type)",
+            name="entity_type_valid",
+        ),
+        CheckConstraint("length(description) <= 1000", name="description_length"),
+        CheckConstraint("scope IN ('system', 'user')", name="scope_valid"),
+        CheckConstraint("status IN ('active', 'archived', 'deleted')", name="status_valid"),
+        CheckConstraint(
+            "(scope = 'system' AND owner_id IS NULL) OR (scope = 'user' AND owner_id IS NOT NULL)",
+            name="scope_owner_consistent",
+        ),
+        CheckConstraint(
+            "(status = 'deleted' AND deleted_at IS NOT NULL) "
+            "OR (status != 'deleted' AND deleted_at IS NULL)",
+            name="deleted_at_consistent",
+        ),
+        CheckConstraint("version >= 1", name="version_positive"),
+        Index(None, "scope", "status"),
+        Index(None, "owner_id", "status"),
+        Index(None, "entity_type", "status"),
+        Index(
+            "uq_knowledge_entities_system_slug",
+            "slug",
+            unique=True,
+            postgresql_where=text("scope = 'system' AND status != 'deleted'"),
+            sqlite_where=text("scope = 'system' AND status != 'deleted'"),
+        ),
+        Index(
+            "uq_knowledge_entities_owner_slug",
+            "owner_id",
+            "slug",
+            unique=True,
+            postgresql_where=text("scope = 'user' AND status != 'deleted'"),
+            sqlite_where=text("scope = 'user' AND status != 'deleted'"),
+        ),
+    )
+
+    slug: Mapped[str] = mapped_column(String(80), nullable=False)
+    name: Mapped[str] = mapped_column(String(160), nullable=False)
+    entity_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    description: Mapped[str] = mapped_column(
+        String(1000),
+        nullable=False,
+        default="",
+        server_default="",
+    )
+    aliases_json: Mapped[list[str]] = mapped_column(
+        "aliases",
+        _METADATA_JSON_TYPE,
+        nullable=False,
+        default=list,
+        server_default=text("'[]'"),
+    )
+    scope: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default="user",
+        server_default="user",
+    )
+    owner_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("users.id", ondelete="RESTRICT"),
+        nullable=True,
+    )
+    status: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default="active",
+        server_default="active",
+    )
+    version: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=1,
+        server_default="1",
+    )
+    metadata_json: Mapped[dict[str, Any]] = mapped_column(
+        "metadata",
+        _METADATA_JSON_TYPE,
+        nullable=False,
+        default=dict,
+        server_default=text("'{}'"),
+    )
+    deleted_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+
+
+class KnowledgeRelation(EntityBase):
+    """Persistent semantic relation / predicate definition."""
+
+    __tablename__ = "knowledge_relations"
+    __table_args__ = (
+        CheckConstraint("length(trim(slug)) > 0", name="slug_non_empty"),
+        CheckConstraint("length(slug) <= 80", name="slug_max_length"),
+        CheckConstraint("slug = lower(slug)", name="slug_lowercase"),
+        CheckConstraint(
+            "slug = trim(slug) AND slug NOT LIKE '% %' AND slug NOT LIKE '-%' "
+            "AND slug NOT LIKE '%-' AND slug NOT LIKE '%--%'",
+            name="slug_format_portable",
+        ),
+        CheckConstraint(
+            "length(trim(name)) > 0 AND name = trim(name)",
+            name="name_non_empty",
+        ),
+        CheckConstraint("length(name) <= 120", name="name_max_length"),
+        CheckConstraint("length(description) <= 1000", name="description_length"),
+        CheckConstraint("scope IN ('system', 'user')", name="scope_valid"),
+        CheckConstraint("status IN ('active', 'archived', 'deleted')", name="status_valid"),
+        CheckConstraint(
+            "(scope = 'system' AND owner_id IS NULL) OR (scope = 'user' AND owner_id IS NOT NULL)",
+            name="scope_owner_consistent",
+        ),
+        CheckConstraint(
+            "(status = 'deleted' AND deleted_at IS NOT NULL) "
+            "OR (status != 'deleted' AND deleted_at IS NULL)",
+            name="deleted_at_consistent",
+        ),
+        CheckConstraint("version >= 1", name="version_positive"),
+        Index(None, "scope", "status"),
+        Index(None, "owner_id", "status"),
+        Index(
+            "uq_knowledge_relations_system_slug",
+            "slug",
+            unique=True,
+            postgresql_where=text("scope = 'system' AND status != 'deleted'"),
+            sqlite_where=text("scope = 'system' AND status != 'deleted'"),
+        ),
+        Index(
+            "uq_knowledge_relations_owner_slug",
+            "owner_id",
+            "slug",
+            unique=True,
+            postgresql_where=text("scope = 'user' AND status != 'deleted'"),
+            sqlite_where=text("scope = 'user' AND status != 'deleted'"),
+        ),
+    )
+
+    slug: Mapped[str] = mapped_column(String(80), nullable=False)
+    name: Mapped[str] = mapped_column(String(120), nullable=False)
+    description: Mapped[str] = mapped_column(
+        String(1000),
+        nullable=False,
+        default="",
+        server_default="",
+    )
+    is_symmetric: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default=text("false"),
+    )
+    is_transitive: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default=text("false"),
+    )
+    is_functional: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default=text("false"),
+    )
+    allows_cycles: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=True,
+        server_default=text("true"),
+    )
+    allows_self_loop: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default=text("false"),
+    )
+    scope: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default="user",
+        server_default="user",
+    )
+    owner_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("users.id", ondelete="RESTRICT"),
+        nullable=True,
+    )
+    status: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default="active",
+        server_default="active",
+    )
+    version: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=1,
+        server_default="1",
+    )
+    metadata_json: Mapped[dict[str, Any]] = mapped_column(
+        "metadata",
+        _METADATA_JSON_TYPE,
+        nullable=False,
+        default=dict,
+        server_default=text("'{}'"),
+    )
+    deleted_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+
+
+class KnowledgeSource(EntityBase):
+    """Originating source record supporting knowledge fact provenance."""
+
+    __tablename__ = "knowledge_sources"
+    __table_args__ = (
+        CheckConstraint(
+            "source_type IN ('manual', 'document', 'system_seed', 'import', 'rule_derived')",
+            name="source_type_valid",
+        ),
+        CheckConstraint(
+            "length(trim(title)) > 0 AND title = trim(title)",
+            name="title_non_empty",
+        ),
+        CheckConstraint("length(title) <= 200", name="title_max_length"),
+        CheckConstraint("uri IS NULL OR length(uri) <= 500", name="uri_max_length"),
+        CheckConstraint(
+            "content_hash IS NULL OR length(content_hash) = 64",
+            name="content_hash_length",
+        ),
+        CheckConstraint("scope IN ('system', 'user')", name="scope_valid"),
+        CheckConstraint("status IN ('active', 'archived', 'deleted')", name="status_valid"),
+        CheckConstraint(
+            "(scope = 'system' AND owner_id IS NULL) OR (scope = 'user' AND owner_id IS NOT NULL)",
+            name="scope_owner_consistent",
+        ),
+        CheckConstraint(
+            "(status = 'deleted' AND deleted_at IS NOT NULL) "
+            "OR (status != 'deleted' AND deleted_at IS NULL)",
+            name="deleted_at_consistent",
+        ),
+        Index(None, "scope", "status"),
+        Index(None, "owner_id", "status"),
+        Index(None, "content_hash"),
+    )
+
+    source_type: Mapped[str] = mapped_column(String(24), nullable=False)
+    title: Mapped[str] = mapped_column(String(200), nullable=False)
+    uri: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    content_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    scope: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default="user",
+        server_default="user",
+    )
+    owner_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("users.id", ondelete="RESTRICT"),
+        nullable=True,
+    )
+    status: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default="active",
+        server_default="active",
+    )
+    metadata_json: Mapped[dict[str, Any]] = mapped_column(
+        "metadata",
+        _METADATA_JSON_TYPE,
+        nullable=False,
+        default=dict,
+        server_default=text("'{}'"),
+    )
+    deleted_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+
+
+class KnowledgeFact(EntityBase):
+    """Reified subject-predicate-object fact assertion with temporal and provenance state."""
+
+    __tablename__ = "knowledge_facts"
+    __table_args__ = (
+        CheckConstraint("scope IN ('system', 'user')", name="scope_valid"),
+        CheckConstraint("status IN ('active', 'archived', 'deleted')", name="status_valid"),
+        CheckConstraint(
+            "(scope = 'system' AND owner_id IS NULL) OR (scope = 'user' AND owner_id IS NOT NULL)",
+            name="scope_owner_consistent",
+        ),
+        CheckConstraint(
+            "(status = 'deleted' AND deleted_at IS NOT NULL) "
+            "OR (status != 'deleted' AND deleted_at IS NULL)",
+            name="deleted_at_consistent",
+        ),
+        CheckConstraint("polarity IN ('affirmed', 'negated')", name="polarity_valid"),
+        CheckConstraint(
+            "verification_status IN ('unverified', 'verified', 'disputed', 'deprecated')",
+            name="verification_status_valid",
+        ),
+        CheckConstraint(
+            "confidence >= 0.0 AND confidence <= 1.0",
+            name="confidence_range",
+        ),
+        CheckConstraint(
+            "(object_entity_id IS NOT NULL AND object_value IS NULL AND object_datatype IS NULL) "
+            "OR (object_entity_id IS NULL AND object_value IS NOT NULL "
+            "AND length(trim(object_value)) > 0 AND length(object_value) <= 8192 "
+            "AND object_datatype IN ('string', 'number', 'boolean', 'datetime', 'json'))",
+            name="object_target_consistent",
+        ),
+        CheckConstraint(
+            "valid_from IS NULL OR valid_until IS NULL OR valid_from <= valid_until",
+            name="valid_bounds_consistent",
+        ),
+        CheckConstraint("version >= 1", name="version_positive"),
+        Index(None, "scope", "status"),
+        Index(None, "owner_id", "status"),
+        Index(None, "subject_entity_id", "relation_id", "status"),
+        Index(None, "object_entity_id", "relation_id", "status"),
+        Index(None, "verification_status", "status"),
+    )
+
+    scope: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default="user",
+        server_default="user",
+    )
+    owner_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("users.id", ondelete="RESTRICT"),
+        nullable=True,
+    )
+    subject_entity_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("knowledge_entities.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    relation_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("knowledge_relations.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    object_entity_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("knowledge_entities.id", ondelete="RESTRICT"),
+        nullable=True,
+    )
+    object_value: Mapped[str | None] = mapped_column(Text, nullable=True)
+    object_datatype: Mapped[str | None] = mapped_column(String(24), nullable=True)
+    polarity: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default="affirmed",
+        server_default="affirmed",
+    )
+    confidence: Mapped[float] = mapped_column(
+        Float,
+        nullable=False,
+        default=1.0,
+        server_default="1.0",
+    )
+    verification_status: Mapped[str] = mapped_column(
+        String(24),
+        nullable=False,
+        default="unverified",
+        server_default="unverified",
+    )
+    valid_from: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+    valid_until: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+    superseded_by_fact_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("knowledge_facts.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    verified_by_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    verified_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+    status: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default="active",
+        server_default="active",
+    )
+    version: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=1,
+        server_default="1",
+    )
+    metadata_json: Mapped[dict[str, Any]] = mapped_column(
+        "metadata",
+        _METADATA_JSON_TYPE,
+        nullable=False,
+        default=dict,
+        server_default=text("'{}'"),
+    )
+    deleted_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+
+    evidence_links: Mapped[list[KnowledgeFactEvidence]] = relationship(
+        "KnowledgeFactEvidence",
+        back_populates="fact",
+        cascade="all, delete-orphan",
+        order_by="KnowledgeFactEvidence.created_at",
+    )
+
+
+class KnowledgeFactEvidence(EntityBase):
+    """Provenance link associating a knowledge fact with a supporting source."""
+
+    __tablename__ = "knowledge_fact_evidence"
+    __table_args__ = (
+        CheckConstraint(
+            "source_confidence >= 0.0 AND source_confidence <= 1.0",
+            name="source_confidence_range",
+        ),
+        CheckConstraint("length(excerpt) <= 2000", name="excerpt_length"),
+        CheckConstraint("length(locator) <= 200", name="locator_length"),
+        Index(None, "fact_id"),
+        Index(None, "source_id"),
+        Index(
+            "uq_knowledge_fact_evidence_fact_source_locator",
+            "fact_id",
+            "source_id",
+            "locator",
+            unique=True,
+        ),
+    )
+
+    fact_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("knowledge_facts.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    source_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("knowledge_sources.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    excerpt: Mapped[str] = mapped_column(
+        Text,
+        nullable=False,
+        default="",
+        server_default="",
+    )
+    locator: Mapped[str] = mapped_column(
+        String(200),
+        nullable=False,
+        default="",
+        server_default="",
+    )
+    source_confidence: Mapped[float] = mapped_column(
+        Float,
+        nullable=False,
+        default=1.0,
+        server_default="1.0",
+    )
+    observed_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=utc_now,
+    )
+
+    fact: Mapped[KnowledgeFact] = relationship(
+        "KnowledgeFact",
+        back_populates="evidence_links",
+    )

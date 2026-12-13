@@ -59,6 +59,7 @@ def test_production_base_reexports_and_registers_phase2_core_tables() -> None:
     assert discovered == (
         "nexa_ai.agents.models",
         "nexa_ai.communication.models",
+        "nexa_ai.knowledge.models",
         "nexa_ai.security.models",
     )
     assert set(Base.metadata.tables.keys()) == {
@@ -68,6 +69,11 @@ def test_production_base_reexports_and_registers_phase2_core_tables() -> None:
         "auth_sessions",
         "conversations",
         "messages",
+        "knowledge_entities",
+        "knowledge_fact_evidence",
+        "knowledge_facts",
+        "knowledge_relations",
+        "knowledge_sources",
     }
 
 
@@ -209,6 +215,7 @@ def test_discover_models_skips_missing_and_imports_present_modules(
     assert discovered_default == (
         "nexa_ai.agents.models",
         "nexa_ai.communication.models",
+        "nexa_ai.knowledge.models",
         "nexa_ai.security.models",
     )
 
@@ -259,6 +266,11 @@ def test_discover_models_skips_missing_and_imports_present_modules(
             "auth_sessions",
             "conversations",
             "messages",
+            "knowledge_entities",
+            "knowledge_fact_evidence",
+            "knowledge_facts",
+            "knowledge_relations",
+            "knowledge_sources",
         }
 
         # Genuine import errors inside an existing models.py must propagate.

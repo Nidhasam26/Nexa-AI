@@ -1,0 +1,422 @@
+"""Unit tests for Phase 4.0a KnowledgeService persistence, isolation, cycles, and conflicts."""
+
+from __future__ import annotations
+
+import uuid
+from collections.abc import Generator
+from datetime import UTC, datetime, timedelta
+
+import pytest
+from sqlalchemy import create_engine, event
+from sqlalchemy.orm import Session, sessionmaker
+
+from nexa_ai.core.exceptions import (
+    ConflictError,
+    NotFoundError,
+    PermissionDeniedError,
+    ValidationError,
+)
+from nexa_ai.core.orm import Base
+from nexa_ai.core.unit_of_work import UnitOfWork
+from nexa_ai.knowledge.contracts import EvidenceInput
+from nexa_ai.knowledge.models import (  # noqa: F401
+    KnowledgeEntity,
+    KnowledgeFact,
+    KnowledgeFactEvidence,
+    KnowledgeRelation,
+    KnowledgeSource,
+)
+from nexa_ai.knowledge.services import KnowledgeService
+from nexa_ai.security.models import User
+
+pytestmark = pytest.mark.unit
+
+
+@pytest.fixture
+def knowledge_service_and_users() -> Generator[
+    tuple[KnowledgeService, uuid.UUID, uuid.UUID], None, None
+]:
+    engine = create_engine("sqlite+pysqlite:///:memory:", future=True)
+
+    @event.listens_for(engine, "connect")
+    def _enable_sqlite_fk(dbapi_conn: object, _record: object) -> None:
+        cursor = dbapi_conn.cursor()  # type: ignore[attr-defined]
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.close()
+
+    Base.metadata.create_all(engine)
+    session_factory = sessionmaker(
+        bind=engine,
+        class_=Session,
+        expire_on_commit=False,
+        autoflush=False,
+    )
+
+    user_a = uuid.uuid4()
+    user_b = uuid.uuid4()
+    with session_factory() as session:
+        session.add_all(
+            [
+                User(
+                    id=user_a,
+                    email="usera@example.com",
+                    display_name="User A",
+                    role="user",
+                    status="active",
+                ),
+                User(
+                    id=user_b,
+                    email="userb@example.com",
+                    display_name="User B",
+                    role="user",
+                    status="active",
+                ),
+            ]
+        )
+        session.commit()
+
+    service = KnowledgeService(lambda: UnitOfWork(session_factory=session_factory))
+    try:
+        yield service, user_a, user_b
+    finally:
+        engine.dispose()
+
+
+def test_ownership_isolation_cross_scope_and_anti_enumeration(
+    knowledge_service_and_users: tuple[KnowledgeService, uuid.UUID, uuid.UUID],
+) -> None:
+    svc, user_a, user_b = knowledge_service_and_users
+
+    # Non-admin cannot create system knowledge.
+    with pytest.raises(PermissionDeniedError):
+        svc.create_entity(
+            slug="sys-node",
+            name="System Node",
+            entity_type="concept",
+            scope="system",
+            actor_user_id=user_a,
+            is_admin=False,
+        )
+
+    sys_entity = svc.create_entity(
+        slug="sys-node",
+        name="System Node",
+        entity_type="concept",
+        scope="system",
+        is_admin=True,
+    )
+    sys_rel = svc.create_relation(
+        slug="related-to",
+        name="Related To",
+        scope="system",
+        is_admin=True,
+    )
+    sys_src = svc.create_source(
+        source_type="system_seed",
+        title="System Seed",
+        scope="system",
+        is_admin=True,
+    )
+
+    user_a_entity = svc.create_entity(
+        slug="private-a",
+        name="Private A",
+        entity_type="concept",
+        scope="user",
+        actor_user_id=user_a,
+    )
+    user_a_src = svc.create_source(
+        source_type="manual",
+        title="User A Note",
+        scope="user",
+        actor_user_id=user_a,
+    )
+
+    # User B cannot read or reference User A's private entity or source (anti-enumeration 404).
+    with pytest.raises(NotFoundError):
+        svc.get_entity(user_a_entity.id, actor_user_id=user_b)
+
+    user_b_entity = svc.create_entity(
+        slug="private-b",
+        name="Private B",
+        entity_type="concept",
+        scope="user",
+        actor_user_id=user_b,
+    )
+    with pytest.raises(NotFoundError):
+        svc.create_fact(
+            subject_entity_id=user_b_entity.id,
+            relation_id=sys_rel.id,
+            object_entity_id=user_a_entity.id,
+            evidence=[EvidenceInput(source_id=sys_src.id)],
+            scope="user",
+            actor_user_id=user_b,
+        )
+    with pytest.raises(NotFoundError):
+        svc.create_fact(
+            subject_entity_id=user_b_entity.id,
+            relation_id=sys_rel.id,
+            object_value="val",
+            object_datatype="string",
+            evidence=[EvidenceInput(source_id=user_a_src.id)],
+            scope="user",
+            actor_user_id=user_b,
+        )
+
+    # System fact cannot reference user-owned entities.
+    with pytest.raises(ValidationError):
+        svc.create_fact(
+            subject_entity_id=sys_entity.id,
+            relation_id=sys_rel.id,
+            object_entity_id=user_a_entity.id,
+            evidence=[EvidenceInput(source_id=sys_src.id)],
+            scope="system",
+            actor_user_id=user_a,
+            is_admin=True,
+        )
+
+    # User A fact CAN reference system entity + system relation + user A source.
+    fact = svc.create_fact(
+        subject_entity_id=user_a_entity.id,
+        relation_id=sys_rel.id,
+        object_entity_id=sys_entity.id,
+        evidence=[EvidenceInput(source_id=user_a_src.id, locator="sec-1")],
+        scope="user",
+        actor_user_id=user_a,
+    )
+    assert fact.scope == "user"
+    assert len(fact.evidence) == 1
+
+    # User B listing facts sees 0 user-A facts.
+    page_b = svc.list_facts(actor_user_id=user_b)
+    assert page_b.total == 0
+
+
+def test_provenance_versioning_and_soft_delete(
+    knowledge_service_and_users: tuple[KnowledgeService, uuid.UUID, uuid.UUID],
+) -> None:
+    svc, user_a, _ = knowledge_service_and_users
+
+    e1 = svc.create_entity(
+        slug="alpha",
+        name="Alpha",
+        entity_type="concept",
+        scope="user",
+        actor_user_id=user_a,
+    )
+    rel = svc.create_relation(
+        slug="has-label",
+        name="Has Label",
+        scope="user",
+        actor_user_id=user_a,
+    )
+    s1 = svc.create_source(
+        source_type="document",
+        title="Doc 1",
+        scope="user",
+        actor_user_id=user_a,
+    )
+    s2 = svc.create_source(
+        source_type="manual",
+        title="Doc 2",
+        scope="user",
+        actor_user_id=user_a,
+    )
+
+    # Evidence is mandatory.
+    with pytest.raises(ValidationError):
+        svc.create_fact(
+            subject_entity_id=e1.id,
+            relation_id=rel.id,
+            object_value="v1",
+            object_datatype="string",
+            evidence=[],
+            scope="user",
+            actor_user_id=user_a,
+        )
+
+    fact = svc.create_fact(
+        subject_entity_id=e1.id,
+        relation_id=rel.id,
+        object_value="v1",
+        object_datatype="string",
+        evidence=[EvidenceInput(source_id=s1.id, excerpt="Quote 1", locator="p.1")],
+        scope="user",
+        actor_user_id=user_a,
+    )
+    assert fact.version == 1
+
+    # Multiple sources can support the same fact; duplicate locator fails with ConflictError.
+    with_second = svc.add_fact_evidence(
+        fact.id,
+        evidence=EvidenceInput(source_id=s2.id, excerpt="Quote 2", locator="p.2"),
+        actor_user_id=user_a,
+    )
+    assert len(with_second.evidence) == 2
+
+    with pytest.raises(ConflictError):
+        svc.add_fact_evidence(
+            fact.id,
+            evidence=EvidenceInput(source_id=s2.id, excerpt="Dup", locator="p.2"),
+            actor_user_id=user_a,
+        )
+
+    # Optimistic concurrency on update & delete.
+    updated = svc.update_fact(
+        fact.id,
+        expected_version=1,
+        confidence=0.85,
+        verification_status="verified",
+        actor_user_id=user_a,
+    )
+    assert updated.version == 2
+    assert updated.verification_status == "verified"
+    assert updated.verified_by_user_id == user_a
+
+    with pytest.raises(ConflictError):
+        svc.update_fact(
+            fact.id,
+            expected_version=1,
+            confidence=0.5,
+            actor_user_id=user_a,
+        )
+
+    deleted = svc.delete_fact(fact.id, expected_version=2, actor_user_id=user_a)
+    assert deleted.status == "deleted"
+    assert deleted.deleted_at is not None
+
+
+def test_acyclic_self_loop_contradictions_and_temporal_queries(
+    knowledge_service_and_users: tuple[KnowledgeService, uuid.UUID, uuid.UUID],
+) -> None:
+    svc, user_a, _ = knowledge_service_and_users
+
+    a = svc.create_entity(
+        slug="a", name="A", entity_type="concept", scope="user", actor_user_id=user_a
+    )
+    b = svc.create_entity(
+        slug="b", name="B", entity_type="concept", scope="user", actor_user_id=user_a
+    )
+    c = svc.create_entity(
+        slug="c", name="C", entity_type="concept", scope="user", actor_user_id=user_a
+    )
+
+    is_a = svc.create_relation(
+        slug="is-a",
+        name="Is A",
+        allows_cycles=False,
+        allows_self_loop=False,
+        scope="user",
+        actor_user_id=user_a,
+    )
+    capital_of = svc.create_relation(
+        slug="capital-of",
+        name="Capital Of",
+        is_functional=True,
+        allows_cycles=True,
+        scope="user",
+        actor_user_id=user_a,
+    )
+    src = svc.create_source(source_type="manual", title="KB", scope="user", actor_user_id=user_a)
+
+    # Self-loop rejected.
+    with pytest.raises(ValidationError):
+        svc.create_fact(
+            subject_entity_id=a.id,
+            relation_id=is_a.id,
+            object_entity_id=a.id,
+            evidence=[EvidenceInput(source_id=src.id)],
+            scope="user",
+            actor_user_id=user_a,
+        )
+
+    # A -> B -> C allowed; C -> A rejected as cycle.
+    svc.create_fact(
+        subject_entity_id=a.id,
+        relation_id=is_a.id,
+        object_entity_id=b.id,
+        evidence=[EvidenceInput(source_id=src.id, locator="1")],
+        scope="user",
+        actor_user_id=user_a,
+    )
+    svc.create_fact(
+        subject_entity_id=b.id,
+        relation_id=is_a.id,
+        object_entity_id=c.id,
+        evidence=[EvidenceInput(source_id=src.id, locator="2")],
+        scope="user",
+        actor_user_id=user_a,
+    )
+    with pytest.raises(ValidationError, match="cycle"):
+        svc.create_fact(
+            subject_entity_id=c.id,
+            relation_id=is_a.id,
+            object_entity_id=a.id,
+            evidence=[EvidenceInput(source_id=src.id, locator="3")],
+            scope="user",
+            actor_user_id=user_a,
+        )
+
+    # Functional conflict preserves both facts and marks both disputed.
+    f1 = svc.create_fact(
+        subject_entity_id=a.id,
+        relation_id=capital_of.id,
+        object_value="City1",
+        object_datatype="string",
+        verification_status="verified",
+        evidence=[EvidenceInput(source_id=src.id, locator="c1")],
+        scope="user",
+        actor_user_id=user_a,
+    )
+    assert f1.verification_status == "verified"
+
+    f2 = svc.create_fact(
+        subject_entity_id=a.id,
+        relation_id=capital_of.id,
+        object_value="City2",
+        object_datatype="string",
+        verification_status="verified",
+        evidence=[EvidenceInput(source_id=src.id, locator="c2")],
+        scope="user",
+        actor_user_id=user_a,
+    )
+    assert f2.verification_status == "disputed"
+
+    disputed_page = svc.list_facts(
+        actor_user_id=user_a,
+        subject_entity_id=a.id,
+        relation_id=capital_of.id,
+        verification_status="disputed",
+    )
+    assert disputed_page.total == 2
+
+    # Temporal validity filtering.
+    t0 = datetime(2026, 1, 1, tzinfo=UTC)
+    t1 = t0 + timedelta(days=10)
+    svc.create_fact(
+        subject_entity_id=c.id,
+        relation_id=capital_of.id,
+        object_value="Historic",
+        object_datatype="string",
+        valid_from=t0,
+        valid_until=t1,
+        evidence=[EvidenceInput(source_id=src.id, locator="hist")],
+        scope="user",
+        actor_user_id=user_a,
+    )
+    assert (
+        svc.list_facts(
+            actor_user_id=user_a,
+            subject_entity_id=c.id,
+            as_of=t0 + timedelta(days=5),
+        ).total
+        == 1
+    )
+    assert (
+        svc.list_facts(
+            actor_user_id=user_a,
+            subject_entity_id=c.id,
+            as_of=t1 + timedelta(days=1),
+        ).total
+        == 0
+    )
