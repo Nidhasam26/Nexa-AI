@@ -73,9 +73,11 @@ from nexa_ai.knowledge.models import (
     KnowledgeSource,
 )
 from nexa_ai.knowledge.repositories import (
+    KnowledgeDocumentSegmentRepository,
     KnowledgeEntityRepository,
     KnowledgeFactRepository,
     KnowledgeRelationRepository,
+    KnowledgeSemanticOutboxRepository,
     KnowledgeSourceRepository,
 )
 
@@ -402,6 +404,33 @@ def create_fact_in_session(
     return fact, False
 
 
+def _enqueue_source_cleanup_outbox(
+    session: Session,
+    *,
+    source: KnowledgeSource,
+) -> None:
+    """Supersede pending upserts and enqueue delete jobs for all historical collections."""
+    outbox_repo = KnowledgeSemanticOutboxRepository(session)
+    seg_repo = KnowledgeDocumentSegmentRepository(session)
+    outbox_repo.supersede_pending_upserts(source.id)
+    targets = outbox_repo.list_distinct_upsert_targets_for_source(source.id)
+    if not targets:
+        return
+    point_ids = seg_repo.list_ids_for_source(source.id)
+    scope_val: KnowledgeScope = source.scope  # type: ignore[assignment]
+    for collection_name, model_id, dimensions in targets:
+        outbox_repo.enqueue(
+            operation="delete",
+            source_id=source.id,
+            scope=scope_val,
+            owner_id=source.owner_id,
+            embedding_model=model_id,
+            embedding_dimensions=dimensions,
+            collection_name=collection_name,
+            point_ids=point_ids,
+        )
+
+
 def _same_fact_target(a: KnowledgeFact, b: KnowledgeFact) -> bool:
     if a.object_entity_id is not None or b.object_entity_id is not None:
         return a.object_entity_id == b.object_entity_id
@@ -726,6 +755,7 @@ class KnowledgeService:
             source.status = "archived"
             source.deleted_at = None
             uow.session.flush()
+            _enqueue_source_cleanup_outbox(uow.session, source=source)
             uow.commit()
             uow.session.refresh(source)
             return KnowledgeSourceSpec.from_orm_model(source)
@@ -760,6 +790,7 @@ class KnowledgeService:
             source.status = "deleted"
             source.deleted_at = utc_now()
             uow.session.flush()
+            _enqueue_source_cleanup_outbox(uow.session, source=source)
             uow.commit()
             uow.session.refresh(source)
             return KnowledgeSourceSpec.from_orm_model(source)

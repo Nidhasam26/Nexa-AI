@@ -16,16 +16,19 @@ from nexa_ai.core.exceptions import (
     PermissionDeniedError,
     ValidationError,
 )
-from nexa_ai.core.orm import Base
+from nexa_ai.core.orm import Base, utc_now
 from nexa_ai.core.unit_of_work import UnitOfWork
 from nexa_ai.knowledge.contracts import EvidenceInput
 from nexa_ai.knowledge.models import (  # noqa: F401
+    KnowledgeDocumentSegment,
     KnowledgeEntity,
     KnowledgeFact,
     KnowledgeFactEvidence,
     KnowledgeRelation,
+    KnowledgeSemanticOutbox,
     KnowledgeSource,
 )
+from nexa_ai.knowledge.repositories import KnowledgeSemanticOutboxRepository
 from nexa_ai.knowledge.services import KnowledgeService
 from nexa_ai.security.models import User
 
@@ -501,3 +504,286 @@ def test_source_archival_deletion_ownership_and_provenance_preservation(
         svc.delete_source(sys_src.id, actor_user_id=user_a, is_admin=False)
     sys_deleted = svc.delete_source(sys_src.id, is_admin=True)
     assert sys_deleted.status == "deleted"
+
+
+def test_outbox_cleanup_on_source_archival_deletion_and_retry_state(
+    knowledge_service_and_users: tuple[KnowledgeService, uuid.UUID, uuid.UUID],
+) -> None:
+    svc, user_a, _user_b = knowledge_service_and_users
+
+    src = svc.create_source(
+        source_type="document",
+        title="Multi-Model Source",
+        scope="user",
+        actor_user_id=user_a,
+    )
+    seg_id_1 = uuid.uuid4()
+    seg_id_2 = uuid.uuid4()
+    with svc._uow_factory() as uow:
+        uow.session.add_all(
+            [
+                KnowledgeDocumentSegment(
+                    id=seg_id_1,
+                    source_id=src.id,
+                    scope="user",
+                    owner_id=user_a,
+                    segment_index=0,
+                    locator="line:1-1",
+                    heading_path=[],
+                    content="First segment.",
+                    content_hash="a" * 64,
+                ),
+                KnowledgeDocumentSegment(
+                    id=seg_id_2,
+                    source_id=src.id,
+                    scope="user",
+                    owner_id=user_a,
+                    segment_index=1,
+                    locator="line:2-2",
+                    heading_path=[],
+                    content="Second segment.",
+                    content_hash="b" * 64,
+                ),
+            ]
+        )
+        outbox = KnowledgeSemanticOutboxRepository(uow.session)
+        # Historical completed job from old model + pending job from current model.
+        old_job, created_old = outbox.enqueue(
+            operation="upsert",
+            source_id=src.id,
+            scope="user",
+            owner_id=user_a,
+            embedding_model="old-model",
+            embedding_dimensions=384,
+            collection_name="nexa_segments_old_model_384d",
+            point_ids=[seg_id_1, seg_id_2],
+        )
+        assert created_old is True
+        outbox.mark_completed(old_job.id)
+
+        cur_job, created_cur = outbox.enqueue(
+            operation="upsert",
+            source_id=src.id,
+            scope="user",
+            owner_id=user_a,
+            embedding_model="new-model",
+            embedding_dimensions=768,
+            collection_name="nexa_segments_new_model_768d",
+            point_ids=[seg_id_1, seg_id_2],
+            max_attempts=2,
+        )
+        assert created_cur is True
+        # Deduplicates pending upsert for same target.
+        dup_job, created_dup = outbox.enqueue(
+            operation="upsert",
+            source_id=src.id,
+            scope="user",
+            owner_id=user_a,
+            embedding_model="new-model",
+            embedding_dimensions=768,
+            collection_name="nexa_segments_new_model_768d",
+        )
+        assert created_dup is False
+        assert dup_job.id == cur_job.id
+        uow.commit()
+
+    # Archival supersedes pending upsert and enqueues delete jobs for BOTH historical collections.
+    svc.archive_source(src.id, actor_user_id=user_a)
+    with svc._uow_factory() as uow:
+        outbox = KnowledgeSemanticOutboxRepository(uow.session)
+        jobs = outbox.list_for_source(src.id)
+        superseded = [j for j in jobs if j.id == cur_job.id][0]
+        assert superseded.status == "completed"
+        assert superseded.last_error_code == "superseded"
+
+        deletes = [j for j in jobs if j.operation == "delete"]
+        assert {j.collection_name for j in deletes} == {
+            "nexa_segments_old_model_384d",
+            "nexa_segments_new_model_768d",
+        }
+        for d_job in deletes:
+            assert d_job.status == "pending"
+            assert set(d_job.point_ids_json) == {str(seg_id_1), str(seg_id_2)}
+
+        # Retry -> dead_letter transition and count_by_status.
+        d0 = deletes[0]
+        r1 = outbox.mark_retry_or_dead_letter(
+            d0.id,
+            next_attempt_at=utc_now() + timedelta(seconds=10),
+            error_code="qdrant_unavailable",
+            error_detail="503",
+        )
+        assert r1 is not None and r1.status == "pending" and r1.attempt_count == 1
+        while r1.attempt_count < r1.max_attempts:
+            r1 = outbox.mark_retry_or_dead_letter(
+                d0.id,
+                next_attempt_at=utc_now() + timedelta(seconds=10),
+                error_code="qdrant_unavailable",
+            )
+            assert r1 is not None
+        assert r1.status == "dead_letter"
+        counts = outbox.count_by_status()
+        assert counts["dead_letter"] == 1
+        assert counts["completed"] == 2
+        assert counts["pending"] == 1
+        uow.commit()
+
+    # Hard-deleting the source leaves the outbox delete jobs intact with point_ids.
+    with svc._uow_factory() as uow:
+        orm_src = uow.session.get(KnowledgeSource, src.id)
+        assert orm_src is not None
+        uow.session.delete(orm_src)
+        uow.commit()
+
+    with svc._uow_factory() as uow:
+        outbox = KnowledgeSemanticOutboxRepository(uow.session)
+        remaining_deletes = [
+            j for j in outbox.list_for_source(src.id) if j.operation == "delete"
+        ]
+        assert len(remaining_deletes) == 2
+        assert all(
+            set(j.point_ids_json) == {str(seg_id_1), str(seg_id_2)}
+            for j in remaining_deletes
+        )
+
+
+def test_outbox_terminal_state_protection_and_direct_delete_source_cleanup(
+    knowledge_service_and_users: tuple[KnowledgeService, uuid.UUID, uuid.UUID],
+) -> None:
+    svc, user_a, _user_b = knowledge_service_and_users
+
+    # 1. Terminal-state protection on mark_completed & mark_retry_or_dead_letter.
+    src_term = svc.create_source(
+        source_type="document",
+        title="Terminal State Source",
+        scope="user",
+        actor_user_id=user_a,
+    )
+    with svc._uow_factory() as uow:
+        outbox = KnowledgeSemanticOutboxRepository(uow.session)
+        j_comp, _ = outbox.enqueue(
+            operation="upsert",
+            source_id=src_term.id,
+            scope="user",
+            owner_id=user_a,
+            embedding_model="m1",
+            embedding_dimensions=64,
+            collection_name="col_1",
+        )
+        j_dead, _ = outbox.enqueue(
+            operation="delete",
+            source_id=src_term.id,
+            scope="user",
+            owner_id=user_a,
+            embedding_model="m1",
+            embedding_dimensions=64,
+            collection_name="col_1",
+            max_attempts=1,
+        )
+        outbox.mark_completed(j_comp.id)
+        # Repeated mark_completed is idempotent.
+        again_comp = outbox.mark_completed(j_comp.id)
+        assert again_comp is not None and again_comp.status == "completed"
+        # Cannot retry a completed job.
+        with pytest.raises(ConflictError):
+            outbox.mark_retry_or_dead_letter(
+                j_comp.id,
+                next_attempt_at=utc_now(),
+                error_code="err",
+            )
+
+        outbox.mark_retry_or_dead_letter(
+            j_dead.id,
+            next_attempt_at=utc_now(),
+            error_code="err",
+        )
+        assert j_dead.status == "dead_letter"
+        # Repeated mark_retry_or_dead_letter on dead_letter is idempotent.
+        again_dead = outbox.mark_retry_or_dead_letter(
+            j_dead.id,
+            next_attempt_at=utc_now(),
+            error_code="err2",
+        )
+        assert again_dead is not None and again_dead.status == "dead_letter"
+        # Cannot mark a dead-letter job completed.
+        with pytest.raises(ConflictError):
+            outbox.mark_completed(j_dead.id)
+        uow.commit()
+
+    # 2. Direct delete_source supersedes pending upserts and enqueues delete jobs;
+    #    repeated archive_source does not duplicate cleanup jobs.
+    src_del = svc.create_source(
+        source_type="document",
+        title="Direct Delete Source",
+        scope="user",
+        actor_user_id=user_a,
+    )
+    seg_id = uuid.uuid4()
+    with svc._uow_factory() as uow:
+        uow.session.add(
+            KnowledgeDocumentSegment(
+                id=seg_id,
+                source_id=src_del.id,
+                scope="user",
+                owner_id=user_a,
+                segment_index=0,
+                locator="line:1-1",
+                heading_path=[],
+                content="Segment for direct delete.",
+                content_hash="c" * 64,
+            )
+        )
+        outbox = KnowledgeSemanticOutboxRepository(uow.session)
+        up_job, _ = outbox.enqueue(
+            operation="upsert",
+            source_id=src_del.id,
+            scope="user",
+            owner_id=user_a,
+            embedding_model="m1",
+            embedding_dimensions=64,
+            collection_name="col_del",
+            point_ids=[seg_id],
+        )
+        uow.commit()
+
+    svc.delete_source(src_del.id, actor_user_id=user_a)
+    with svc._uow_factory() as uow:
+        outbox = KnowledgeSemanticOutboxRepository(uow.session)
+        jobs = outbox.list_for_source(src_del.id)
+        sup = [j for j in jobs if j.id == up_job.id][0]
+        assert sup.status == "completed"
+        assert sup.last_error_code == "superseded"
+        dels = [j for j in jobs if j.operation == "delete"]
+        assert len(dels) == 1
+        assert dels[0].point_ids_json == [str(seg_id)]
+
+    # 3. Repeated archive_source does not duplicate cleanup work.
+    src_arch = svc.create_source(
+        source_type="document",
+        title="Repeated Archive Source",
+        scope="user",
+        actor_user_id=user_a,
+    )
+    with svc._uow_factory() as uow:
+        outbox = KnowledgeSemanticOutboxRepository(uow.session)
+        outbox.enqueue(
+            operation="upsert",
+            source_id=src_arch.id,
+            scope="user",
+            owner_id=user_a,
+            embedding_model="m1",
+            embedding_dimensions=64,
+            collection_name="col_arch",
+        )
+        uow.commit()
+
+    svc.archive_source(src_arch.id, actor_user_id=user_a)
+    svc.archive_source(src_arch.id, actor_user_id=user_a)
+    with svc._uow_factory() as uow:
+        outbox = KnowledgeSemanticOutboxRepository(uow.session)
+        dels = [
+            j
+            for j in outbox.list_for_source(src_arch.id)
+            if j.operation == "delete"
+        ]
+        assert len(dels) == 1

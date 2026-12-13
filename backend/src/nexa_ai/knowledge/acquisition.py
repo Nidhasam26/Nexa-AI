@@ -30,6 +30,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from nexa_ai.core.config import Settings
 from nexa_ai.core.exceptions import ConflictError, NotFoundError, ValidationError
 from nexa_ai.core.unit_of_work import UnitOfWork
 from nexa_ai.knowledge.contracts import (
@@ -60,17 +61,25 @@ from nexa_ai.knowledge.contracts import (
     validate_source_uri,
     validate_temporal_bounds,
 )
+from nexa_ai.knowledge.embeddings import (
+    DEFAULT_EMBEDDING_DIMENSIONS,
+    EmbeddingConfigurationError,
+    validate_embedding_dimensions,
+    validate_embedding_model_name,
+)
 from nexa_ai.knowledge.models import (
     KnowledgeDocumentSegment,
     KnowledgeEntity,
     KnowledgeRelation,
     KnowledgeSource,
 )
+from nexa_ai.knowledge.qdrant import build_qdrant_collection_name
 from nexa_ai.knowledge.repositories import (
     KnowledgeDocumentSegmentRepository,
     KnowledgeEntityRepository,
     KnowledgeFactRepository,
     KnowledgeRelationRepository,
+    KnowledgeSemanticOutboxRepository,
     KnowledgeSourceRepository,
 )
 from nexa_ai.knowledge.services import _resolve_actor_scope, create_fact_in_session
@@ -1288,11 +1297,82 @@ def _acquire_source_lock_if_postgres(
         session.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": lock_key})
 
 
+@dataclass(frozen=True, slots=True)
+class SemanticIndexingPolicy:
+    """Explicit validated policy controlling whether document ingestion enqueues outbox jobs."""
+
+    enabled: bool = False
+    embedding_model: str | None = None
+    embedding_dimensions: int = DEFAULT_EMBEDDING_DIMENSIONS
+    collection_prefix: str = "nexa_segments"
+    max_attempts: int = 5
+    collection_name: str | None = field(init=False)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.enabled, bool):
+            raise ValidationError(
+                "enabled must be a boolean.",
+                details={"field": "enabled"},
+            )
+        if (
+            isinstance(self.max_attempts, bool)
+            or not isinstance(self.max_attempts, int)
+            or self.max_attempts < 1
+        ):
+            raise ValidationError(
+                "max_attempts must be >= 1.",
+                details={"field": "max_attempts"},
+            )
+        if not self.enabled:
+            object.__setattr__(self, "collection_name", None)
+            return
+        if self.embedding_model is None or not self.embedding_model.strip():
+            raise ValidationError(
+                "embedding_model is required when semantic indexing is enabled.",
+                details={"field": "embedding_model"},
+            )
+        clean_model = validate_embedding_model_name(self.embedding_model)
+        clean_dims = validate_embedding_dimensions(
+            self.embedding_dimensions,
+            field="embedding_dimensions",
+        )
+        col_name = build_qdrant_collection_name(
+            prefix=self.collection_prefix,
+            model_id=clean_model,
+            dimensions=clean_dims,
+        )
+        object.__setattr__(self, "embedding_model", clean_model)
+        object.__setattr__(self, "embedding_dimensions", clean_dims)
+        object.__setattr__(self, "collection_name", col_name)
+
+    @classmethod
+    def from_settings(cls, settings: Settings) -> SemanticIndexingPolicy:
+        """Build an explicit policy from runtime ``Settings``."""
+        if not (settings.is_qdrant_configured and settings.is_embedding_configured):
+            return cls(enabled=False)
+        if settings.embedding_provider == "mock" and settings.env in {"production", "staging"}:
+            raise EmbeddingConfigurationError(
+                f"Mock embedding provider is forbidden in '{settings.env}'."
+            )
+        return cls(
+            enabled=True,
+            embedding_model=settings.resolved_embedding_model,
+            embedding_dimensions=settings.embedding_dimensions,
+            collection_prefix=settings.qdrant_collection_prefix,
+        )
+
+
 class KnowledgeAcquisitionService:
     """Atomic, deterministic knowledge acquisition pipeline backed by PostgreSQL."""
 
-    def __init__(self, uow_factory: Callable[[], UnitOfWork]) -> None:
+    def __init__(
+        self,
+        uow_factory: Callable[[], UnitOfWork],
+        *,
+        indexing_policy: SemanticIndexingPolicy | None = None,
+    ) -> None:
         self._uow_factory = uow_factory
+        self._indexing_policy = indexing_policy or SemanticIndexingPolicy(enabled=False)
 
     def ingest_json_bundle(
         self,
@@ -1646,8 +1726,10 @@ class KnowledgeAcquisitionService:
         scope: KnowledgeScope = "user",
         actor_user_id: uuid.UUID | None = None,
         is_admin: bool = False,
+        indexing_policy: SemanticIndexingPolicy | None = None,
     ) -> AcquisitionResult:
         """Persist a document source and deterministic segments without fabricating facts."""
+        active_policy = indexing_policy if indexing_policy is not None else self._indexing_policy
         owner_id = _resolve_actor_scope(
             scope=scope,
             actor_user_id=actor_user_id,
@@ -1739,6 +1821,26 @@ class KnowledgeAcquisitionService:
                 for draft in segment_drafts
             ]
             seg_repo.add_all(seg_orms)
+            uow.session.flush()
+
+            if (
+                active_policy.enabled
+                and active_policy.collection_name is not None
+                and active_policy.embedding_model is not None
+                and seg_orms
+            ):
+                outbox_repo = KnowledgeSemanticOutboxRepository(uow.session)
+                outbox_repo.enqueue(
+                    operation="upsert",
+                    source_id=source.id,
+                    scope=scope,
+                    owner_id=owner_id,
+                    embedding_model=active_policy.embedding_model,
+                    embedding_dimensions=active_policy.embedding_dimensions,
+                    collection_name=active_policy.collection_name,
+                    point_ids=[seg.id for seg in seg_orms],
+                    max_attempts=active_policy.max_attempts,
+                )
 
             try:
                 uow.commit()

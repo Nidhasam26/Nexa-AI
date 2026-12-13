@@ -10,7 +10,9 @@ import pytest
 from sqlalchemy import create_engine, event
 from sqlalchemy.orm import Session, sessionmaker
 
+from nexa_ai.core.config import Settings
 from nexa_ai.core.exceptions import (
+    ConflictError,
     NotFoundError,
     PermissionDeniedError,
     ValidationError,
@@ -27,6 +29,7 @@ from nexa_ai.knowledge.acquisition import (
     FactDraft,
     KnowledgeAcquisitionService,
     RelationDraft,
+    SemanticIndexingPolicy,
     StructuredBundleInput,
     derive_source_advisory_lock_key,
     parse_csv_triples,
@@ -34,15 +37,20 @@ from nexa_ai.knowledge.acquisition import (
     segment_markdown,
     segment_plain_text,
 )
+from nexa_ai.knowledge.embeddings import EmbeddingConfigurationError
 from nexa_ai.knowledge.models import (  # noqa: F401
     KnowledgeDocumentSegment,
     KnowledgeEntity,
     KnowledgeFact,
     KnowledgeFactEvidence,
     KnowledgeRelation,
+    KnowledgeSemanticOutbox,
     KnowledgeSource,
 )
-from nexa_ai.knowledge.repositories import KnowledgeSourceRepository
+from nexa_ai.knowledge.repositories import (
+    KnowledgeSemanticOutboxRepository,
+    KnowledgeSourceRepository,
+)
 from nexa_ai.knowledge.services import KnowledgeService
 from nexa_ai.security.models import User
 
@@ -627,3 +635,115 @@ def test_csv_ignores_archived_system_entities_and_relations(
     assert res.facts[0].subject_entity_id != arch_sys_ent.id
     assert res.facts[0].relation_id != arch_sys_rel.id
     assert res.facts[0].scope == "user"
+
+
+def test_semantic_indexing_policy_and_atomic_outbox_enqueueing(
+    acq_env: tuple[
+        KnowledgeAcquisitionService,
+        KnowledgeService,
+        sessionmaker[Session],
+        uuid.UUID,
+        uuid.UUID,
+    ],
+) -> None:
+    acq_svc, _kb_svc, session_factory, user_a, _user_b = acq_env
+
+    # Policy validation and Settings integration.
+    disabled = SemanticIndexingPolicy.from_settings(Settings(embedding_provider="none"))
+    assert disabled.enabled is False
+    assert disabled.collection_name is None
+
+    enabled = SemanticIndexingPolicy.from_settings(
+        Settings(
+            qdrant_url="http://127.0.0.1:6333",
+            embedding_provider="mock",
+            embedding_dimensions=64,
+        )
+    )
+    assert enabled.enabled is True
+    assert enabled.collection_name == "nexa_segments_nexa_mock_embed_v1_64d"
+
+    with pytest.raises(ValidationError):
+        SemanticIndexingPolicy(enabled=True, embedding_model=None)
+
+    # Disabled policy does not enqueue outbox jobs.
+    no_idx_res = acq_svc.ingest_document(
+        DocumentIngestionInput(title="No Index", format="plain_text", content="Alpha.\n\nBeta."),
+        actor_user_id=user_a,
+    )
+    with session_factory() as session:
+        outbox_repo = KnowledgeSemanticOutboxRepository(session)
+        assert outbox_repo.list_for_source(no_idx_res.source.id) == ()
+
+    # Enabled policy atomically enqueues one source-level upsert job covering all segments.
+    idx_res = acq_svc.ingest_document(
+        DocumentIngestionInput(
+            title="Indexed Doc",
+            format="markdown",
+            content="# Title\n\nParagraph 1.\n\nParagraph 2.",
+        ),
+        actor_user_id=user_a,
+        indexing_policy=enabled,
+    )
+    assert idx_res.segments_created == 3
+    with session_factory() as session:
+        outbox_repo = KnowledgeSemanticOutboxRepository(session)
+        jobs = outbox_repo.list_for_source(idx_res.source.id)
+        assert len(jobs) == 1
+        assert jobs[0].operation == "upsert"
+        assert jobs[0].status == "pending"
+        assert jobs[0].collection_name == "nexa_segments_nexa_mock_embed_v1_64d"
+        assert len(jobs[0].point_ids_json) == 3
+
+    # Deduplicated re-ingestion does not create a second outbox job.
+    dup_res = acq_svc.ingest_document(
+        DocumentIngestionInput(
+            title="Indexed Doc Dup",
+            format="markdown",
+            content="# Title\n\nParagraph 1.\n\nParagraph 2.",
+        ),
+        actor_user_id=user_a,
+        indexing_policy=enabled,
+    )
+    assert dup_res.deduplicated is True
+    with session_factory() as session:
+        outbox_repo = KnowledgeSemanticOutboxRepository(session)
+        assert len(outbox_repo.list_for_source(idx_res.source.id)) == 1
+
+    # Rollback on DB failure leaves zero outbox rows.
+    with session_factory() as session:
+        bad_doc = DocumentIngestionInput(
+            title="Bad Scope Rollback",
+            format="plain_text",
+            content="Rollback test content.",
+        )
+        # Missing user FK causes IntegrityError on commit.
+        with pytest.raises(ConflictError):
+            acq_svc.ingest_document(
+                bad_doc,
+                scope="user",
+                actor_user_id=uuid.uuid4(),
+                indexing_policy=enabled,
+            )
+        assert session.query(KnowledgeSemanticOutbox).count() == 1
+
+    # Mock embedding provider is forbidden in production and staging, permitted in dev/test.
+    for forbidden_env in ("production", "staging"):
+        with pytest.raises(EmbeddingConfigurationError):
+            SemanticIndexingPolicy.from_settings(
+                Settings(
+                    env=forbidden_env,
+                    qdrant_url="http://127.0.0.1:6333",
+                    embedding_provider="mock",
+                    auth_jwt_secret="x" * 32,
+                    auth_refresh_token_pepper="y" * 32,
+                )
+            )
+    dev_policy = SemanticIndexingPolicy.from_settings(
+        Settings(
+            env="development",
+            qdrant_url="http://127.0.0.1:6333",
+            embedding_provider="mock",
+        )
+    )
+    assert dev_policy.enabled is True

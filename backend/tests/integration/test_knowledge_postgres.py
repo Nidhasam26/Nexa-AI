@@ -25,6 +25,7 @@ from nexa_ai.knowledge.acquisition import (
     FactDraft,
     KnowledgeAcquisitionService,
     RelationDraft,
+    SemanticIndexingPolicy,
     StructuredBundleInput,
 )
 from nexa_ai.knowledge.contracts import EvidenceInput
@@ -33,14 +34,19 @@ from nexa_ai.knowledge.graph import (
     GraphTraversalQuery,
     KnowledgeGraphService,
 )
-from nexa_ai.knowledge.models import KnowledgeEntity, KnowledgeSource
+from nexa_ai.knowledge.models import (
+    KnowledgeEntity,
+    KnowledgeSemanticOutbox,
+    KnowledgeSource,
+)
+from nexa_ai.knowledge.repositories import KnowledgeSemanticOutboxRepository
 from nexa_ai.knowledge.services import KnowledgeService
 from nexa_ai.security.models import User
 
 pytestmark = pytest.mark.integration
 
-_PREVIOUS_REVISION = "a7b8c9d0e1f2"
-_CURRENT_KNOWLEDGE_REVISION = "b8c9d0e1f2a3"
+_PREVIOUS_REVISION = "b8c9d0e1f2a3"
+_CURRENT_KNOWLEDGE_REVISION = "c9d0e1f2a3b4"
 
 
 def test_knowledge_schema_constraints_and_jsonb_on_live_postgres(
@@ -962,4 +968,164 @@ def test_knowledge_acquisition_atomic_idempotent_concurrent_and_segments_on_post
                 text("DELETE FROM users WHERE id IN (:ua, :ub)"),
                 {"ua": uid_a, "ub": uid_b},
             )
+        manager.dispose()
+
+
+def test_knowledge_semantic_outbox_atomic_lifecycle_and_constraints_on_postgres(
+    live_postgres_settings: Settings,
+) -> None:
+    manager = create_database_manager(live_postgres_settings)
+    engine = manager.get_engine()
+    tag = uuid.uuid4().hex[:10]
+    uid = uuid.uuid4()
+
+    try:
+        session_factory = sessionmaker(bind=engine, class_=Session, expire_on_commit=False)
+        with session_factory() as session:
+            session.add(
+                User(
+                    id=uid,
+                    email=f"outbox_pg_{tag}@example.com",
+                    display_name="Outbox PG",
+                    role="user",
+                    status="active",
+                )
+            )
+            session.commit()
+
+        def _uow() -> UnitOfWork:
+            return UnitOfWork(session_factory)
+
+        policy = SemanticIndexingPolicy(
+            enabled=True,
+            embedding_model="nexa-mock-embed-v1",
+            embedding_dimensions=64,
+        )
+        acq_svc = KnowledgeAcquisitionService(_uow, indexing_policy=policy)
+        kb_svc = KnowledgeService(_uow)
+
+        # 1. Atomic ingestion commits source, segments, and pending outbox upsert job.
+        res = acq_svc.ingest_document(
+            DocumentIngestionInput(
+                title=f"Outbox Doc {tag}",
+                format="markdown",
+                content=f"# Heading {tag}\n\nBody paragraph {tag}.",
+            ),
+            actor_user_id=uid,
+        )
+        assert res.segments_created == 2
+
+        with session_factory() as session:
+            outbox = KnowledgeSemanticOutboxRepository(session)
+            jobs = outbox.list_for_source(res.source.id)
+            assert len(jobs) == 1
+            upsert_job = jobs[0]
+            assert upsert_job.operation == "upsert"
+            assert upsert_job.status == "pending"
+            assert len(upsert_job.point_ids_json) == 2
+
+            # 2. Partial unique index blocks duplicate pending jobs for same target.
+            session.add(
+                KnowledgeSemanticOutbox(
+                    operation="upsert",
+                    source_id=res.source.id,
+                    scope="user",
+                    owner_id=uid,
+                    embedding_model="nexa-mock-embed-v1",
+                    embedding_dimensions=64,
+                    collection_name=upsert_job.collection_name,
+                    status="pending",
+                )
+            )
+            with pytest.raises(IntegrityError):
+                session.commit()
+            session.rollback()
+
+            # 3. After completion, a new pending job for re-indexing is permitted.
+            outbox.mark_completed(upsert_job.id)
+            session.commit()
+
+            re_job, created = outbox.enqueue(
+                operation="upsert",
+                source_id=res.source.id,
+                scope="user",
+                owner_id=uid,
+                embedding_model="other-embed-v2",
+                embedding_dimensions=128,
+                collection_name="nexa_segments_other_embed_v2_128d",
+                point_ids=[seg.id for seg in res.segments],
+            )
+            assert created is True
+            session.commit()
+
+        # 4. Archival supersedes pending upsert and enqueues delete jobs for both collections.
+        kb_svc.archive_source(res.source.id, actor_user_id=uid)
+        with session_factory() as session:
+            outbox = KnowledgeSemanticOutboxRepository(session)
+            all_jobs = outbox.list_for_source(res.source.id)
+            sup = [j for j in all_jobs if j.id == re_job.id][0]
+            assert sup.status == "completed"
+            assert sup.last_error_code == "superseded"
+            deletes = [j for j in all_jobs if j.operation == "delete"]
+            assert {j.collection_name for j in deletes} == {
+                "nexa_segments_nexa_mock_embed_v1_64d",
+                "nexa_segments_other_embed_v2_128d",
+            }
+
+            # 5. Hard-deleting the source preserves pending delete jobs and point_ids.
+            src_orm = session.get(KnowledgeSource, res.source.id)
+            assert src_orm is not None
+            session.delete(src_orm)
+            session.commit()
+
+            remaining = outbox.list_for_source(res.source.id, status="pending")
+            assert len(remaining) == 2
+            assert all(len(j.point_ids_json) == 2 for j in remaining)
+
+        # 6. Concurrent outbox.enqueue for the same pending target deduplicates via savepoint.
+        conc_src_id = uuid.uuid4()
+        p_a = uuid.uuid4()
+        p_b = uuid.uuid4()
+        conc_barrier = threading.Barrier(2)
+
+        def _concurrent_enqueue(pid: uuid.UUID) -> tuple[uuid.UUID, bool]:
+            conc_barrier.wait(timeout=5)
+            with UnitOfWork(session_factory) as uow:
+                repo = KnowledgeSemanticOutboxRepository(uow.session)
+                job, was_created = repo.enqueue(
+                    operation="delete",
+                    source_id=conc_src_id,
+                    scope="user",
+                    owner_id=uid,
+                    embedding_model="nexa-mock-embed-v1",
+                    embedding_dimensions=64,
+                    collection_name="nexa_segments_conc_64d",
+                    point_ids=[pid],
+                )
+                uow.commit()
+                return job.id, was_created
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            conc_out = list(pool.map(_concurrent_enqueue, [p_a, p_b]))
+        assert conc_out[0][0] == conc_out[1][0]
+        assert sorted(c for _, c in conc_out) == [False, True]
+        with session_factory() as session:
+            winner = KnowledgeSemanticOutboxRepository(session).get_by_id(conc_out[0][0])
+            assert winner is not None
+            assert set(winner.point_ids_json) == {str(p_a), str(p_b)}
+    finally:
+        with engine.begin() as conn:
+            conn.execute(
+                text("DELETE FROM knowledge_semantic_outbox WHERE owner_id = :uid"),
+                {"uid": uid},
+            )
+            conn.execute(
+                text("DELETE FROM knowledge_document_segments WHERE owner_id = :uid"),
+                {"uid": uid},
+            )
+            conn.execute(
+                text("DELETE FROM knowledge_sources WHERE owner_id = :uid"),
+                {"uid": uid},
+            )
+            conn.execute(text("DELETE FROM users WHERE id = :uid"), {"uid": uid})
         manager.dispose()

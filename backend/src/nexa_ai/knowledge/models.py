@@ -640,3 +640,112 @@ class KnowledgeFactEvidence(EntityBase):
         "KnowledgeFact",
         back_populates="evidence_links",
     )
+
+
+class KnowledgeSemanticOutbox(EntityBase):
+    """Durable transactional outbox job for secondary Qdrant semantic indexing.
+
+    ``source_id`` intentionally omits a cascading foreign key so pending/retryable
+    ``delete`` cleanup jobs retain ``source_id`` and ``point_ids`` even if the
+    underlying source or segments are hard-deleted before the worker runs.
+    """
+
+    __tablename__ = "knowledge_semantic_outbox"
+    __table_args__ = (
+        CheckConstraint("operation IN ('upsert', 'delete')", name="operation_valid"),
+        CheckConstraint(
+            "status IN ('pending', 'processing', 'completed', 'dead_letter')",
+            name="status_valid",
+        ),
+        CheckConstraint("scope IN ('system', 'user')", name="scope_valid"),
+        CheckConstraint(
+            "(scope = 'system' AND owner_id IS NULL) OR (scope = 'user' AND owner_id IS NOT NULL)",
+            name="scope_owner_consistent",
+        ),
+        CheckConstraint(
+            "length(trim(embedding_model)) > 0 AND length(embedding_model) <= 128",
+            name="embedding_model_valid",
+        ),
+        CheckConstraint(
+            "embedding_dimensions >= 16 AND embedding_dimensions <= 4096",
+            name="embedding_dimensions_valid",
+        ),
+        CheckConstraint(
+            "length(trim(collection_name)) > 0 AND length(collection_name) <= 128",
+            name="collection_name_valid",
+        ),
+        CheckConstraint("max_attempts >= 1", name="max_attempts_positive"),
+        CheckConstraint(
+            "attempt_count >= 0 AND attempt_count <= max_attempts",
+            name="attempt_count_bounds",
+        ),
+        Index(None, "status", "next_attempt_at"),
+        Index(None, "status", "lease_expires_at"),
+        Index(None, "source_id", "status"),
+        Index(
+            "uq_knowledge_semantic_outbox_pending_target",
+            "source_id",
+            "collection_name",
+            "operation",
+            unique=True,
+            postgresql_where=text("status = 'pending'"),
+            sqlite_where=text("status = 'pending'"),
+        ),
+    )
+
+    operation: Mapped[str] = mapped_column(String(16), nullable=False)
+    source_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
+    scope: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default="user",
+        server_default="user",
+    )
+    owner_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("users.id", ondelete="RESTRICT"),
+        nullable=True,
+    )
+    embedding_model: Mapped[str] = mapped_column(String(128), nullable=False)
+    embedding_dimensions: Mapped[int] = mapped_column(Integer, nullable=False)
+    collection_name: Mapped[str] = mapped_column(String(128), nullable=False)
+    point_ids_json: Mapped[list[str]] = mapped_column(
+        "point_ids",
+        _METADATA_JSON_TYPE,
+        nullable=False,
+        default=list,
+        server_default=text("'[]'"),
+    )
+    status: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default="pending",
+        server_default="pending",
+    )
+    attempt_count: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default="0",
+    )
+    max_attempts: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=5,
+        server_default="5",
+    )
+    next_attempt_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=utc_now,
+    )
+    lease_owner: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+    last_error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    last_error_detail: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    completed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )

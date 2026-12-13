@@ -5,14 +5,16 @@ from __future__ import annotations
 import uuid
 from collections.abc import Sequence
 from datetime import datetime
-from typing import Literal
+from typing import Final, Literal
 
 from sqlalchemy import and_, func, or_, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, aliased, selectinload
 from sqlalchemy.orm.util import AliasedClass
 from sqlalchemy.sql.elements import ColumnElement
 
-from nexa_ai.core.exceptions import ValidationError
+from nexa_ai.core.exceptions import ConflictError, ValidationError
+from nexa_ai.core.orm import utc_now
 from nexa_ai.core.repository import Page, PageRequest
 from nexa_ai.knowledge.contracts import (
     FACT_POLARITY_VALUES,
@@ -31,7 +33,19 @@ from nexa_ai.knowledge.models import (
     KnowledgeFact,
     KnowledgeFactEvidence,
     KnowledgeRelation,
+    KnowledgeSemanticOutbox,
     KnowledgeSource,
+)
+
+OutboxOperation = Literal["upsert", "delete"]
+OUTBOX_OPERATION_VALUES: Final[tuple[OutboxOperation, ...]] = ("upsert", "delete")
+
+OutboxStatus = Literal["pending", "processing", "completed", "dead_letter"]
+OUTBOX_STATUS_VALUES: Final[tuple[OutboxStatus, ...]] = (
+    "pending",
+    "processing",
+    "completed",
+    "dead_letter",
 )
 
 
@@ -705,3 +719,256 @@ class KnowledgeDocumentSegmentRepository:
             .order_by(KnowledgeDocumentSegment.segment_index.asc())
         )
         return tuple(self._session.scalars(stmt).all())
+
+    def list_ids_for_source(self, source_id: uuid.UUID) -> tuple[uuid.UUID, ...]:
+        """Return ordered segment UUIDs for ``source_id`` regardless of source status."""
+        stmt = (
+            select(KnowledgeDocumentSegment.id)
+            .where(KnowledgeDocumentSegment.source_id == source_id)
+            .order_by(KnowledgeDocumentSegment.segment_index.asc())
+        )
+        return tuple(self._session.scalars(stmt).all())
+
+
+class KnowledgeSemanticOutboxRepository:
+    """Transactional data access methods for ``KnowledgeSemanticOutbox`` jobs."""
+
+    def __init__(self, session: Session) -> None:
+        self._session = session
+
+    def enqueue(
+        self,
+        *,
+        operation: OutboxOperation,
+        source_id: uuid.UUID,
+        scope: KnowledgeScope,
+        owner_id: uuid.UUID | None,
+        embedding_model: str,
+        embedding_dimensions: int,
+        collection_name: str,
+        point_ids: Sequence[uuid.UUID | str] = (),
+        max_attempts: int = 5,
+        next_attempt_at: datetime | None = None,
+    ) -> tuple[KnowledgeSemanticOutbox, bool]:
+        """Enqueue a semantic-index job, deduplicating matching pending jobs."""
+        if operation not in OUTBOX_OPERATION_VALUES:
+            raise ValidationError(
+                "Unsupported outbox operation.",
+                details={"field": "operation"},
+            )
+        _validate_scope_filter(scope)
+        if max_attempts < 1:
+            raise ValidationError(
+                "max_attempts must be >= 1.",
+                details={"field": "max_attempts"},
+            )
+        str_point_ids = list(dict.fromkeys(str(pid) for pid in point_ids))
+
+        existing_stmt = (
+            select(KnowledgeSemanticOutbox)
+            .where(
+                KnowledgeSemanticOutbox.source_id == source_id,
+                KnowledgeSemanticOutbox.collection_name == collection_name,
+                KnowledgeSemanticOutbox.operation == operation,
+                KnowledgeSemanticOutbox.status == "pending",
+            )
+            .with_for_update()
+        )
+        existing = self._session.scalars(existing_stmt).first()
+        if existing is not None:
+            if str_point_ids:
+                merged = list(dict.fromkeys([*existing.point_ids_json, *str_point_ids]))
+                if merged != existing.point_ids_json:
+                    existing.point_ids_json = merged
+                    self._session.flush()
+            return existing, False
+
+        job = KnowledgeSemanticOutbox(
+            operation=operation,
+            source_id=source_id,
+            scope=scope,
+            owner_id=owner_id,
+            embedding_model=embedding_model,
+            embedding_dimensions=embedding_dimensions,
+            collection_name=collection_name,
+            point_ids_json=str_point_ids,
+            status="pending",
+            attempt_count=0,
+            max_attempts=max_attempts,
+            next_attempt_at=next_attempt_at or utc_now(),
+        )
+        try:
+            with self._session.begin_nested():
+                self._session.add(job)
+                self._session.flush()
+            return job, True
+        except IntegrityError:
+            winner = self._session.scalars(existing_stmt).first()
+            if winner is None:
+                raise
+            if str_point_ids:
+                merged = list(dict.fromkeys([*winner.point_ids_json, *str_point_ids]))
+                if merged != winner.point_ids_json:
+                    winner.point_ids_json = merged
+                    self._session.flush()
+            return winner, False
+
+    def get_by_id(
+        self,
+        job_id: uuid.UUID,
+        *,
+        for_update: bool = False,
+    ) -> KnowledgeSemanticOutbox | None:
+        stmt = select(KnowledgeSemanticOutbox).where(KnowledgeSemanticOutbox.id == job_id)
+        if for_update:
+            stmt = stmt.with_for_update()
+        return self._session.scalars(stmt).first()
+
+    def list_for_source(
+        self,
+        source_id: uuid.UUID,
+        *,
+        status: OutboxStatus | None = None,
+    ) -> tuple[KnowledgeSemanticOutbox, ...]:
+        if status is not None and status not in OUTBOX_STATUS_VALUES:
+            raise ValidationError(
+                "Unsupported outbox status filter.",
+                details={"field": "status"},
+            )
+        stmt = select(KnowledgeSemanticOutbox).where(
+            KnowledgeSemanticOutbox.source_id == source_id
+        )
+        if status is not None:
+            stmt = stmt.where(KnowledgeSemanticOutbox.status == status)
+        stmt = stmt.order_by(
+            KnowledgeSemanticOutbox.created_at.asc(),
+            KnowledgeSemanticOutbox.id.asc(),
+        )
+        return tuple(self._session.scalars(stmt).all())
+
+    def list_distinct_upsert_targets_for_source(
+        self,
+        source_id: uuid.UUID,
+    ) -> tuple[tuple[str, str, int], ...]:
+        """Return distinct ``(collection_name, embedding_model, embedding_dimensions)``
+        targets for historical upsert jobs of ``source_id``.
+        """
+        stmt = (
+            select(
+                KnowledgeSemanticOutbox.collection_name,
+                KnowledgeSemanticOutbox.embedding_model,
+                KnowledgeSemanticOutbox.embedding_dimensions,
+            )
+            .where(
+                KnowledgeSemanticOutbox.source_id == source_id,
+                KnowledgeSemanticOutbox.operation == "upsert",
+            )
+            .distinct()
+            .order_by(KnowledgeSemanticOutbox.collection_name.asc())
+        )
+        rows = self._session.execute(stmt).all()
+        return tuple((str(r[0]), str(r[1]), int(r[2])) for r in rows)
+
+    def supersede_pending_upserts(
+        self,
+        source_id: uuid.UUID,
+        *,
+        superseded_at: datetime | None = None,
+    ) -> int:
+        """Mark pending upsert jobs for ``source_id`` as completed/superseded."""
+        stmt = (
+            select(KnowledgeSemanticOutbox)
+            .where(
+                KnowledgeSemanticOutbox.source_id == source_id,
+                KnowledgeSemanticOutbox.operation == "upsert",
+                KnowledgeSemanticOutbox.status == "pending",
+            )
+            .order_by(KnowledgeSemanticOutbox.id.asc())
+            .with_for_update()
+        )
+        jobs = list(self._session.scalars(stmt).all())
+        ts = superseded_at or utc_now()
+        for job in jobs:
+            job.status = "completed"
+            job.completed_at = ts
+            job.lease_owner = None
+            job.lease_expires_at = None
+            job.last_error_code = "superseded"
+            job.last_error_detail = "Superseded by source archival or deletion."
+        if jobs:
+            self._session.flush()
+        return len(jobs)
+
+    def count_by_status(self) -> dict[OutboxStatus, int]:
+        """Return aggregate job counts keyed by outbox status."""
+        counts: dict[OutboxStatus, int] = {
+            "pending": 0,
+            "processing": 0,
+            "completed": 0,
+            "dead_letter": 0,
+        }
+        stmt = select(
+            KnowledgeSemanticOutbox.status,
+            func.count(KnowledgeSemanticOutbox.id),
+        ).group_by(KnowledgeSemanticOutbox.status)
+        for status_val, cnt in self._session.execute(stmt).all():
+            if status_val in counts:
+                counts[status_val] = int(cnt)
+        return counts
+
+    def mark_completed(
+        self,
+        job_id: uuid.UUID,
+        *,
+        completed_at: datetime | None = None,
+    ) -> KnowledgeSemanticOutbox | None:
+        job = self.get_by_id(job_id, for_update=True)
+        if job is None:
+            return None
+        if job.status == "completed":
+            return job
+        if job.status == "dead_letter":
+            raise ConflictError(
+                "Cannot mark a dead-letter outbox job as completed.",
+                error_code="outbox_terminal_state_conflict",
+            )
+        job.status = "completed"
+        job.completed_at = completed_at or utc_now()
+        job.lease_owner = None
+        job.lease_expires_at = None
+        job.last_error_code = None
+        job.last_error_detail = None
+        self._session.flush()
+        return job
+
+    def mark_retry_or_dead_letter(
+        self,
+        job_id: uuid.UUID,
+        *,
+        next_attempt_at: datetime,
+        error_code: str,
+        error_detail: str | None = None,
+    ) -> KnowledgeSemanticOutbox | None:
+        job = self.get_by_id(job_id, for_update=True)
+        if job is None:
+            return None
+        if job.status == "dead_letter":
+            return job
+        if job.status == "completed":
+            raise ConflictError(
+                "Cannot retry or dead-letter a completed outbox job.",
+                error_code="outbox_terminal_state_conflict",
+            )
+        next_attempts = min(job.attempt_count + 1, job.max_attempts)
+        job.attempt_count = next_attempts
+        job.lease_owner = None
+        job.lease_expires_at = None
+        job.last_error_code = error_code[:64]
+        job.last_error_detail = error_detail[:500] if error_detail else None
+        if next_attempts >= job.max_attempts:
+            job.status = "dead_letter"
+        else:
+            job.status = "pending"
+            job.next_attempt_at = next_attempt_at
+        self._session.flush()
+        return job
