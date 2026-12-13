@@ -423,6 +423,24 @@ class Settings(BaseSettings):
         le=4096,
         description="Expected embedding vector dimensionality.",
     )
+    semantic_worker_poll_interval_seconds: float = Field(
+        default=5.0,
+        gt=0.0,
+        le=300.0,
+        description="Polling interval in seconds for the semantic indexing outbox worker.",
+    )
+    semantic_worker_batch_size: int = Field(
+        default=10,
+        ge=1,
+        le=50,
+        description="Maximum outbox jobs claimed per worker poll batch.",
+    )
+    semantic_worker_lease_seconds: float = Field(
+        default=60.0,
+        gt=5.0,
+        le=600.0,
+        description="Lease duration in seconds for claimed semantic indexing jobs.",
+    )
 
     inference_provider: Literal["none", "mock", "gemini"] = Field(
         default="none",

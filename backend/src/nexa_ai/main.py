@@ -45,6 +45,11 @@ from nexa_ai.core.logging import (
 from nexa_ai.core.unit_of_work import create_unit_of_work
 from nexa_ai.inference import create_inference_provider
 from nexa_ai.intelligence import ActiveTurnGuard
+from nexa_ai.knowledge import (
+    SemanticIndexWorker,
+    create_embedding_provider,
+    create_qdrant_semantic_index,
+)
 from nexa_ai.monitoring import (
     AdminDiagnosticsService,
     HealthService,
@@ -76,8 +81,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
     validate_runtime_security(runtime_settings)
 
+    inference_provider = create_inference_provider(runtime_settings)
+    embedding_provider = create_embedding_provider(runtime_settings)
+    qdrant_index = create_qdrant_semantic_index(runtime_settings)
+
     db_manager = create_database_manager(runtime_settings)
-    health_service = HealthService(runtime_settings, db_manager=db_manager)
+    health_service = HealthService(
+        runtime_settings,
+        db_manager=db_manager,
+        qdrant_index=qdrant_index,
+    )
     token_service = TokenService.from_settings(runtime_settings)
     password_service = PasswordService()
     rate_limiter = InMemoryRateLimiter(
@@ -93,7 +106,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         runtime_settings.shared_bff_proxy_list,
         setting_name="NEXA_SECURITY_SHARED_BFF_PROXIES",
     )
-    inference_provider = create_inference_provider(runtime_settings)
     agent_policy_resolver = AgentPolicyResolver(runtime_settings)
     active_turn_guard = ActiveTurnGuard(
         max_concurrent_turns_per_user=runtime_settings.inference_max_concurrent_turns_per_user,
@@ -127,6 +139,45 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "inference_provider",
                 inference_provider.aclose,
                 runtime_settings.provider_shutdown_timeout_seconds,
+            )
+        )
+    if embedding_provider is not None:
+        shutdown_hooks_list.append(
+            (
+                "embedding_provider",
+                embedding_provider.aclose,
+                runtime_settings.provider_shutdown_timeout_seconds,
+            )
+        )
+    if qdrant_index is not None:
+        shutdown_hooks_list.append(
+            (
+                "qdrant_index",
+                qdrant_index.aclose,
+                runtime_settings.provider_shutdown_timeout_seconds,
+            )
+        )
+
+    semantic_worker: SemanticIndexWorker | None = None
+    if embedding_provider is not None and qdrant_index is not None:
+        semantic_worker = SemanticIndexWorker(
+            uow_factory=lambda: create_unit_of_work(db_manager),
+            embedding_provider=embedding_provider,
+            qdrant_index=qdrant_index,
+            batch_size=runtime_settings.semantic_worker_batch_size,
+            lease_seconds=runtime_settings.semantic_worker_lease_seconds,
+            poll_interval_seconds=runtime_settings.semantic_worker_poll_interval_seconds,
+        )
+
+        async def _stop_semantic_worker() -> None:
+            if semantic_worker is not None:
+                semantic_worker.stop()
+
+        pre_shutdown_hooks_list.append(
+            (
+                "semantic_index_worker",
+                _stop_semantic_worker,
+                1.0,
             )
         )
 
@@ -182,6 +233,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             builtin_init_timeout_seconds,
         ),
     ]
+    if semantic_worker is not None:
+        active_semantic_worker = semantic_worker
+
+        async def _start_semantic_worker() -> None:
+            task_manager.submit("semantic_index_worker", active_semantic_worker.run_loop())
+
+        post_db_ready_hooks_list.append(
+            (
+                "semantic_index_worker",
+                _start_semantic_worker,
+                2.0,
+            )
+        )
+
+    startup_reset_callbacks_list = [active_turn_guard.allow_turns]
+    if semantic_worker is not None:
+        startup_reset_callbacks_list.append(semantic_worker.reset)
 
     lifecycle = ApplicationLifecycle(
         settings=runtime_settings,
@@ -191,7 +259,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         pre_shutdown_hooks=tuple(pre_shutdown_hooks_list),
         shutdown_hooks=tuple(shutdown_hooks_list),
         post_db_ready_hooks=tuple(post_db_ready_hooks_list),
-        startup_reset_callbacks=(active_turn_guard.allow_turns,),
+        startup_reset_callbacks=tuple(startup_reset_callbacks_list),
         unfinished_persisting_turns_provider=lambda: active_turn_guard.persisting_count,
     )
     diagnostics_service = AdminDiagnosticsService(
@@ -203,6 +271,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         rate_limiter=rate_limiter,
         metrics=metrics,
         inference_provider=inference_provider,
+        embedding_provider=embedding_provider,
+        semantic_worker=semantic_worker,
         started_at=health_service.started_at,
     )
 
@@ -248,6 +318,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.state.trusted_proxies = trusted_proxies
     application.state.shared_bff_proxies = shared_bff_proxies
     application.state.inference_provider = inference_provider
+    application.state.embedding_provider = embedding_provider
+    application.state.qdrant_index = qdrant_index
+    application.state.semantic_worker = semantic_worker
     application.state.agent_policy_resolver = agent_policy_resolver
     application.state.active_turn_guard = active_turn_guard
     application.state.event_dispatcher = event_dispatcher

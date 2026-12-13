@@ -1129,3 +1129,416 @@ def test_knowledge_semantic_outbox_atomic_lifecycle_and_constraints_on_postgres(
             )
             conn.execute(text("DELETE FROM users WHERE id = :uid"), {"uid": uid})
         manager.dispose()
+
+
+def test_semantic_worker_skip_locked_lease_recovery_and_archive_race_postgres(
+    live_postgres_settings: Settings,
+) -> None:
+    import asyncio
+    from collections.abc import Sequence
+    from concurrent.futures import ThreadPoolExecutor
+    from dataclasses import dataclass, field
+    from datetime import timedelta
+    from types import MappingProxyType
+    from typing import Any
+
+    from nexa_ai.core.exceptions import ConflictError
+    from nexa_ai.core.orm import utc_now
+    from nexa_ai.knowledge.embeddings import DeterministicMockEmbeddingProvider
+    from nexa_ai.knowledge.qdrant import (
+        SemanticIndex,
+        SemanticSearchFilter,
+        VectorDistance,
+        VectorPoint,
+        VectorSearchHit,
+    )
+    from nexa_ai.knowledge.semantic import (
+        SemanticIndexWorker,
+        SemanticSearchService,
+        enqueue_historical_collection_cleanup,
+        enqueue_reindex_from_postgres,
+    )
+    from nexa_ai.knowledge.services import KnowledgeService
+
+    @dataclass
+    class _PgFakeQdrant(SemanticIndex):
+        collections: dict[str, dict[uuid.UUID, VectorPoint]] = field(default_factory=dict)
+        on_upsert: Any = None
+
+        async def ready(self) -> bool:
+            return True
+
+        async def ensure_collection(
+            self,
+            collection_name: str,
+            *,
+            vector_size: int,
+            distance: VectorDistance = "Cosine",
+        ) -> None:
+            del vector_size, distance
+            self.collections.setdefault(collection_name, {})
+
+        async def upsert_points(
+            self,
+            collection_name: str,
+            points: Sequence[VectorPoint],
+            *,
+            expected_dimensions: int,
+        ) -> None:
+            del expected_dimensions
+            if self.on_upsert is not None:
+                self.on_upsert(collection_name, points)
+            col = self.collections.setdefault(collection_name, {})
+            for pt in points:
+                col[pt.point_id] = pt
+
+        async def delete_points(
+            self,
+            collection_name: str,
+            point_ids: Sequence[uuid.UUID],
+        ) -> None:
+            col = self.collections.setdefault(collection_name, {})
+            for pid in point_ids:
+                col.pop(pid, None)
+
+        async def search(
+            self,
+            collection_name: str,
+            *,
+            query_vector: Sequence[float],
+            search_filter: SemanticSearchFilter,
+            limit: int = 10,
+            score_threshold: float | None = None,
+        ) -> tuple[VectorSearchHit, ...]:
+            del query_vector, search_filter, score_threshold
+            col = self.collections.get(collection_name, {})
+            return tuple(
+                VectorSearchHit(
+                    point_id=pt.point_id,
+                    score=0.95,
+                    payload=MappingProxyType(dict(pt.payload)),
+                )
+                for pt in list(col.values())[:limit]
+            )
+
+        async def aclose(self) -> None:
+            return None
+
+    assert live_postgres_settings.database_url is not None
+    manager = create_database_manager(live_postgres_settings)
+    engine = manager.get_engine()
+    session_factory = manager.get_session_factory()
+    uid = uuid.uuid4()
+
+    try:
+        with session_factory() as session:
+            session.add(
+                User(
+                    id=uid,
+                    email=f"sem-{uid}@example.com",
+                    display_name="Semantic PG User",
+                    role="user",
+                    status="active",
+                )
+            )
+            session.commit()
+
+        embedder = DeterministicMockEmbeddingProvider(dimensions=16)
+        policy = SemanticIndexingPolicy(
+            enabled=True,
+            embedding_model=embedder.model_id,
+            embedding_dimensions=16,
+        )
+        assert policy.collection_name is not None
+        acq = KnowledgeAcquisitionService(
+            lambda: UnitOfWork(session_factory),
+            indexing_policy=policy,
+        )
+        svc = KnowledgeService(lambda: UnitOfWork(session_factory))
+
+        # 1. Enqueue 4 distinct document sources; test concurrent SKIP LOCKED claims.
+        src_ids = [
+            acq.ingest_document(
+                DocumentIngestionInput(
+                    title=f"PG Sem {i}",
+                    source_type="document",
+                    content=f"PostgreSQL semantic outbox test document {i}.",
+                    format="plain_text",
+                ),
+                actor_user_id=uid,
+            ).source.id
+            for i in range(4)
+        ]
+
+        barrier = threading.Barrier(2)
+        t0 = utc_now()
+
+        def _claim_two(worker_name: str) -> list[uuid.UUID]:
+            barrier.wait(timeout=5)
+            with UnitOfWork(session_factory) as uow:
+                repo = KnowledgeSemanticOutboxRepository(uow.session)
+                claimed = repo.claim_batch(
+                    worker_id=worker_name,
+                    now=t0,
+                    lease_seconds=10.0,
+                    batch_size=2,
+                )
+                ids = [j.id for j in claimed]
+                uow.commit()
+                return ids
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            claimed_lists = list(pool.map(_claim_two, ["pg-w1", "pg-w2"]))
+        all_claimed = claimed_lists[0] + claimed_lists[1]
+        assert len(all_claimed) == 4
+        assert len(set(all_claimed)) == 4  # Zero double-claims under SKIP LOCKED.
+
+        # 2. Lease expiry recovery & stale worker completion rejection.
+        t_expired = t0 + timedelta(seconds=15)
+        with UnitOfWork(session_factory) as uow:
+            repo = KnowledgeSemanticOutboxRepository(uow.session)
+            reclaimed = repo.claim_batch(
+                worker_id="pg-recovery",
+                now=t_expired,
+                lease_seconds=60.0,
+                batch_size=10,
+            )
+            assert len(reclaimed) == 4
+            assert all(j.attempt_count == 1 for j in reclaimed)
+            ok_stale, _ = repo.complete_leased(
+                reclaimed[0].id,
+                lease_owner="pg-w1",
+                completed_at=t_expired,
+            )
+            assert ok_stale is False
+            for j in reclaimed:
+                ok_valid, _ = repo.complete_leased(
+                    j.id,
+                    lease_owner="pg-recovery",
+                    completed_at=t_expired,
+                )
+                assert ok_valid is True
+            uow.commit()
+
+        # 3. fail_leased coalescing under PostgreSQL's real partial unique index.
+        extra_pid = uuid.uuid4()
+        with UnitOfWork(session_factory) as uow:
+            repo = KnowledgeSemanticOutboxRepository(uow.session)
+            c_job, _ = repo.enqueue(
+                operation="upsert",
+                source_id=src_ids[0],
+                scope="user",
+                owner_id=uid,
+                embedding_model=embedder.model_id,
+                embedding_dimensions=16,
+                collection_name="nexa_pg_coalesce_16d",
+                point_ids=[src_ids[0]],
+                next_attempt_at=t0,
+            )
+            claimed_c = repo.claim_batch(worker_id="pg-c1", now=t0, lease_seconds=60.0)
+            assert [j.id for j in claimed_c] == [c_job.id]
+            sibling_c, _ = repo.enqueue(
+                operation="upsert",
+                source_id=src_ids[0],
+                scope="user",
+                owner_id=uid,
+                embedding_model=embedder.model_id,
+                embedding_dimensions=16,
+                collection_name="nexa_pg_coalesce_16d",
+                point_ids=[extra_pid],
+                next_attempt_at=t0,
+            )
+            ok_coal, res_coal = repo.fail_leased(
+                c_job.id,
+                lease_owner="pg-c1",
+                next_attempt_at=t0 + timedelta(seconds=5),
+                error_code="transient",
+            )
+            assert ok_coal is True
+            assert res_coal is not None
+            assert res_coal.last_error_code == "superseded_on_retry"
+            assert repo.mark_completed(sibling_c.id) is not None
+            uow.commit()
+
+        # 4. Reindex enqueueing + concurrent archive mid-upsert race on PostgreSQL.
+        qdrant = _PgFakeQdrant()
+        summary = enqueue_reindex_from_postgres(
+            uow_factory=lambda: UnitOfWork(session_factory),
+            policy=policy,
+            scope="user",
+            owner_id=uid,
+            batch_size=2,
+        )
+        assert summary.jobs_enqueued == 4
+
+        target_archive_id = src_ids[0]
+        archived_once = False
+
+        def _archive_first(_col: str, pts: Any) -> None:
+            nonlocal archived_once
+            if not archived_once and any(
+                pt.payload.get("source_id") == str(target_archive_id) for pt in pts
+            ):
+                archived_once = True
+                svc.archive_source(target_archive_id, actor_user_id=uid, is_admin=False)
+
+        qdrant.on_upsert = _archive_first
+        worker = SemanticIndexWorker(
+            uow_factory=lambda: UnitOfWork(session_factory),
+            embedding_provider=embedder,
+            qdrant_index=qdrant,
+            worker_id="pg-runner",
+            batch_size=10,
+        )
+        # First pass processes all 4 upserts (1 archived mid-upsert -> atomic follow-up delete).
+        assert asyncio.run(worker.run_once()) == 4
+        qdrant.on_upsert = None
+        # Second pass drains delete jobs (policy collection + coalesce collection for src_ids[0]).
+        assert asyncio.run(worker.run_once()) == 2
+
+        # Search only returns the 3 active sources, never the archived one.
+        search = SemanticSearchService(
+            uow_factory=lambda: UnitOfWork(session_factory),
+            embedding_provider=embedder,
+            qdrant_index=qdrant,
+            collection_prefix="nexa_segments",
+        )
+        res = asyncio.run(
+            search.search(
+                query="PostgreSQL semantic outbox",
+                actor_user_id=uid,
+                limit=10,
+            )
+        )
+        assert res.semantic_available is True
+        assert {h.source.id for h in res.hits} == set(src_ids[1:])
+
+        # 5. Reindex to replacement collection + historical cleanup safety guard on PostgreSQL.
+        repl_embedder = DeterministicMockEmbeddingProvider(dimensions=32)
+        repl_policy = SemanticIndexingPolicy(
+            enabled=True,
+            embedding_model=repl_embedder.model_id,
+            embedding_dimensions=32,
+        )
+        assert repl_policy.collection_name is not None
+        repl_summary = enqueue_reindex_from_postgres(
+            uow_factory=lambda: UnitOfWork(session_factory),
+            policy=repl_policy,
+            scope="user",
+            owner_id=uid,
+            batch_size=2,
+        )
+        assert repl_summary.jobs_enqueued == 3
+        with pytest.raises(ConflictError):
+            enqueue_historical_collection_cleanup(
+                uow_factory=lambda: UnitOfWork(session_factory),
+                historical_collection_name=policy.collection_name,
+                replacement_collection_name=repl_policy.collection_name,
+            )
+        repl_worker = SemanticIndexWorker(
+            uow_factory=lambda: UnitOfWork(session_factory),
+            embedding_provider=repl_embedder,
+            qdrant_index=qdrant,
+            worker_id="pg-repl",
+            batch_size=10,
+        )
+        assert asyncio.run(repl_worker.run_once()) == 3
+        cleanup_summary = enqueue_historical_collection_cleanup(
+            uow_factory=lambda: UnitOfWork(session_factory),
+            historical_collection_name=policy.collection_name,
+            replacement_collection_name=repl_policy.collection_name,
+        )
+        assert cleanup_summary.delete_jobs_enqueued == 4
+        assert asyncio.run(worker.run_once()) == 4
+        assert len(qdrant.collections[policy.collection_name]) == 0
+        assert len(qdrant.collections[repl_policy.collection_name]) == 3
+    finally:
+        with engine.begin() as conn:
+            conn.execute(
+                text("DELETE FROM knowledge_semantic_outbox WHERE owner_id = :uid"),
+                {"uid": uid},
+            )
+            conn.execute(
+                text("DELETE FROM knowledge_document_segments WHERE owner_id = :uid"),
+                {"uid": uid},
+            )
+            conn.execute(
+                text("DELETE FROM knowledge_sources WHERE owner_id = :uid"),
+                {"uid": uid},
+            )
+            conn.execute(text("DELETE FROM users WHERE id = :uid"), {"uid": uid})
+        manager.dispose()
+
+
+def test_optional_live_qdrant_roundtrip_when_configured() -> None:
+    import asyncio
+    import os
+
+    from nexa_ai.knowledge.embeddings import DeterministicMockEmbeddingProvider
+    from nexa_ai.knowledge.qdrant import (
+        QdrantSemanticIndex,
+        SemanticIndexResponseError,
+        SemanticSearchFilter,
+        VectorPoint,
+        build_qdrant_collection_name,
+    )
+
+    qdrant_url = os.getenv("NEXA_QDRANT_URL", "").strip()
+    if not qdrant_url:
+        pytest.skip("NEXA_QDRANT_URL is not set; skipping optional live Qdrant test.")
+
+    async def _run() -> None:
+        embedder_16 = DeterministicMockEmbeddingProvider(dimensions=16)
+        embedder_32 = DeterministicMockEmbeddingProvider(dimensions=32)
+        idx = QdrantSemanticIndex(
+            base_url=qdrant_url,
+            api_key=os.getenv("NEXA_QDRANT_API_KEY"),
+            timeout_seconds=5.0,
+        )
+        try:
+            assert await idx.ready() is True
+            col16 = build_qdrant_collection_name(
+                prefix="nexa_it_tmp",
+                model_id=embedder_16.model_id,
+                dimensions=16,
+            )
+            col32 = build_qdrant_collection_name(
+                prefix="nexa_it_tmp",
+                model_id=embedder_32.model_id,
+                dimensions=32,
+            )
+            await idx.ensure_collection(col16, vector_size=16)
+            await idx.ensure_collection(col32, vector_size=32)
+
+            pid = uuid.uuid4()
+            vec16 = tuple(0.1 for _ in range(16))
+            vec32 = tuple(0.1 for _ in range(32))
+            await idx.upsert_points(
+                col16,
+                [VectorPoint(point_id=pid, vector=vec16, payload={"scope": "system"})],
+                expected_dimensions=16,
+            )
+            await idx.upsert_points(
+                col32,
+                [VectorPoint(point_id=pid, vector=vec32, payload={"scope": "system"})],
+                expected_dimensions=32,
+            )
+            hits = await idx.search(
+                col16,
+                query_vector=vec16,
+                search_filter=SemanticSearchFilter(include_system=True),
+                limit=5,
+            )
+            assert any(h.point_id == pid for h in hits)
+            await idx.delete_points(col16, [pid])
+            await idx.delete_points(col32, [pid])
+
+            # Missing collection deletion raises 404 SemanticIndexResponseError.
+            with pytest.raises(SemanticIndexResponseError):
+                await idx.delete_points("nexa_missing_collection_nonexistent_0d", [pid])
+        finally:
+            await idx.aclose()
+            await embedder_16.aclose()
+            await embedder_32.aclose()
+
+    asyncio.run(_run())

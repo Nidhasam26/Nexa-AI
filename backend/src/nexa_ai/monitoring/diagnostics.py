@@ -15,7 +15,7 @@ import asyncio
 import logging
 import time
 from datetime import UTC, datetime
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from pydantic import BaseModel
 from sqlalchemy.exc import SQLAlchemyError
@@ -30,9 +30,14 @@ from nexa_ai.core.orm import utc_now
 from nexa_ai.core.unit_of_work import create_unit_of_work
 from nexa_ai.inference import InferenceProvider, StreamingInferenceProvider
 from nexa_ai.intelligence import ActiveTurnGuard
+from nexa_ai.knowledge.repositories import KnowledgeSemanticOutboxRepository, OutboxStatus
 from nexa_ai.monitoring.metrics import OperationalMetrics, OperationalMetricsSnapshot
 from nexa_ai.security.rate_limit import InMemoryRateLimiter
 from nexa_ai.security.repositories import AuthSessionRepository, SessionStats
+
+if TYPE_CHECKING:
+    from nexa_ai.knowledge.embeddings import EmbeddingProvider
+    from nexa_ai.knowledge.semantic import SemanticIndexWorker
 
 logger = logging.getLogger("nexa_ai.monitoring.diagnostics")
 
@@ -116,6 +121,22 @@ class InferenceDiagnostics(BaseModel):
     streaming_supported: bool
 
 
+class KnowledgeOutboxDiagnostics(BaseModel):
+    """Sanitized semantic indexing outbox and embedding configuration snapshot."""
+
+    configured: bool
+    available: bool
+    worker_enabled: bool = False
+    worker_running: bool = False
+    embedding_provider: str
+    embedding_model: str | None = None
+    pending: int = 0
+    processing: int = 0
+    completed: int = 0
+    dead_letter: int = 0
+    detail: str | None = None
+
+
 class AdminDiagnosticsReport(BaseModel):
     """Admin-only runtime diagnostics payload exposed at GET /api/v1/system/diagnostics."""
 
@@ -132,6 +153,7 @@ class AdminDiagnosticsReport(BaseModel):
     rate_limiter: RateLimiterDiagnostics
     sessions: SessionStatsDiagnostics
     inference: InferenceDiagnostics
+    semantic_outbox: KnowledgeOutboxDiagnostics
     metrics: OperationalMetricsSnapshot
 
 
@@ -149,6 +171,8 @@ class AdminDiagnosticsService:
         rate_limiter: InMemoryRateLimiter,
         metrics: OperationalMetrics,
         inference_provider: InferenceProvider | None = None,
+        embedding_provider: EmbeddingProvider | None = None,
+        semantic_worker: SemanticIndexWorker | None = None,
         started_at: datetime | None = None,
     ) -> None:
         self._settings = settings
@@ -159,16 +183,24 @@ class AdminDiagnosticsService:
         self._rate_limiter = rate_limiter
         self._metrics = metrics
         self._inference_provider = inference_provider
+        self._embedding_provider = embedding_provider
+        self._semantic_worker = semantic_worker
         self._started_at = started_at or datetime.now(tz=UTC)
 
     def _query_session_stats_sync(self) -> SessionStats:
         with create_unit_of_work(self._db_manager) as uow:
             return AuthSessionRepository(uow.session).get_session_stats(now=utc_now())
 
+    def _query_semantic_outbox_counts_sync(self) -> dict[OutboxStatus, int]:
+        with create_unit_of_work(self._db_manager) as uow:
+            return KnowledgeSemanticOutboxRepository(uow.session).count_by_status()
+
     async def get_diagnostics_async(
         self,
         *,
         inference_provider: InferenceProvider | None = None,
+        embedding_provider: EmbeddingProvider | None = None,
+        semantic_worker: SemanticIndexWorker | None = None,
     ) -> AdminDiagnosticsReport:
         """Assemble diagnostics with all DB I/O executed off the asyncio event loop."""
         now = datetime.now(tz=UTC)
@@ -279,6 +311,65 @@ class AdminDiagnosticsService:
                 streaming_supported=False,
             )
 
+        effective_embedding_provider = (
+            embedding_provider if embedding_provider is not None else self._embedding_provider
+        )
+        effective_worker = (
+            semantic_worker if semantic_worker is not None else self._semantic_worker
+        )
+        semantic_configured = bool(
+            self._settings.is_qdrant_configured and effective_embedding_provider is not None
+        )
+        worker_enabled = effective_worker is not None
+        worker_running = (
+            bool(effective_worker.is_running) if effective_worker is not None else False
+        )
+        semantic_outbox_diag = KnowledgeOutboxDiagnostics(
+            configured=semantic_configured,
+            available=False,
+            worker_enabled=worker_enabled,
+            worker_running=worker_running,
+            embedding_provider=(
+                effective_embedding_provider.provider_name
+                if effective_embedding_provider is not None
+                else self._settings.embedding_provider
+            ),
+            embedding_model=(
+                effective_embedding_provider.model_id
+                if effective_embedding_provider is not None
+                else None
+            ),
+        )
+        if db_health.state == "healthy":
+            try:
+                outbox_counts = await asyncio.to_thread(self._query_semantic_outbox_counts_sync)
+                semantic_outbox_diag = KnowledgeOutboxDiagnostics(
+                    configured=semantic_configured,
+                    available=True,
+                    worker_enabled=worker_enabled,
+                    worker_running=worker_running,
+                    embedding_provider=semantic_outbox_diag.embedding_provider,
+                    embedding_model=semantic_outbox_diag.embedding_model,
+                    pending=outbox_counts.get("pending", 0),
+                    processing=outbox_counts.get("processing", 0),
+                    completed=outbox_counts.get("completed", 0),
+                    dead_letter=outbox_counts.get("dead_letter", 0),
+                )
+            except (SQLAlchemyError, ConfigurationError, OSError) as exc:
+                logger.warning(
+                    "Admin diagnostics semantic outbox query failed",
+                    extra={"error_type": type(exc).__name__},
+                )
+                semantic_outbox_diag = KnowledgeOutboxDiagnostics(
+                    configured=semantic_configured,
+                    available=False,
+                    worker_enabled=worker_enabled,
+                    worker_running=worker_running,
+                    embedding_provider=semantic_outbox_diag.embedding_provider,
+                    embedding_model=semantic_outbox_diag.embedding_model,
+                    detail=type(exc).__name__,
+                )
+
         overall_status: Literal["ok", "degraded"] = (
             "degraded"
             if (
@@ -303,6 +394,7 @@ class AdminDiagnosticsService:
             rate_limiter=rl_diag,
             sessions=sessions_diag,
             inference=inference_diag,
+            semantic_outbox=semantic_outbox_diag,
             metrics=self._metrics.snapshot(),
         )
 
@@ -315,6 +407,7 @@ __all__ = [
     "DatabaseDiagnostics",
     "DatabasePoolDiagnostics",
     "InferenceDiagnostics",
+    "KnowledgeOutboxDiagnostics",
     "RateLimiterDiagnostics",
     "SanitizedTaskFailure",
     "SessionStatsDiagnostics",

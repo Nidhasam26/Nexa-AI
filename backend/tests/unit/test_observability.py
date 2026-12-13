@@ -823,3 +823,226 @@ async def test_health_readiness_and_diagnostics_enforce_probe_timeout_and_preser
     finally:
         release_probe.set()
         db_manager.dispose()
+
+
+async def test_health_probes_optional_qdrant_without_failing_readiness() -> None:
+    class _StubQdrantIndex:
+        def __init__(self, *, ready_value: bool | Exception) -> None:
+            self._ready_value = ready_value
+
+        async def ready(self) -> bool:
+            if isinstance(self._ready_value, Exception):
+                raise self._ready_value
+            return self._ready_value
+
+        async def aclose(self) -> None:
+            return None
+
+    settings = Settings(
+        _env_file=None,
+        env="testing",
+        database_url="sqlite+pysqlite:///:memory:",  # type: ignore[arg-type]
+        qdrant_url="http://127.0.0.1:6333",  # type: ignore[arg-type]
+    )
+    db_manager = DatabaseManager("sqlite+pysqlite:///:memory:")
+    try:
+        healthy_svc = HealthService(
+            settings=settings,
+            db_manager=db_manager,
+            qdrant_index=_StubQdrantIndex(ready_value=True),  # type: ignore[arg-type]
+        )
+        health_ok = await healthy_svc.get_health_async()
+        assert health_ok.status == "ok"
+        qdrant_ok = next(c for c in health_ok.components if c.name == "qdrant")
+        assert qdrant_ok.state == "healthy"
+        assert qdrant_ok.latency_ms is not None
+
+        failing_svc = HealthService(
+            settings=settings,
+            db_manager=db_manager,
+            qdrant_index=_StubQdrantIndex(ready_value=RuntimeError("qdrant down")),  # type: ignore[arg-type]
+        )
+        health_deg = await failing_svc.get_health_async()
+        assert health_deg.status == "degraded"
+        qdrant_bad = next(c for c in health_deg.components if c.name == "qdrant")
+        assert qdrant_bad.state == "unhealthy"
+        assert "RuntimeError" in qdrant_bad.detail
+
+        # Readiness stays strictly PostgreSQL-only even when Qdrant is unhealthy.
+        ready = await failing_svc.get_readiness_async()
+        assert ready.status == "ready"
+        assert ready.database.state == "healthy"
+    finally:
+        db_manager.dispose()
+
+
+async def test_admin_diagnostics_reports_semantic_outbox_counts(tmp_path: Path) -> None:
+    from nexa_ai.core.unit_of_work import UnitOfWork
+    from nexa_ai.knowledge.embeddings import DeterministicMockEmbeddingProvider
+    from nexa_ai.knowledge.models import KnowledgeSemanticOutbox, KnowledgeSource
+    from nexa_ai.knowledge.qdrant import (
+        SemanticSearchFilter,
+        VectorDistance,
+        VectorSearchHit,
+    )
+    from nexa_ai.knowledge.semantic import SemanticIndexWorker
+    from nexa_ai.security.models import User  # noqa: F401
+
+    class _NoopQdrant:
+        async def ready(self) -> bool:
+            return True
+
+        async def ensure_collection(
+            self,
+            collection_name: str,
+            *,
+            vector_size: int,
+            distance: VectorDistance = "Cosine",
+        ) -> None:
+            del collection_name, vector_size, distance
+
+        async def upsert_points(
+            self,
+            collection_name: str,
+            points: Any,
+            *,
+            expected_dimensions: int,
+        ) -> None:
+            del collection_name, points, expected_dimensions
+
+        async def delete_points(self, collection_name: str, point_ids: Any) -> None:
+            del collection_name, point_ids
+
+        async def search(
+            self,
+            collection_name: str,
+            *,
+            query_vector: Any,
+            search_filter: SemanticSearchFilter,
+            limit: int = 10,
+            score_threshold: float | None = None,
+        ) -> tuple[VectorSearchHit, ...]:
+            del collection_name, query_vector, search_filter, limit, score_threshold
+            return ()
+
+        async def aclose(self) -> None:
+            return None
+
+    db_url = f"sqlite+pysqlite:///{tmp_path / 'diag_outbox.db'}"
+    settings = Settings(
+        _env_file=None,
+        env="testing",
+        database_url=db_url,  # type: ignore[arg-type]
+        qdrant_url="http://127.0.0.1:6333",  # type: ignore[arg-type]
+        embedding_provider="mock",
+    )
+    db_manager = DatabaseManager(db_url)
+    Base.metadata.create_all(db_manager.get_engine())
+    dispatcher = EventDispatcher()
+    task_manager = BackgroundTaskManager(max_concurrent_tasks=2)
+    lifecycle = ApplicationLifecycle(
+        settings=settings,
+        db_manager=db_manager,
+        event_dispatcher=dispatcher,
+        task_manager=task_manager,
+    )
+    embedder = DeterministicMockEmbeddingProvider(dimensions=16)
+    worker = SemanticIndexWorker(
+        uow_factory=lambda: UnitOfWork(session_factory=db_manager.get_session_factory()),
+        embedding_provider=embedder,
+        qdrant_index=_NoopQdrant(),
+    )
+    diagnostics_service = AdminDiagnosticsService(
+        settings=settings,
+        db_manager=db_manager,
+        lifecycle=lifecycle,
+        task_manager=task_manager,
+        active_turn_guard=ActiveTurnGuard(),
+        rate_limiter=InMemoryRateLimiter(),
+        metrics=OperationalMetrics(),
+        embedding_provider=embedder,
+        semantic_worker=worker,
+    )
+
+    try:
+        src_id = uuid.uuid4()
+        with db_manager.get_session_factory()() as session:
+            session.add(
+                KnowledgeSource(
+                    id=src_id,
+                    scope="system",
+                    owner_id=None,
+                    title="Sys Doc",
+                    source_type="document",
+                    content_hash="a" * 64,
+                    status="active",
+                )
+            )
+            session.add(
+                KnowledgeSemanticOutbox(
+                    id=uuid.uuid4(),
+                    operation="upsert",
+                    source_id=src_id,
+                    scope="system",
+                    owner_id=None,
+                    embedding_model=embedder.model_id,
+                    embedding_dimensions=16,
+                    collection_name="nexa_segments_nexa_mock_embed_v1_16d",
+                    status="pending",
+                    attempt_count=0,
+                    max_attempts=3,
+                )
+            )
+            session.commit()
+
+        diag = await diagnostics_service.get_diagnostics_async()
+        assert diag.semantic_outbox.configured is True
+        assert diag.semantic_outbox.available is True
+        assert diag.semantic_outbox.worker_enabled is True
+        assert diag.semantic_outbox.worker_running is False
+        assert diag.semantic_outbox.embedding_provider == "mock"
+        assert diag.semantic_outbox.embedding_model == embedder.model_id
+        assert diag.semantic_outbox.pending == 1
+        assert diag.semantic_outbox.completed == 0
+    finally:
+        db_manager.dispose()
+
+
+async def test_create_app_wires_semantic_worker_and_shuts_down_cleanly(tmp_path: Path) -> None:
+    from nexa_ai.main import create_app
+
+    db_url = f"sqlite+pysqlite:///{tmp_path / 'lifecycle.db'}"
+    settings = Settings(
+        _env_file=None,
+        env="testing",
+        database_url=db_url,  # type: ignore[arg-type]
+        secret_key="test-secret-key-with-sufficient-entropy-32ch",  # type: ignore[arg-type]
+        embedding_provider="mock",
+        qdrant_url="http://127.0.0.1:6333",  # type: ignore[arg-type]
+        semantic_worker_poll_interval_seconds=0.05,
+    )
+    app = create_app(settings=settings)
+    Base.metadata.create_all(app.state.db_manager.get_engine())
+    assert app.state.embedding_provider is not None
+    assert app.state.qdrant_index is not None
+    assert app.state.semantic_worker is not None
+
+    await app.state.lifecycle.startup()
+    try:
+        await asyncio.sleep(0.05)
+        assert app.state.task_manager.active_count >= 1
+        assert app.state.semantic_worker.is_running is True
+    finally:
+        await app.state.lifecycle.shutdown()
+        assert app.state.task_manager.active_count == 0
+        assert app.state.semantic_worker.is_running is False
+
+    # Re-starting lifecycle on the same app must reset stop signal cleanly.
+    await app.state.lifecycle.startup()
+    try:
+        await asyncio.sleep(0.05)
+        assert app.state.semantic_worker.is_running is True
+    finally:
+        await app.state.lifecycle.shutdown()
+        assert app.state.task_manager.active_count == 0
+        assert app.state.semantic_worker.is_running is False
