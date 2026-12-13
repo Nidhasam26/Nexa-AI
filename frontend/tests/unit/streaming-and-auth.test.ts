@@ -26,7 +26,8 @@ import {
   createSseBufferParser,
   parseSseFrame,
 } from "../../src/lib/sseParser.ts";
-import type { TurnStreamEvent } from "../../src/types/chat";
+import type { AgentExecutionProvenance, AgentResponse } from "../../src/types/agent";
+import type { Conversation, TurnStreamEvent } from "../../src/types/chat";
 
 function makeStreamReader(chunks: Uint8Array[]): ReadableStreamDefaultReader<Uint8Array> {
   const stream = new ReadableStream<Uint8Array>({
@@ -303,7 +304,7 @@ describe("Next.js proxy bounded request body reader (M3)", () => {
 
 describe("Phase 2.5a proxy hardening, HSTS policy & absolute deadlines", () => {
   it("enforces /api/v1 namespace allowlist, safe X-Request-ID, and opt-in X-Forwarded-For", () => {
-    for (const allowed of ["auth", "users", "conversations", "health", "system"]) {
+    for (const allowed of ["auth", "users", "agents", "conversations", "health", "system"]) {
       assert.equal(isAllowedApiNamespace(allowed), true);
     }
     for (const blocked of ["unknown", "internal", "docs", "admin", "", undefined]) {
@@ -536,5 +537,68 @@ describe("Phase 2.5a proxy hardening, HSTS policy & absolute deadlines", () => {
     assert.equal(upstreamCancelled, true);
     assert.equal(timedOut, false);
     assert.equal(cleanupCount, 1);
+  });
+});
+
+describe("Phase 3.0c-2a agent proxy routes & type contracts", () => {
+  it("classifies agent and conversation-binding endpoints as ordinary routes", () => {
+    assert.equal(classifyProxyRoute("GET", ["agents"]), "ordinary");
+    assert.equal(classifyProxyRoute("POST", ["agents", "system"]), "ordinary");
+    assert.equal(
+      classifyProxyRoute("POST", ["agents", "system", "00000000-0000-0000-0000-000000000001", "set-default"]),
+      "ordinary"
+    );
+    assert.equal(
+      classifyProxyRoute("PATCH", ["conversations", "00000000-0000-0000-0000-000000000002", "agent"]),
+      "ordinary"
+    );
+  });
+
+  it("supports legacy conversations without agent fields and deleted-agent historical summaries", () => {
+    const legacyConversation: Conversation = {
+      id: "conv-legacy",
+      owner_id: "user-1",
+      title: "Legacy chat",
+      status: "active",
+      last_message_at: null,
+      metadata: {},
+      archived_at: null,
+      deleted_at: null,
+      created_at: "2026-01-01T00:00:00Z",
+      updated_at: "2026-01-01T00:00:00Z",
+    };
+    assert.equal(legacyConversation.agent_id, undefined);
+    assert.equal(legacyConversation.agent, undefined);
+
+    const boundConversation: Conversation = {
+      ...legacyConversation,
+      id: "conv-bound",
+      agent_id: "agent-1",
+      agent: {
+        id: "agent-1",
+        slug: "removed-helper",
+        name: "Removed Helper",
+        scope: "user",
+        status: "deleted",
+        version: 3,
+        is_default: false,
+        is_builtin: false,
+      },
+    };
+    assert.equal(boundConversation.agent?.status, "deleted");
+
+    const sampleProvenance: AgentExecutionProvenance = {
+      agent_id: "agent-1",
+      agent_slug: "general-assistant",
+      agent_version: 1,
+      agent_scope: "system",
+    };
+    const sampleAgent: Pick<AgentResponse, "id" | "is_builtin" | "is_default"> = {
+      id: "agent-1",
+      is_builtin: true,
+      is_default: true,
+    };
+    assert.equal(sampleProvenance.agent_scope, "system");
+    assert.equal(sampleAgent.is_default, true);
   });
 });

@@ -1,3 +1,5 @@
+import type { ConversationAgentSummary } from "@/types/agent";
+
 export type ConversationStatus = "active" | "archived" | "deleted";
 export type ListableConversationStatus = "active" | "archived";
 export type MessageRole = "user" | "assistant" | "system" | "tool";
@@ -15,6 +17,8 @@ export interface TokenUsage {
 export interface Conversation {
   id: string;
   owner_id: string;
+  agent_id?: string | null;
+  agent?: ConversationAgentSummary | null;
   title: string;
   status: ConversationStatus;
   last_message_at: string | null;
@@ -40,10 +44,15 @@ export interface Message {
 export interface CreateConversationRequest {
   title?: string;
   metadata?: Record<string, unknown>;
+  agent_id?: string | null;
 }
 
 export interface UpdateConversationTitleRequest {
   title: string;
+}
+
+export interface UpdateConversationAgentRequest {
+  agent_id: string | null;
 }
 
 export interface CreateTurnRequest {

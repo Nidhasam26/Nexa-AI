@@ -8,6 +8,7 @@ import type {
   ListableConversationStatus,
   Message,
   TurnResponse,
+  UpdateConversationAgentRequest,
   UpdateConversationTitleRequest,
 } from "@/types/chat";
 
@@ -66,6 +67,20 @@ export function updateConversationTitle(
 ): Promise<Conversation> {
   return apiRequest<Conversation>(
     `/api/v1/conversations/${encodeURIComponent(conversationId)}`,
+    {
+      method: "PATCH",
+      body: payload,
+      auth: true,
+    }
+  );
+}
+
+export function updateConversationAgent(
+  conversationId: string,
+  payload: UpdateConversationAgentRequest
+): Promise<Conversation> {
+  return apiRequest<Conversation>(
+    `/api/v1/conversations/${encodeURIComponent(conversationId)}/agent`,
     {
       method: "PATCH",
       body: payload,

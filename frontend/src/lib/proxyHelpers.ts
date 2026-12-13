@@ -1,6 +1,7 @@
 export const ALLOWED_API_V1_NAMESPACES: ReadonlySet<string> = new Set([
   "auth",
   "users",
+  "agents",
   "conversations",
   "health",
   "system",
