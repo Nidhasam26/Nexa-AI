@@ -692,6 +692,78 @@ class KnowledgeService:
             uow.session.refresh(source)
             return KnowledgeSourceSpec.from_orm_model(source)
 
+    def archive_source(
+        self,
+        source_id: uuid.UUID,
+        *,
+        actor_user_id: uuid.UUID | None = None,
+        is_admin: bool = False,
+    ) -> KnowledgeSourceSpec:
+        """Archive an active source, hiding segments while preserving fact provenance.
+
+        Archival is idempotent: calling ``archive_source`` on an already-archived
+        source returns its current specification without modifying timestamps.
+        Unlike deletion, archival can later be superseded by a new active source
+        with the same ``content_hash``.
+        """
+        with self._uow_factory() as uow:
+            repo = KnowledgeSourceRepository(uow.session)
+            source = repo.get_visible_by_id(
+                source_id,
+                actor_user_id=actor_user_id,
+                for_update=True,
+            )
+            if source is None:
+                raise NotFoundError("Knowledge source not found.")
+            _assert_mutation_permission(
+                source,
+                actor_user_id=actor_user_id,
+                is_admin=is_admin,
+                resource_name="knowledge source",
+            )
+            if source.status == "archived":
+                return KnowledgeSourceSpec.from_orm_model(source)
+            source.status = "archived"
+            source.deleted_at = None
+            uow.session.flush()
+            uow.commit()
+            uow.session.refresh(source)
+            return KnowledgeSourceSpec.from_orm_model(source)
+
+    def delete_source(
+        self,
+        source_id: uuid.UUID,
+        *,
+        actor_user_id: uuid.UUID | None = None,
+        is_admin: bool = False,
+    ) -> KnowledgeSourceSpec:
+        """Soft-delete a visible source while preserving fact evidence provenance.
+
+        Repeated ``delete_source`` calls on an already-deleted source raise
+        ``NotFoundError`` (consistent with ``delete_entity`` and ``delete_fact``).
+        """
+        with self._uow_factory() as uow:
+            repo = KnowledgeSourceRepository(uow.session)
+            source = repo.get_visible_by_id(
+                source_id,
+                actor_user_id=actor_user_id,
+                for_update=True,
+            )
+            if source is None:
+                raise NotFoundError("Knowledge source not found.")
+            _assert_mutation_permission(
+                source,
+                actor_user_id=actor_user_id,
+                is_admin=is_admin,
+                resource_name="knowledge source",
+            )
+            source.status = "deleted"
+            source.deleted_at = utc_now()
+            uow.session.flush()
+            uow.commit()
+            uow.session.refresh(source)
+            return KnowledgeSourceSpec.from_orm_model(source)
+
     def _check_acyclic(
         self,
         session: Session,

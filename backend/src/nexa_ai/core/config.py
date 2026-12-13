@@ -393,6 +393,36 @@ class Settings(BaseSettings):
         default=None,
         description="Optional Qdrant API key.",
     )
+    qdrant_timeout_seconds: float = Field(
+        default=10.0,
+        gt=0.0,
+        le=60.0,
+        description="Maximum timeout in seconds for Qdrant HTTP requests.",
+    )
+    qdrant_collection_prefix: str = Field(
+        default="nexa_segments",
+        min_length=1,
+        max_length=64,
+        description="Prefix for Qdrant vector collection names.",
+    )
+    embedding_provider: Literal["none", "mock", "gemini"] = Field(
+        default="none",
+        description="Active embedding provider ('none', 'mock', or 'gemini').",
+    )
+    embedding_model: str | None = Field(
+        default=None,
+        max_length=128,
+        description=(
+            "Embedding model identifier. Defaults to 'gemini-embedding-001' "
+            "for Gemini and 'nexa-mock-embed-v1' for mock."
+        ),
+    )
+    embedding_dimensions: int = Field(
+        default=768,
+        ge=16,
+        le=4096,
+        description="Expected embedding vector dimensionality.",
+    )
 
     inference_provider: Literal["none", "mock", "gemini"] = Field(
         default="none",
@@ -577,6 +607,20 @@ class Settings(BaseSettings):
     def is_qdrant_configured(self) -> bool:
         """Return True when a non-empty Qdrant URL is provided."""
         return self.qdrant_url is not None and bool(self.qdrant_url.strip())
+
+    @property
+    def is_embedding_configured(self) -> bool:
+        """Return True when an embedding provider is explicitly enabled."""
+        return self.embedding_provider != "none"
+
+    @property
+    def resolved_embedding_model(self) -> str:
+        """Return the effective server-configured embedding model identifier."""
+        if self.embedding_model and self.embedding_model.strip():
+            return self.embedding_model.strip()
+        if self.embedding_provider == "gemini":
+            return "gemini-embedding-001"
+        return "nexa-mock-embed-v1"
 
     @property
     def is_inference_configured(self) -> bool:

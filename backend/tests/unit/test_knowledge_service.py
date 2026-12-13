@@ -420,3 +420,84 @@ def test_acyclic_self_loop_contradictions_and_temporal_queries(
         ).total
         == 0
     )
+
+
+def test_source_archival_deletion_ownership_and_provenance_preservation(
+    knowledge_service_and_users: tuple[KnowledgeService, uuid.UUID, uuid.UUID],
+) -> None:
+    svc, user_a, user_b = knowledge_service_and_users
+
+    ent = svc.create_entity(
+        slug="prov-ent",
+        name="Prov Ent",
+        entity_type="concept",
+        scope="user",
+        actor_user_id=user_a,
+    )
+    rel = svc.create_relation(
+        slug="prov-rel",
+        name="Prov Rel",
+        scope="user",
+        actor_user_id=user_a,
+    )
+    src = svc.create_source(
+        source_type="document",
+        title="Prov Source",
+        scope="user",
+        actor_user_id=user_a,
+    )
+    fact = svc.create_fact(
+        subject_entity_id=ent.id,
+        relation_id=rel.id,
+        object_value="preserved",
+        object_datatype="string",
+        evidence=[EvidenceInput(source_id=src.id, excerpt="Keep me", locator="p.1")],
+        scope="user",
+        actor_user_id=user_a,
+    )
+
+    # Cross-user cannot archive or delete (anti-enumeration NotFoundError).
+    with pytest.raises(NotFoundError):
+        svc.archive_source(src.id, actor_user_id=user_b)
+    with pytest.raises(NotFoundError):
+        svc.delete_source(src.id, actor_user_id=user_b)
+
+    # Archival is idempotent and preserves fact provenance.
+    archived_1 = svc.archive_source(src.id, actor_user_id=user_a)
+    assert archived_1.status == "archived"
+    assert archived_1.deleted_at is None
+    archived_2 = svc.archive_source(src.id, actor_user_id=user_a)
+    assert archived_2.status == "archived"
+
+    facts_after_archive = svc.list_facts(actor_user_id=user_a, subject_entity_id=ent.id)
+    assert facts_after_archive.total == 1
+    assert facts_after_archive.items[0].id == fact.id
+    assert len(facts_after_archive.items[0].evidence) == 1
+
+    # Soft deletion sets deleted_at, preserves fact evidence, and rejects repeats.
+    deleted = svc.delete_source(src.id, actor_user_id=user_a)
+    assert deleted.status == "deleted"
+    assert deleted.deleted_at is not None
+
+    with pytest.raises(NotFoundError):
+        svc.delete_source(src.id, actor_user_id=user_a)
+    with pytest.raises(NotFoundError):
+        svc.archive_source(src.id, actor_user_id=user_a)
+
+    facts_after_delete = svc.list_facts(actor_user_id=user_a, subject_entity_id=ent.id)
+    assert facts_after_delete.total == 1
+    assert len(facts_after_delete.items[0].evidence) == 1
+
+    # System source requires admin privileges.
+    sys_src = svc.create_source(
+        source_type="system_seed",
+        title="Sys Source",
+        scope="system",
+        is_admin=True,
+    )
+    with pytest.raises(PermissionDeniedError):
+        svc.archive_source(sys_src.id, actor_user_id=user_a, is_admin=False)
+    with pytest.raises(PermissionDeniedError):
+        svc.delete_source(sys_src.id, actor_user_id=user_a, is_admin=False)
+    sys_deleted = svc.delete_source(sys_src.id, is_admin=True)
+    assert sys_deleted.status == "deleted"
