@@ -3,6 +3,9 @@ export const ALLOWED_API_V1_NAMESPACES: ReadonlySet<string> = new Set([
   "users",
   "agents",
   "conversations",
+  "knowledge",
+  "memory",
+  "tools",
   "health",
   "system",
 ]);
@@ -13,6 +16,37 @@ export const DEFAULT_PROXY_TURN_TIMEOUT_MS = 125_000;
 export const DEFAULT_HSTS_MAX_AGE = 31_536_000;
 
 const VALID_REQUEST_ID_RE = /^[A-Za-z0-9._-]{1,128}$/;
+
+export function generateCspNonce(): string {
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  let binary = "";
+  for (const byte of bytes) {
+    binary += String.fromCharCode(byte);
+  }
+  return btoa(binary);
+}
+
+export function buildContentSecurityPolicy(options: {
+  isProduction: boolean;
+  nonce: string;
+}): string {
+  const scriptSrc = options.isProduction
+    ? `script-src 'self' 'nonce-${options.nonce}' 'strict-dynamic'`
+    : `script-src 'self' 'nonce-${options.nonce}' 'unsafe-inline' 'unsafe-eval'`;
+  return [
+    "default-src 'self'",
+    "base-uri 'self'",
+    "form-action 'self'",
+    "frame-ancestors 'none'",
+    "object-src 'none'",
+    "img-src 'self' data: blob:",
+    "font-src 'self' data:",
+    "style-src 'self' 'unsafe-inline'",
+    scriptSrc,
+    "connect-src 'self'",
+  ].join("; ");
+}
 
 export type ProxyRouteKind = "ordinary" | "turn" | "sse";
 

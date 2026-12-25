@@ -3,7 +3,7 @@
 > **Scope & Accuracy Notice**
 >
 > This runbook governs single-node, single-worker production deployments defined by [docker-compose.prod.yml](../../docker-compose.prod.yml), [backend.Dockerfile](../../infrastructure/docker/backend.Dockerfile), and [frontend.Dockerfile](../../infrastructure/docker/frontend.Dockerfile).
-> Every command below was checked against the committed configuration. **Locally verified** procedures (isolated Compose smoke test, PostgreSQL migrations, `read_only` filesystem enforcement, graceful `SIGTERM` shutdown, and isolated `pg_dump` / `pg_restore` drill) are distinguished explicitly from **untested production procedures** (public TLS reverse proxy termination, off-host backup storage/encryption, live Gemini API calls with production credentials, Qdrant `--profile vector` container runtime, and full host-loss recovery).
+> Every command below was checked against the committed configuration. **Locally verified** procedures (isolated production Compose smoke test, PostgreSQL migrations, `read_only` filesystem enforcement, Nginx HTTP->HTTPS + HSTS termination with an ephemeral test certificate, Qdrant `--profile vector` container runtime with API-key authentication, live Gemini inference + 768d embeddings, graceful `SIGTERM` shutdown, and isolated encrypted `pg_dump` / `pg_restore` + Qdrant snapshot/PG-rebuild drills) are distinguished explicitly from **untested external hosting prerequisites** (registered public domain/DNS, CA-signed TLS certificates, off-host encrypted backup transport/scheduling, centralized log collection, and full bare-metal/cloud host-loss recovery).
 
 ---
 
@@ -17,7 +17,7 @@
   - Do **not** scale `backend` horizontally or raise worker count. `InMemoryRateLimiter`, `ActiveTurnGuard` (active SSE/turn cancellation), `BackgroundTaskManager`, and `OperationalMetrics` are strictly in-process.
 - **External TLS Reverse Proxy Required**:
   - Only `frontend` (`nexa-prod-frontend`) publishes a host port (`127.0.0.1:${FRONTEND_PORT:-3000}:3000`).
-  - Place an external TLS-terminating reverse proxy (Nginx, Caddy, Traefik, or cloud ALB) in front of `127.0.0.1:3000`. Production backend startup enforces `https://` in `NEXA_CORS_ORIGINS` and `NEXA_SECURITY_HSTS_ENABLED=true`.
+  - Place an external TLS-terminating reverse proxy (see the reference Nginx config in [nexa-ai.conf](../../infrastructure/nginx/nexa-ai.conf), or Caddy/Traefik/ALB) in front of `127.0.0.1:3000`. Production backend startup enforces `https://` in `NEXA_CORS_ORIGINS` and `NEXA_SECURITY_HSTS_ENABLED=true`.
 - **Migrations Are Explicit, Never Automatic**:
   - The `backend` web container does **not** run Alembic on boot. Schema upgrades run explicitly via the one-shot `migrate` service (`--profile migrate`).
 - **Architecture Cross-References** (authoritative design references — not duplicated here):
@@ -35,7 +35,7 @@
 | `migrate` | One-shot (`nexa-ai-backend:prod`, profile `migrate`) | **None** | `database` (`172.28.20.0/24`) | `init: true`, `read_only: true`, `tmpfs` (`/tmp`), `cap_drop: ALL`, `no-new-privileges`, `nexa` (`10001`), `256m` RAM | Docker default |
 | `backend` | `nexa-prod-backend` (`nexa-ai-backend:prod`, `replicas: 1`) | **None** (`expose: 8000` only) | `frontend_app` (`172.28.10.0/24`), `database` (`172.28.20.0/24`), `egress` (`172.28.30.0/24`) | `init: true`, `read_only: true`, `tmpfs` (`/tmp`), `cap_drop: ALL`, `no-new-privileges`, `nexa` (`10001`), `512m` RAM | `75s` |
 | `frontend` | `nexa-prod-frontend` (`nexa-ai-frontend:prod`, Next.js standalone) | `127.0.0.1:${FRONTEND_PORT:-3000}:3000` | `frontend_app` (`172.28.10.0/24`) | `init: true`, `read_only: true`, `tmpfs` (`/tmp`, `/app/.next/cache` uid/gid `10001`), `cap_drop: ALL`, `no-new-privileges`, `nexa` (`10001`), `512m` RAM | `20s` |
-| `qdrant` (opt-in) | `nexa-prod-qdrant` (`qdrant/qdrant:v1.13.4`, profile `vector`) | **None** | `database` (`172.28.20.0/24`) | `init: true`, `read_only: true`, `tmpfs` (`/tmp`, `/qdrant/snapshots`), `cap_drop: ALL`, `no-new-privileges`, `512m` RAM | `20s` |
+| `qdrant` (opt-in) | `nexa-prod-qdrant` (`nexa-ai-qdrant:prod`, profile `vector`) | **None** | `database` (`172.28.20.0/24`) | `init: true`, `read_only: true`, `tmpfs` (`/tmp`, `/qdrant/snapshots` uid/gid `10001`), `cap_drop: ALL`, `no-new-privileges`, `nexa` (`10001`), `512m` RAM, `QDRANT__SERVICE__API_KEY` | `20s` |
 
 Persistent named volumes (distinct from local dev volumes in [docker-compose.yml](../../docker-compose.yml)):
 - `nexa_prod_postgres_data` -> `/var/lib/postgresql/data`
@@ -92,7 +92,10 @@ When `NEXA_ENV=production`, `validate_runtime_security()` in [security/config.py
 | `NEXA_ALLOWED_HOSTS` | Must not be empty or `*`. Default `backend,127.0.0.1` allows internal Next.js BFF calls (`Host: backend:8000`) and the container healthcheck (`Host: 127.0.0.1:8000`). Add external hostnames only if traffic bypasses Next.js. |
 | `NEXA_CORS_ORIGINS` | Comma-separated browser origins; wildcard `*` is forbidden and **every** entry must begin with `https://`. |
 | `NEXA_SECURITY_HSTS_ENABLED` | Must be `true` when `NEXA_ENV=production`. Browser-facing HSTS is emitted by Next.js middleware (`NEXA_FRONTEND_HSTS_ENABLED=true`, `NEXA_FRONTEND_TRUST_PROXY_PROTO=true`), while `NEXA_SECURITY_HSTS_ENABLED=true` satisfies backend startup enforcement. |
-| `NEXA_INFERENCE_PROVIDER` | Must be `none` or `gemini` (`mock` is forbidden). If `gemini`, `NEXA_GEMINI_API_KEY` must be non-empty/non-placeholder and `NEXA_GEMINI_BASE_URL` must use `https://`. |
+| `NEXA_INFERENCE_PROVIDER` | Must be `none` or `gemini` (`mock` is forbidden). If `gemini`, `NEXA_GEMINI_API_KEY` must be non-empty/non-placeholder and `NEXA_GEMINI_BASE_URL` must use `https://`. (`NEXA_EMBEDDING_PROVIDER=mock` is similarly forbidden; `gemini` requires valid Gemini config.) |
+| `NEXA_QDRANT_URL` / `NEXA_QDRANT_API_KEY` | When `NEXA_QDRANT_URL` is configured in staging/production, it must be a clean HTTP/HTTPS URL with no embedded credentials, query strings, or fragments; remote non-local hosts require `https://` in production (`localhost`, `127.0.0.1`, `::1`, `qdrant` internal DNS excepted); and `NEXA_QDRANT_API_KEY` must be a non-placeholder high-entropy secret (>= 32 chars). |
+| `NEXA_RATE_LIMIT_ENABLED` / `NEXA_DOCS_ENABLED` | `NEXA_RATE_LIMIT_ENABLED` must be `true` and OpenAPI docs (`NEXA_DOCS_ENABLED`) must remain disabled (`false` / default in production). |
+| `WEB_CONCURRENCY` | If set in staging/production, must equal `1` (single-worker invariant: rate limits, concurrency caps, and lifespan worker state are process-local). |
 | Timeout cross-checks | `NEXA_DB_LOCK_TIMEOUT_MS <= NEXA_DB_STATEMENT_TIMEOUT_MS <= NEXA_DB_IDLE_IN_TRANSACTION_TIMEOUT_MS`; `NEXA_DB_MIGRATION_LOCK_TIMEOUT_MS <= NEXA_DB_MIGRATION_STATEMENT_TIMEOUT_MS`; `NEXA_DB_HEALTH_CHECK_TIMEOUT_SECONDS <= NEXA_DB_POOL_TIMEOUT`; computed `max_lifespan_shutdown_budget_seconds <= 60.0`. |
 
 ### 2.4 Reverse Proxy & BFF IP Forwarding Modes
@@ -106,6 +109,17 @@ When `NEXA_ENV=production`, `validate_runtime_security()` in [security/config.py
 2. **Without a sanitized `X-Forwarded-For` chain (Shared-BFF fallback)**:
    - Keep `NEXA_PROXY_TRUST_INCOMING_FORWARDED_FOR=false` (Next.js strips incoming `X-Forwarded-For`), leave `NEXA_SECURITY_TRUSTED_PROXIES=` empty, and keep `NEXA_SECURITY_SHARED_BFF_PROXIES=172.28.10.0/24`.
    - FastAPI classifies traffic from `172.28.10.0/24` under aggregate shared-BFF IP limits (`NEXA_RATE_LIMIT_SHARED_BFF_*`) while enforcing strict per-account and per-refresh-family limits.
+
+### 2.5 Self-Hosted Qdrant Security, Secrets & TLS Boundary (`--profile vector`)
+
+When semantic indexing is enabled in production with self-hosted Docker Qdrant:
+
+- **Shared Secret Contract**: Generate a high-entropy `NEXA_QDRANT_API_KEY` (`python3 -c "import secrets; print(secrets.token_urlsafe(48))"`) in `.env.production` (or external secret manager). [docker-compose.prod.yml](../../docker-compose.prod.yml) injects that identical secret into both `qdrant` (`QDRANT__SERVICE__API_KEY`) and `backend` (`NEXA_QDRANT_API_KEY`), and fails Compose startup immediately if `--profile vector` is used without it.
+- **Unauthenticated Startup Prevention**: `backend` (`validate_runtime_security()`) aborts startup in `staging`/`production` unless `NEXA_QDRANT_API_KEY` is non-empty, free of placeholder markers, and passes entropy/length (>= 32 chars) checks, and rejects URLs containing embedded userinfo/query parameters.
+- **Network & TLS Boundary**:
+  - Within single-node Compose (`NEXA_QDRANT_URL=http://qdrant:6333`), `nexa-prod-qdrant` publishes **no** host ports (`6333`/`6334` stay closed to the host and public internet) and attaches exclusively to the `internal: true` `database` Docker bridge (`172.28.20.0/24`). Qdrant internal container TLS is intentionally omitted across that private internal bridge while public browser/client TLS is terminated at the outer reverse proxy boundary.
+  - **Remote Qdrant Rule**: Any non-local Qdrant endpoint (`NEXA_QDRANT_URL` targeting a host outside `{localhost, 127.0.0.1, ::1, qdrant}`) **must** use `https://` in `production`; plain HTTP with an API key outside the private Docker network is rejected at startup.
+- **Least-Privilege Runtime**: `infrastructure/docker/qdrant.Dockerfile` runs Qdrant v1.13.4 as non-root `nexa` (`10001:10001`) with `read_only: true`, `cap_drop: ALL`, `no-new-privileges: true`, writable `tmpfs` only on `/tmp` (`QDRANT_INIT_FILE_PATH=/tmp/.qdrant-initialized`) and `/qdrant/snapshots`, and persistent named volume `nexa_prod_qdrant_data:/qdrant/storage`. If upgrading an older root-owned `nexa_prod_qdrant_data` volume, adjust ownership once (`docker compose -f docker-compose.prod.yml --env-file .env.production --profile vector run --rm --user root qdrant chown -R 10001:10001 /qdrant/storage`).
 
 ---
 
@@ -158,10 +172,11 @@ Start `backend` and `frontend` (`--no-build` reuses the already-built images):
 docker compose -f docker-compose.prod.yml --env-file .env.production up -d --no-build backend frontend
 ```
 
-If using the optional Qdrant vector service (also set `NEXA_QDRANT_URL=http://qdrant:6333` and `NEXA_QDRANT_API_KEY` in `.env.production` before starting `backend`):
+If using the optional Qdrant vector service (also set `NEXA_QDRANT_URL=http://qdrant:6333`, `NEXA_QDRANT_API_KEY`, and `NEXA_EMBEDDING_PROVIDER=gemini` with `NEXA_EMBEDDING_DIMENSIONS=768` in `.env.production` before starting `backend`):
 
 ```bash
-docker compose -f docker-compose.prod.yml --env-file .env.production --profile vector up -d qdrant
+docker compose -f docker-compose.prod.yml --env-file .env.production build qdrant
+docker compose -f docker-compose.prod.yml --env-file .env.production --profile vector up -d --no-build qdrant
 ```
 
 ### Step 6: Post-Deployment Verification
@@ -293,10 +308,11 @@ docker compose -f docker-compose.prod.yml --env-file .env.production logs --tail
 
 | Endpoint | Auth | HTTP Status | Purpose |
 |---|---|---|---|
-| `GET /api/v1/health` | Public | Always `200` | Liveness + component report (`status: "ok" \| "degraded"`, live PostgreSQL probe bounded by `NEXA_DB_HEALTH_CHECK_TIMEOUT_SECONDS`, Qdrant status `"configured_unverified"` or `"not_configured"`). |
+| `GET /api/v1/health/live` | Public | Always `200` | Zero-dependency process liveness probe (`status: "alive"` without DB or Qdrant I/O). |
+| `GET /api/v1/health` | Public | Always `200` | Component health report (`status: "ok" \| "degraded"`, live PostgreSQL probe bounded by `NEXA_DB_HEALTH_CHECK_TIMEOUT_SECONDS`, live Qdrant `/readyz` probe when `NEXA_QDRANT_URL` is configured, else `"not_configured"`). |
 | `GET /api/v1/health/ready` | Public | `200` (`ready`) or `503` (`not_ready`) | Used by `backend` Docker `HEALTHCHECK` (`timeout=5s` urllib probe inside `--timeout=8s`). Returns `503` if PostgreSQL `SELECT 1` fails or times out. |
 | `GET /api/v1/system/modules` | Public | `200` | Inventory of all 19 architectural modules (`active` vs `scaffolded`). |
-| `GET /api/v1/system/diagnostics` | Admin Bearer JWT (`require_admin`) | `200`, `401`, `403`, or `503` | Non-blocking aggregate diagnostics ([diagnostics.py](../../backend/src/nexa_ai/monitoring/diagnostics.py)): lifecycle state, DB probe + SQLAlchemy pool counts (`checked_in`, `checked_out`, `overflow`), `BackgroundTaskManager` counts + sanitized error types, `ActiveTurnGuard` counts, rate-limiter capacity, aggregate `auth_sessions` counts, inference provider metadata, and `OperationalMetricsSnapshot`. |
+| `GET /api/v1/system/diagnostics` | Admin Bearer JWT (`require_admin`) | `200`, `401`, `403`, or `503` | Non-blocking aggregate diagnostics ([diagnostics.py](../../backend/src/nexa_ai/monitoring/diagnostics.py)): lifecycle state, DB probe + SQLAlchemy pool counts (`checked_in`, `checked_out`, `overflow`), `BackgroundTaskManager` counts + sanitized error types, `ActiveTurnGuard` counts, rate-limiter capacity, aggregate `auth_sessions` counts, inference provider metadata, `OperationalMetricsSnapshot` (including `http_latency_p50_ms` / `http_latency_p95_ms`), and deterministic `alerts` (`database_unhealthy`, `lifecycle_degraded`, `background_task_failures`, `semantic_outbox_dead_letter`, `rate_limiter_pressure`, `http_latency_p95_high`). |
 
 *Note:* The `frontend` container `HEALTHCHECK` probes `http://127.0.0.1:3000/` with `AbortSignal.timeout(3000)` (`--timeout=5s`), intentionally decoupled from `backend` and PostgreSQL so a temporary database hiccup does not mark `frontend` unhealthy.
 
@@ -376,16 +392,16 @@ curl -fsS -H "Authorization: Bearer <ADMIN_ACCESS_TOKEN>" \
 
 ### 7.3 Rotating `NEXA_GEMINI_API_KEY` / `NEXA_QDRANT_API_KEY`
 
-1. Update `NEXA_GEMINI_API_KEY` (or `NEXA_QDRANT_API_KEY`) in `.env.production`.
+1. Generate a new high-entropy secret (`python3 -c "import secrets; print(secrets.token_urlsafe(48))"`) and update `NEXA_GEMINI_API_KEY` or `NEXA_QDRANT_API_KEY` in `.env.production` (never log or print the key).
 2. Recreate affected service(s):
 
    ```bash
    docker compose -f docker-compose.prod.yml --env-file .env.production up -d --no-build --force-recreate backend
-   # If rotating Qdrant key as well:
+   # If rotating Qdrant key as well (recreates both qdrant and backend cleanly from the same secret):
    docker compose -f docker-compose.prod.yml --env-file .env.production --profile vector up -d --no-build --force-recreate qdrant backend
    ```
 
-3. Verify healthchecks recover cleanly before revoking the old key at the provider console.
+3. Verify `/api/v1/health` reports Qdrant `healthy` and semantic queries return `semantic_available: true` (a brief window of `401`/`semantic_index_auth_error` occurs only while the two containers swap keys). For zero-window `NEXA_GEMINI_API_KEY` rotation, verify healthchecks recover before revoking the old key at the provider console.
 
 ---
 
@@ -397,9 +413,23 @@ curl -fsS -H "Authorization: Bearer <ADMIN_ACCESS_TOKEN>" \
 - **Unencrypted Dump Warning & Off-Host Encryption Requirement**: `pg_dump -Fc` compresses the archive by default but **does not encrypt** the backup. Dump files contain sensitive `users`, `auth_credentials`, `auth_sessions` HMAC hashes, `conversations`, and `messages` data in recoverable form. Restrict backup directory and file permissions on the host to the intended operator (and authorized administrators on Windows), and **always encrypt the dump archive (for example with `age`, `gpg`, or client-side KMS encryption) before transferring or storing it in off-host storage**. SHA-256 checksums verify **file integrity** only and provide **no confidentiality**.
 - **CRITICAL Windows PowerShell Warning**: Never use PowerShell's `>`, `Out-File`, `Set-Content`, or `Get-Content |` pipelines on custom-format `pg_dump -Fc` files. Windows PowerShell text redirection and pipelines transcode bytes/line-endings as text and **silently corrupt binary PostgreSQL dumps**. On Windows, always execute binary redirection through **`cmd /c "..."`**.
 - **Tested vs. Untested Boundary**:
-  - **Locally tested & verified**: Custom-format `pg_dump -Fc`, SHA-256 verification, `pg_restore --list`, simulated volume loss, full `pg_restore`, post-restore Alembic `current` verification, and backend API authentication + conversation/message retrieval on an isolated Compose stack (`-p nexa-prod-drill`) using Windows `cmd /c` wrappers.
-  - **Not implemented or tested in repository**: Automated cron/systemd backup scheduling, off-host encrypted backup upload, automated retention pruning, and WAL archiving / point-in-time recovery (PITR).
+  - **Implemented & locally tested & verified**: Automated encrypted backup and restore scripts ([`backup_postgres.ps1`](../../infrastructure/scripts/backup_postgres.ps1), [`restore_postgres.ps1`](../../infrastructure/scripts/restore_postgres.ps1), [`backup_qdrant.ps1`](../../infrastructure/scripts/backup_qdrant.ps1), plus Linux bash parity [`backup_postgres.sh`](../../infrastructure/scripts/backup_postgres.sh), [`restore_postgres.sh`](../../infrastructure/scripts/restore_postgres.sh), and [`backup_qdrant.sh`](../../infrastructure/scripts/backup_qdrant.sh) validated with `bash -n`) running AES-256-CBC PBKDF2 (`600,000` iterations) encryption, mandatory `.sha256` + `.enc.sha256` integrity digests, `pg_restore --list` validation, 14-day local retention pruning, simulated total volume loss, full `pg_restore`, post-restore Alembic `current` verification, backend API health, Qdrant snapshot backup/restore, and authoritative PostgreSQL reindex recovery. Linux `.sh` host execution should be verified directly on the target Linux host during initial provisioning.
+  - **External operator tasks (not runnable inside repository)**: Host cron / systemd timer / Windows Task Scheduler registration, off-host encrypted backup upload (`s3`, `rclone`, or external vault), and WAL archiving / point-in-time recovery (PITR).
   - **Host/Volume Loss Warning**: A backup file saved only on the same Docker host does **not** protect against host disk failure, ransomware, or accidental host deletion. Operators must encrypt and copy backups to independent off-host storage.
+
+#### Automated Encrypted Backup Execution
+
+- **Linux (`cron` / systemd timer example):**
+  ```bash
+  # Daily 02:00 UTC encrypted PostgreSQL & Qdrant backup (supply NEXA_BACKUP_ENCRYPTION_KEY via root-only env file)
+  0 2 * * * . /etc/nexa-ai/backup.env && /opt/nexa-ai/infrastructure/scripts/backup_postgres.sh --backup-dir /var/backups/nexa-ai --retention-days 14 && /opt/nexa-ai/infrastructure/scripts/backup_qdrant.sh --network nexa-ai_database --backup-dir /var/backups/nexa-ai/qdrant --retention-days 14
+  ```
+- **Windows (`cmd /c` binary-safe PowerShell wrappers):**
+  ```powershell
+  .\infrastructure\scripts\backup_postgres.ps1 -BackupDir C:\backups\nexa-ai -RetentionDays 14
+  .\infrastructure\scripts\restore_postgres.ps1 -EncryptedDumpPath C:\backups\nexa-ai\nexa_ai_<ts>.dump.enc -RestartBackend
+  .\infrastructure\scripts\backup_qdrant.ps1 -ComposeNetwork <project>_database -BackupDir C:\backups\nexa-ai\qdrant
+  ```
 
 ### 8.2 Creating and Verifying a Custom-Format Backup (`pg_dump -Fc`)
 
@@ -524,6 +554,39 @@ Confirm:
 
    Confirm `/api/v1/health/ready` returns HTTP `200` (`"status":"ready"`). *(Note: if the restored `auth_sessions` were created under a different `NEXA_SECRET_KEY`, existing refresh tokens fail HMAC lookup cleanly and users re-authenticate.)*
 
+### 8.3b Encrypting, Retaining, and Decrypting PostgreSQL Backups
+
+Before copying `.dump` archives off-host, encrypt them with a separately stored passphrase/key (`NEXA_BACKUP_ENCRYPTION_KEY`) and enforce retention on both local staging and off-host storage (preferring AEAD tools such as `age` or `gpg` when available; if using `openssl enc`, record and verify an additional checksum over `${DUMP_FILE}.enc` prior to decryption):
+
+```bash
+# Encrypt custom-format dump with AES-256-CBC + PBKDF2 (600,000 iterations)
+openssl enc -aes-256-cbc -pbkdf2 -iter 600000 -salt \
+  -pass env:NEXA_BACKUP_ENCRYPTION_KEY \
+  -in "$DUMP_FILE" -out "${DUMP_FILE}.enc"
+chmod 600 "${DUMP_FILE}.enc"
+sha256sum "${DUMP_FILE}.enc" > "${DUMP_FILE}.enc.sha256"
+chmod 600 "${DUMP_FILE}.enc.sha256"
+shred -u "$DUMP_FILE" 2>/dev/null || rm -f "$DUMP_FILE"
+
+# Prune encrypted archives and companion checksums older than 14 days (adjust retention window per policy)
+find "$BACKUP_DIR" -maxdepth 1 \( -name 'nexa_ai_*.dump.enc*' -o -name 'nexa_ai_*.dump.sha256' \) -mtime +14 -delete
+
+# Verify ciphertext integrity, decrypt, and verify plaintext dump checksum prior to restore
+sha256sum -c "${DUMP_FILE}.enc.sha256"
+openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 \
+  -pass env:NEXA_BACKUP_ENCRYPTION_KEY \
+  -in "${DUMP_FILE}.enc" -out "$DUMP_FILE"
+sha256sum -c "${DUMP_FILE}.sha256"
+```
+
+### 8.4 Qdrant Vector Index Backup, Recovery & PostgreSQL Authority
+
+- PostgreSQL (`nexa_prod_postgres_data`) is the **sole authoritative store** for knowledge sources, segments, ownership, entities, facts, and rules; Qdrant (`nexa_prod_qdrant_data`) is a derived secondary semantic index.
+- **Snapshot or persistent-volume backup (fast recovery without re-embedding)**:
+  - *Per-collection REST snapshot* (authenticated with `-H "api-key: ${NEXA_QDRANT_API_KEY}"` inside the private `database` network): `POST /collections/<collection_name>/snapshots` writes a point-in-time snapshot into `/qdrant/snapshots` (note: `docker-compose.prod.yml` mounts `/qdrant/snapshots` as a `64m` `tmpfs`, so increase `tmpfs` size before using REST snapshots once collections approach 64 MiB), downloadable over the private network (`GET /collections/<collection_name>/snapshots/<snapshot_name>`), encrypted at rest, and retained under the same 14-day schedule. Restore a downloaded `.snapshot` archive into a matching collection name (`<prefix>_<model>_<dims>d`) using `POST /collections/<collection_name>/snapshots/upload` (multipart form `snapshot=@...`), or `PUT /collections/<collection_name>/snapshots/recover` when recovering from a `location` URI, and verify vector dimensionality (`size == 768` for `gemini-embedding-001`) matches PostgreSQL segments.
+  - *Persistent-volume backup*: Briefly stop `qdrant` (`docker compose -f docker-compose.prod.yml --env-file .env.production --profile vector stop qdrant`), archive/encrypt `nexa_prod_qdrant_data`, then restart `qdrant` (`up -d --no-build qdrant`).
+- **Authoritative rebuild after Qdrant loss**: Even if `nexa_prod_qdrant_data` and snapshots are completely lost, start a clean `qdrant` volume and enqueue full reindexing from PostgreSQL via the admin endpoint (`POST /api/v1/knowledge/system/semantic/reindex` with JSON body `{}`, iterating `after_id` cursor while `has_more == true` when more than `max_sources` — default `500`, max `5000` — sources exist) so all active user/system segments re-embed via `gemini-embedding-001` (768d) and sync cleanly through `knowledge_semantic_outbox`.
+
 ---
 
 ## 9. Disaster Recovery
@@ -531,7 +594,7 @@ Confirm:
 ### 9.1 Undefined Targets & Verification Status
 
 - **RPO / RTO Status**: Formal **Recovery Point Objective (RPO)** and **Recovery Time Objective (RTO)** targets are **not yet defined** by infrastructure policy and depend on operator backup cadence (not automated in this repository).
-- **Testing Status**: Recovery from simulated local volume deletion (`docker compose ... down -v` followed by fresh `postgres` + `pg_restore` + `backend` API verification) **was tested locally** on an isolated drill stack (`-p nexa-prod-drill`). Full bare-metal/cloud host loss recovery — including external TLS proxy provisioning, DNS cutover, off-host secret retrieval, and off-host encrypted backup download — **cannot be tested locally** and remains **unverified in a live production environment**.
+- **Testing Status**: Recovery from simulated local volume deletion (`docker compose ... down -v` followed by fresh `postgres` + encrypted `pg_dump`/`pg_restore` + `backend` API verification), Qdrant REST snapshot recovery, and Qdrant volume rebuild from PostgreSQL reindexing **were all tested locally** on isolated production Compose stacks (`-p nexa-release-ops`). Full bare-metal/cloud host-loss recovery — including public DNS cutover, CA-signed TLS certificate provisioning, off-host secret retrieval, and off-host encrypted backup retrieval — **cannot be tested locally** and remains **unverified against external hosting infrastructure**.
 
 ### 9.2 Full Host or Volume Loss Recovery Sequence
 
@@ -562,4 +625,8 @@ Confirm:
 | Next.js BFF `504` (`upstream_timeout`) or Stage-B mid-stream error | **Stage A (pre-headers -> HTTP `504` `upstream_timeout`)**: backend failed to send headers before `NEXA_PROXY_UPSTREAM_CONNECT_TIMEOUT_MS` (`15s`), `NEXA_PROXY_API_TIMEOUT_MS` (`30s`), or `NEXA_PROXY_TURN_TIMEOUT_MS` (`125s`). **Stage B (post-headers -> aborted stream)**: non-SSE response body stalled past remaining deadline. | Stage B logs JSON `event: "proxy_response_body_timeout"` on `frontend`; correlate `request_id` (`X-Request-ID`) with `backend` logs. | For slow non-streaming turns, check Gemini latency or tune `NEXA_PROXY_TURN_TIMEOUT_MS` / `NEXA_INFERENCE_TIMEOUT_SECONDS`; prefer SSE `/turns/stream` for long generations. |
 | `OSError 30` / `EROFS: read-only file system` | Process attempted to write outside mounted `tmpfs` or named data volumes. | Check failing path in container logs. | Write ephemeral runtime data only to `/tmp` (or `/app/.next/cache` on `frontend`). Do not remove `read_only: true` broadly. |
 | `Database disposal deferred...` (`CRITICAL`) during shutdown | An active DB session, hung health-probe thread, unresponsive background task, or persisting Phase 3 turn did not settle within shutdown waiting budget. | Inspect trailing `nexa-prod-backend` logs (`active_sessions`, `active_probes`, `checked_out`, `unresponsive_tasks`, `unfinished_persisting_turns`). | Investigate blocking PG queries or hung async hooks; verify `NEXA_DB_STATEMENT_TIMEOUT_MS` and `stop_grace_period: 75s` are set appropriately. |
-| `qdrant` shows `configured_unverified` in `/api/v1/health` | Expected behavior: [health.py](../../backend/src/nexa_ai/monitoring/health.py) does not yet perform a live Qdrant HTTP probe when `NEXA_QDRANT_URL` is configured. | Run `docker compose -f docker-compose.prod.yml --env-file .env.production --profile vector ps qdrant`. | Rely on `qdrant` container Docker healthcheck (`/readyz`) until live Qdrant backend probing is added in a future phase. |
+| `qdrant` shows `unhealthy` or `configured_unverified` in `/api/v1/health` | When `NEXA_QDRANT_URL` is configured, [health.py](../../backend/src/nexa_ai/monitoring/health.py) probes `/readyz` live (reporting `healthy` or `unhealthy`). `configured_unverified` appears only if no live Qdrant client is attached; check Qdrant connectivity and `NEXA_QDRANT_API_KEY`. Use `/api/v1/health/live` for zero-dependency process liveness and `/api/v1/health/ready` for PostgreSQL readiness. | Run `docker compose -f docker-compose.prod.yml --env-file .env.production --profile vector ps qdrant` and inspect `/api/v1/health`. | Confirm `qdrant` is healthy, `NEXA_QDRANT_URL` points to `http://qdrant:6333` (or HTTPS remotely), and `NEXA_QDRANT_API_KEY` matches `QDRANT__SERVICE__API_KEY`. |
+| Semantic search degrades (`semantic_available: false`) or outbox jobs dead-letter with `semantic_index_auth_error` | `NEXA_QDRANT_API_KEY` in `backend` does not match `QDRANT__SERVICE__API_KEY` on `nexa-prod-qdrant` (`401`/`403`), or Qdrant is unreachable. (`/readyz` remains unauthenticated so `/health` still reports Qdrant reachable while collection calls fail auth.) | Inspect `backend` logs (`error_code: "semantic_index_auth_error"`) and check admin diagnostics; never print keys. | Align `NEXA_QDRANT_API_KEY` in `.env.production`, run `--profile vector up -d --no-build --force-recreate qdrant backend`, and re-enqueue failed sources via `/api/v1/knowledge/system/semantic/reindex`. |
+| `qdrant` exits on startup with `/qdrant/storage` `Permission denied` | Existing `nexa_prod_qdrant_data` volume was created under UID `0` before non-root UID `10001` (`nexa`) hardening. | Inspect `docker compose ... --profile vector logs qdrant`. | Chown the volume once (`docker compose -f docker-compose.prod.yml --env-file .env.production --profile vector run --rm --user root qdrant chown -R 10001:10001 /qdrant/storage`) and restart `qdrant`. |
+| `401 Unauthorized` on API calls or refresh rejected | Access token (`900s` default) expired cleanly, refresh session rotated/expired/revoked, or `NEXA_SECRET_KEY` changed. | Inspect `nexa_ai.security.audit` logs (`audit_action`, `audit_reason`) and verify client calls `POST /api/v1/auth/refresh` with valid CSRF header + cookie. | Client BFF/browser triggers single-flight refresh automatically; if refresh session is revoked/expired, sign in again via `/login`. |
+| Semantic outbox jobs stuck or `dead_letter` | Transient Gemini/Qdrant outage exhausted retries (`max_attempts`), or non-retryable auth/config error occurred. | Inspect `knowledge_semantic_outbox` counts in `/api/v1/system/diagnostics` or PostgreSQL and container logs (`last_error_code`). | Fix underlying Qdrant/Gemini credentials or connectivity, restart `backend` if worker loop was interrupted, and run paginated `POST /api/v1/knowledge/system/semantic/reindex`. |

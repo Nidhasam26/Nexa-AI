@@ -247,35 +247,42 @@ class AuthService:
                 self._password_service.verify_dummy(password)
                 return None, None, None, False, 0, 0, "invalid_credentials", None
 
+            # Step 1: Lookup user + credential hash in a brief read transaction so we
+            # never hold a DB pool connection checked out during CPU/RAM-heavy Argon2id.
+            candidate_user_id: uuid.UUID | None = None
+            stored_hash: str | None = None
+            with create_unit_of_work(self._db_manager) as read_uow:
+                user = UserRepository(read_uow.session).get_by_active_email(normalized_email)
+                if user is not None:
+                    cred = AuthCredentialRepository(read_uow.session).get_by_user_id(user.id)
+                    if cred is not None:
+                        candidate_user_id = user.id
+                        stored_hash = cred.password_hash
+
+            if candidate_user_id is None or stored_hash is None:
+                self._password_service.verify_dummy(password)
+                return None, None, None, False, 0, 0, "invalid_credentials", None
+
+            # Step 2: Execute Argon2id verification cleanly outside any DB transaction.
+            if not self._password_service.verify_password(password, stored_hash):
+                return None, None, None, False, 0, 0, "invalid_credentials", None
+
+            # Step 3: Acquire canonical row lock (`users` -> `auth_sessions`) and issue session.
             with create_unit_of_work(self._db_manager) as uow:
                 user_repo = UserRepository(uow.session)
                 cred_repo = AuthCredentialRepository(uow.session)
 
-                user = user_repo.get_by_active_email(normalized_email)
-                credential = (
-                    cred_repo.get_by_user_id(user.id) if user is not None else None
-                )
-
-                if user is None or credential is None:
-                    self._password_service.verify_dummy(password)
-                    return None, None, None, False, 0, 0, "invalid_credentials", None
-
-                if not self._password_service.verify_password(
-                    password,
-                    credential.password_hash,
-                ):
-                    return None, None, None, False, 0, 0, "invalid_credentials", None
-
-                # Lock the owning user row AFTER password verification (canonical lock
-                # order: `users` -> `auth_sessions`) so concurrent logins, refreshes,
-                # revocations, and session-cap enforcement never deadlock.
-                locked_user = user_repo.get_by_id_for_update(user.id)
+                locked_user = user_repo.get_by_id_for_update(candidate_user_id)
                 if locked_user is None or locked_user.status == "deleted":
                     return None, None, None, False, 0, 0, "invalid_credentials", None
 
                 # Only reveal suspension after credentials have been verified.
                 if locked_user.status != "active":
                     return None, None, None, False, 0, 0, "account_suspended", locked_user.id
+
+                credential = cred_repo.get_by_user_id(locked_user.id)
+                if credential is None:
+                    return None, None, None, False, 0, 0, "invalid_credentials", None
 
                 now = utc_now()
                 rehashed = False

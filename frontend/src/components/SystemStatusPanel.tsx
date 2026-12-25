@@ -28,6 +28,13 @@ export function SystemStatusPanel() {
       setState({ kind: "connected", health, modules });
     } catch (error) {
       if (error instanceof ApiHttpError) {
+        if (
+          error.code === "upstream_unavailable" ||
+          error.code === "upstream_timeout"
+        ) {
+          setState({ kind: "offline", reason: error.message });
+          return;
+        }
         setState({
           kind: "api_error",
           status: error.status,
@@ -37,8 +44,15 @@ export function SystemStatusPanel() {
         });
         return;
       }
-      const message =
-        error instanceof Error ? error.message : "Unable to reach backend API.";
+      const isTimeout =
+        error instanceof Error &&
+        (error.name === "AbortError" ||
+          error.message.toLowerCase().includes("abort"));
+      const message = isTimeout
+        ? "Health check timed out while waiting for backend/database readiness probes."
+        : error instanceof Error
+          ? error.message
+          : "Unable to reach backend API.";
       setState({ kind: "offline", reason: message });
     }
   }, []);
@@ -49,14 +63,14 @@ export function SystemStatusPanel() {
 
   return (
     <section className="space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-slate-800 bg-slate-900/70 p-5">
+      <div className="nexa-panel flex flex-wrap items-center justify-between gap-4 p-5">
         <div>
-          <h2 className="text-lg font-semibold text-slate-100">
+          <h2 className="text-lg font-semibold text-white">
             Backend Connectivity
           </h2>
           <p className="text-sm text-slate-400">
             API Endpoint:{" "}
-            <code className="rounded bg-slate-800 px-1.5 py-0.5 text-slate-200">
+            <code className="rounded bg-[#070c1b] px-1.5 py-0.5 text-cyan-200">
               {getApiDisplayEndpoint()}
             </code>
           </p>
@@ -64,7 +78,7 @@ export function SystemStatusPanel() {
         <button
           type="button"
           onClick={() => void loadStatus()}
-          className="rounded-lg border border-slate-700 bg-slate-800 px-4 py-2 text-sm font-medium text-slate-100 transition hover:bg-slate-700"
+          className="nexa-btn-secondary px-4 py-2 text-sm"
         >
           Refresh Status
         </button>
@@ -98,15 +112,17 @@ export function SystemStatusPanel() {
       {state.kind === "offline" && (
         <div className="rounded-xl border border-amber-500/30 bg-amber-950/20 p-6">
           <p className="font-medium text-amber-300">
-            Backend API is currently unreachable
+            {state.reason.toLowerCase().includes("timed out")
+              ? "Backend health check timed out"
+              : "Backend API is currently unreachable"}
           </p>
           <p className="mt-1 text-sm text-amber-200/80">{state.reason}</p>
           <p className="mt-3 text-xs text-slate-400">
             Start the FastAPI backend locally with{" "}
             <code className="rounded bg-slate-900 px-1.5 py-0.5 text-slate-200">
-              uvicorn nexa_ai.main:app --reload
+              backend\.venv\Scripts\python.exe -m uvicorn nexa_ai.main:app --app-dir backend/src --host 127.0.0.1 --port 8000
             </code>{" "}
-            from the backend virtual environment, then click Refresh Status.
+            from the repository root, then click Refresh Status.
           </p>
         </div>
       )}
@@ -143,22 +159,22 @@ export function SystemStatusPanel() {
                 {state.health.service} v{state.health.version} ({state.health.environment})
               </p>
             </div>
-            <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-5">
+            <div className="nexa-panel p-5">
               <p className="text-xs uppercase tracking-wide text-slate-400">
                 Active Foundation Modules
               </p>
-              <p className="mt-1 text-2xl font-semibold text-slate-100">
+              <p className="nexa-tabular mt-1 text-2xl font-semibold text-white">
                 {state.modules.active_modules} / {state.modules.total_modules}
               </p>
               <p className="mt-1 text-xs text-slate-400">
                 {state.modules.scaffolded_modules} scaffolded for upcoming phases
               </p>
             </div>
-            <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-5">
+            <div className="nexa-panel p-5">
               <p className="text-xs uppercase tracking-wide text-slate-400">
                 Uptime
               </p>
-              <p className="mt-1 text-2xl font-semibold text-slate-100">
+              <p className="nexa-tabular mt-1 text-2xl font-semibold text-white">
                 {state.health.uptime_seconds.toFixed(1)}s
               </p>
               <p className="mt-1 text-xs text-slate-400">
@@ -167,7 +183,7 @@ export function SystemStatusPanel() {
             </div>
           </div>
 
-          <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-5">
+          <div className="nexa-panel p-5">
             <h3 className="text-base font-semibold text-slate-100">
               Backing Services
             </h3>
@@ -206,15 +222,15 @@ export function SystemStatusPanel() {
             </div>
           </div>
 
-          <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-5">
-            <h3 className="text-base font-semibold text-slate-100">
+          <div className="nexa-panel p-5">
+            <h3 className="text-base font-semibold text-white">
               Architectural Modules ({state.modules.total_modules})
             </h3>
             <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
               {state.modules.modules.map((mod) => (
                 <div
                   key={mod.name}
-                  className="rounded-lg border border-slate-800 bg-slate-950/60 p-3.5"
+                  className="nexa-inset p-3.5"
                 >
                   <div className="flex items-center justify-between gap-2">
                     <span className="font-mono text-sm font-medium text-slate-100">

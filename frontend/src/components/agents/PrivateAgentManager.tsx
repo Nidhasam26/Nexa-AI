@@ -10,6 +10,12 @@ import {
   updatePrivateAgent,
 } from "@/lib/agentApi";
 import { ApiHttpError } from "@/lib/api";
+import {
+  buildAgentMetadataWithAutoKnowledgeTools,
+  buildAgentMetadataWithKnowledgeGrounding,
+  readAgentAutoKnowledgeToolsEnabled,
+  readAgentKnowledgeGroundingEnabled,
+} from "@/lib/groundingMetadata";
 import type {
   AgentResponse,
   CreatePrivateAgentRequest,
@@ -21,8 +27,9 @@ const PRIVATE_AGENT_PAGE_SIZE = 50;
 
 interface PrivateAgentManagerProps {
   open: boolean;
-  onClose: () => void;
-  onAgentsChanged: () => Promise<void> | void;
+  inline?: boolean;
+  onClose?: () => void;
+  onAgentsChanged?: () => Promise<void> | void;
 }
 
 interface AgentFormState {
@@ -34,6 +41,8 @@ interface AgentFormState {
   max_output_tokens: string;
   top_p: string;
   status: ListableAgentStatus;
+  knowledge_grounding_enabled: boolean;
+  auto_knowledge_tools_enabled: boolean;
 }
 
 const EMPTY_FORM: AgentFormState = {
@@ -45,6 +54,8 @@ const EMPTY_FORM: AgentFormState = {
   max_output_tokens: "",
   top_p: "",
   status: "active",
+  knowledge_grounding_enabled: false,
+  auto_knowledge_tools_enabled: false,
 };
 
 function formFromAgent(agent: AgentResponse): AgentFormState {
@@ -58,6 +69,12 @@ function formFromAgent(agent: AgentResponse): AgentFormState {
       agent.max_output_tokens !== null ? String(agent.max_output_tokens) : "",
     top_p: agent.top_p !== null ? String(agent.top_p) : "",
     status: agent.status === "disabled" ? "disabled" : "active",
+    knowledge_grounding_enabled: readAgentKnowledgeGroundingEnabled(
+      agent.metadata
+    ),
+    auto_knowledge_tools_enabled: readAgentAutoKnowledgeToolsEnabled(
+      agent.metadata
+    ),
   };
 }
 
@@ -105,6 +122,7 @@ function parseOptionalInt(
 
 export function PrivateAgentManager({
   open,
+  inline = false,
   onClose,
   onAgentsChanged,
 }: PrivateAgentManagerProps) {
@@ -181,10 +199,12 @@ export function PrivateAgentManager({
       loadAbortRef.current?.abort();
       return;
     }
-    previousFocusRef.current =
-      document.activeElement instanceof HTMLElement
-        ? document.activeElement
-        : null;
+    if (!inline) {
+      previousFocusRef.current =
+        document.activeElement instanceof HTMLElement
+          ? document.activeElement
+          : null;
+    }
     setMode("list");
     setEditingAgent(null);
     setForm(EMPTY_FORM);
@@ -194,26 +214,32 @@ export function PrivateAgentManager({
     setActionMessage(null);
     void loadPrivateAgents(false, 0);
 
-    const focusTimer = setTimeout(() => {
-      closeButtonRef.current?.focus();
-    }, 0);
+    const focusTimer = !inline
+      ? setTimeout(() => {
+          closeButtonRef.current?.focus();
+        }, 0)
+      : undefined;
 
     return () => {
-      clearTimeout(focusTimer);
+      if (focusTimer !== undefined) {
+        clearTimeout(focusTimer);
+      }
       loadSeqRef.current += 1;
       loadAbortRef.current?.abort();
-      previousFocusRef.current?.focus();
+      if (!inline) {
+        previousFocusRef.current?.focus();
+      }
     };
-  }, [open, loadPrivateAgents]);
+  }, [open, inline, loadPrivateAgents]);
 
   useEffect(() => {
-    if (!open) {
+    if (!open || inline) {
       return;
     }
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         event.preventDefault();
-        onClose();
+        onClose?.();
         return;
       }
       if (event.key === "Tab" && dialogRef.current) {
@@ -238,7 +264,7 @@ export function PrivateAgentManager({
     return () => {
       document.removeEventListener("keydown", handleKeyDown);
     };
-  }, [open, onClose]);
+  }, [open, inline, onClose]);
 
   if (!open) {
     return null;
@@ -254,6 +280,10 @@ export function PrivateAgentManager({
   };
 
   const startEdit = (agent: AgentResponse) => {
+    if (agent.scope !== "user") {
+      setListError("System agents cannot be modified from private-agent controls.");
+      return;
+    }
     setMode("edit");
     setEditingAgent(agent);
     setForm(formFromAgent(agent));
@@ -317,6 +347,19 @@ export function PrivateAgentManager({
     setSubmitting(true);
     try {
       if (mode === "create") {
+        let nextMetadata: Record<string, unknown> | undefined;
+        if (form.knowledge_grounding_enabled) {
+          nextMetadata = buildAgentMetadataWithKnowledgeGrounding(
+            nextMetadata ?? null,
+            true
+          );
+        }
+        if (form.auto_knowledge_tools_enabled) {
+          nextMetadata = buildAgentMetadataWithAutoKnowledgeTools(
+            nextMetadata ?? null,
+            true
+          );
+        }
         const payload: CreatePrivateAgentRequest = {
           slug: form.slug.trim(),
           name: form.name.trim(),
@@ -325,13 +368,42 @@ export function PrivateAgentManager({
           temperature: parsedTemp.value,
           max_output_tokens: parsedMaxTokens.value,
           top_p: parsedTopP.value,
+          ...(nextMetadata ? { metadata: nextMetadata } : {}),
         };
         const created = await createPrivateAgent(payload);
         await loadPrivateAgents(false, 0);
-        await onAgentsChanged();
+        await onAgentsChanged?.();
         setMode("list");
         setActionMessage(`Created private agent "${created.name}".`);
       } else if (mode === "edit" && editingAgent) {
+        if (editingAgent.scope !== "user") {
+          setFormError(
+            "System agents cannot be modified from private-agent controls."
+          );
+          return;
+        }
+        const priorKnowledgeEnabled = readAgentKnowledgeGroundingEnabled(
+          editingAgent.metadata
+        );
+        const priorToolsEnabled = readAgentAutoKnowledgeToolsEnabled(
+          editingAgent.metadata
+        );
+        let nextMetadata = editingAgent.metadata;
+        let metadataChanged = false;
+        if (form.knowledge_grounding_enabled !== priorKnowledgeEnabled) {
+          nextMetadata = buildAgentMetadataWithKnowledgeGrounding(
+            nextMetadata,
+            form.knowledge_grounding_enabled
+          );
+          metadataChanged = true;
+        }
+        if (form.auto_knowledge_tools_enabled !== priorToolsEnabled) {
+          nextMetadata = buildAgentMetadataWithAutoKnowledgeTools(
+            nextMetadata,
+            form.auto_knowledge_tools_enabled
+          );
+          metadataChanged = true;
+        }
         const payload: UpdatePrivateAgentRequest = {
           expected_version: editingAgent.version,
           name: form.name.trim(),
@@ -341,10 +413,11 @@ export function PrivateAgentManager({
           max_output_tokens: parsedMaxTokens.value,
           top_p: parsedTopP.value,
           status: form.status,
+          ...(metadataChanged ? { metadata: nextMetadata } : {}),
         };
         const updated = await updatePrivateAgent(editingAgent.id, payload);
         await loadPrivateAgents(false, 0);
-        await onAgentsChanged();
+        await onAgentsChanged?.();
         setMode("list");
         setEditingAgent(null);
         setActionMessage(
@@ -382,7 +455,7 @@ export function PrivateAgentManager({
         status: nextStatus,
       });
       await loadPrivateAgents(false, 0);
-      await onAgentsChanged();
+      await onAgentsChanged?.();
       setActionMessage(
         `${updated.name} is now ${updated.status} (v${updated.version}).`
       );
@@ -413,7 +486,7 @@ export function PrivateAgentManager({
       await deletePrivateAgent(agent.id);
       setConfirmDeleteId(null);
       await loadPrivateAgents(false, 0);
-      await onAgentsChanged();
+      await onAgentsChanged?.();
       setActionMessage(`Deleted private agent "${agent.name}".`);
     } catch (error) {
       setListError(
@@ -424,45 +497,38 @@ export function PrivateAgentManager({
     }
   };
 
-  return (
+  const panelContent = (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="private-agent-manager-title"
-      data-testid="private-agent-manager-dialog"
+      ref={dialogRef}
+      className={
+        inline
+          ? "flex w-full flex-col overflow-hidden rounded-2xl border border-slate-800 bg-slate-900/70"
+          : "relative z-10 flex max-h-[90vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-slate-800 bg-slate-950 shadow-2xl shadow-black/70"
+      }
     >
-      <div
-        className="fixed inset-0 bg-black/75 backdrop-blur-xs"
-        onClick={onClose}
-      />
-
-      <div
-        ref={dialogRef}
-        className="relative z-10 flex max-h-[90vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-slate-800 bg-slate-950 shadow-2xl shadow-black/70"
-      >
-        <div className="flex items-center justify-between gap-3 border-b border-slate-800 px-5 py-4">
-          <div>
-            <h2
-              id="private-agent-manager-title"
-              className="text-base font-semibold text-white"
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 px-5 py-4">
+        <div>
+          <h2
+            id="private-agent-manager-title"
+            className="text-base font-semibold text-white"
+          >
+            My Private Agents
+          </h2>
+          <p className="mt-0.5 text-xs text-slate-400">
+            Create and manage your personal AI agent configurations.
+          </p>
+        </div>
+        <div className="flex items-center gap-2">
+          {mode === "list" && (
+            <button
+              type="button"
+              onClick={startCreate}
+              className="rounded-lg bg-sky-500 px-3 py-1.5 text-xs font-semibold text-slate-950 transition hover:bg-sky-400"
             >
-              My Private Agents
-            </h2>
-            <p className="mt-0.5 text-xs text-slate-400">
-              Create and manage your personal AI agent configurations.
-            </p>
-          </div>
-          <div className="flex items-center gap-2">
-            {mode === "list" && (
-              <button
-                type="button"
-                onClick={startCreate}
-                className="rounded-lg bg-sky-500 px-3 py-1.5 text-xs font-semibold text-slate-950 transition hover:bg-sky-400"
-              >
-                New Private Agent
-              </button>
-            )}
+              New Private Agent
+            </button>
+          )}
+          {!inline && (
             <button
               ref={closeButtonRef}
               type="button"
@@ -472,10 +538,11 @@ export function PrivateAgentManager({
             >
               Close
             </button>
-          </div>
+          )}
         </div>
+      </div>
 
-        <div className="nexa-scroll flex-1 overflow-y-auto p-5">
+      <div className={inline ? "p-5" : "nexa-scroll flex-1 overflow-y-auto p-5"}>
           {actionMessage && (
             <div
               role="status"
@@ -550,7 +617,7 @@ export function PrivateAgentManager({
                                 <span className="truncate text-sm font-semibold text-white">
                                   {agent.name}
                                 </span>
-                                <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[11px] text-slate-300">
+                                <span className="break-all rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[11px] text-slate-300">
                                   {agent.slug}
                                 </span>
                                 <span
@@ -562,6 +629,26 @@ export function PrivateAgentManager({
                                 >
                                   {agent.status}
                                 </span>
+                                {readAgentKnowledgeGroundingEnabled(
+                                  agent.metadata
+                                ) && (
+                                  <span
+                                    data-testid={`private-agent-grounded-badge-${agent.slug}`}
+                                    className="rounded-full border border-sky-500/35 bg-sky-500/15 px-2 py-0.5 text-[10px] font-medium text-sky-300"
+                                  >
+                                    Knowledge grounded
+                                  </span>
+                                )}
+                                {readAgentAutoKnowledgeToolsEnabled(
+                                  agent.metadata
+                                ) && (
+                                  <span
+                                    data-testid={`private-agent-tools-badge-${agent.slug}`}
+                                    className="rounded-full border border-indigo-500/35 bg-indigo-500/15 px-2 py-0.5 text-[10px] font-medium text-indigo-300"
+                                  >
+                                    Knowledge tools
+                                  </span>
+                                )}
                                 <span className="font-mono text-[11px] text-slate-500">
                                   v{agent.version}
                                 </span>
@@ -571,6 +658,24 @@ export function PrivateAgentManager({
                                   {agent.description}
                                 </p>
                               )}
+                              <p className="mt-1.5 text-[11px] text-slate-500">
+                                {readAgentKnowledgeGroundingEnabled(
+                                  agent.metadata
+                                ) &&
+                                readAgentAutoKnowledgeToolsEnabled(
+                                  agent.metadata
+                                )
+                                  ? "Searches stored facts, applies deterministic rules, and runs read-only knowledge tools."
+                                  : readAgentKnowledgeGroundingEnabled(
+                                        agent.metadata
+                                      )
+                                    ? "Searches your knowledge base, evaluates rules, and cites supporting evidence."
+                                    : readAgentAutoKnowledgeToolsEnabled(
+                                          agent.metadata
+                                        )
+                                      ? "Follows custom instructions and runs authorized read-only knowledge tools."
+                                      : "Responds from custom instructions without searching your private knowledge base."}
+                              </p>
                             </div>
 
                             {isConfirmingDelete ? (
@@ -670,6 +775,79 @@ export function PrivateAgentManager({
                 </button>
               </div>
 
+              {mode === "create" && (
+                <div className="rounded-xl border border-slate-800/90 bg-slate-900/50 p-3">
+                  <p className="text-[11px] font-medium text-slate-300">
+                    Quick-start templates (optional):
+                  </p>
+                  <div className="mt-2 flex flex-wrap gap-1.5">
+                    <button
+                      type="button"
+                      disabled={submitting}
+                      data-testid="agent-preset-knowledge-analyst"
+                      onClick={() =>
+                        setForm((prev) => ({
+                          ...prev,
+                          slug: "knowledge-analyst",
+                          name: "Knowledge Analyst",
+                          description:
+                            "Answers questions from your stored knowledge using rules and read-only lookup tools.",
+                          system_instructions:
+                            "Answer accurately using verified facts, applied rules, and supporting evidence. State clearly when stored knowledge is insufficient.",
+                          knowledge_grounding_enabled: true,
+                          auto_knowledge_tools_enabled: true,
+                        }))
+                      }
+                      className="rounded-lg border border-sky-500/35 bg-sky-500/10 px-2.5 py-1 text-[11px] font-medium text-sky-200 transition hover:bg-sky-500/20 disabled:opacity-50"
+                    >
+                      Knowledge Analyst (Recommended)
+                    </button>
+                    <button
+                      type="button"
+                      disabled={submitting}
+                      data-testid="agent-preset-policy-advisor"
+                      onClick={() =>
+                        setForm((prev) => ({
+                          ...prev,
+                          slug: "policy-advisor",
+                          name: "Policy Advisor",
+                          description:
+                            "Checks stored facts against your deterministic rules and highlights flagged outcomes.",
+                          system_instructions:
+                            "Evaluate facts strictly against active rules, call out flagged conditions and conflicts clearly, and stay grounded in evidence.",
+                          knowledge_grounding_enabled: true,
+                          auto_knowledge_tools_enabled: false,
+                        }))
+                      }
+                      className="rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-medium text-emerald-200 transition hover:bg-emerald-500/20 disabled:opacity-50"
+                    >
+                      Rule & Policy Advisor
+                    </button>
+                    <button
+                      type="button"
+                      disabled={submitting}
+                      data-testid="agent-preset-general-helper"
+                      onClick={() =>
+                        setForm((prev) => ({
+                          ...prev,
+                          slug: "general-helper",
+                          name: "General Helper",
+                          description:
+                            "Conversational assistant for general writing and brainstorming without private knowledge lookup.",
+                          system_instructions:
+                            "Be concise, structured, and clear.",
+                          knowledge_grounding_enabled: false,
+                          auto_knowledge_tools_enabled: false,
+                        }))
+                      }
+                      className="rounded-lg border border-slate-700 bg-slate-800/70 px-2.5 py-1 text-[11px] font-medium text-slate-300 transition hover:bg-slate-800 disabled:opacity-50"
+                    >
+                      General Helper
+                    </button>
+                  </div>
+                </div>
+              )}
+
               {formError && (
                 <div
                   role="alert"
@@ -712,6 +890,9 @@ export function PrivateAgentManager({
                     placeholder="e.g. code-helper"
                     className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 font-mono text-xs text-white placeholder:text-slate-500 focus:border-sky-500 focus:outline-none disabled:opacity-60"
                   />
+                  <p className="mt-1 text-[10px] text-slate-500">
+                    Short lowercase ID (letters, numbers, hyphens).
+                  </p>
                 </div>
 
                 <div>
@@ -859,6 +1040,66 @@ export function PrivateAgentManager({
                 </div>
               </div>
 
+              <div className="space-y-3 rounded-xl border border-slate-800 bg-slate-900/60 p-3">
+                <div className="flex items-start gap-2.5">
+                  <input
+                    id="agent-form-knowledge-grounding"
+                    data-testid="agent-knowledge-grounding-checkbox"
+                    type="checkbox"
+                    disabled={submitting}
+                    checked={form.knowledge_grounding_enabled}
+                    onChange={(event) =>
+                      setForm((prev) => ({
+                        ...prev,
+                        knowledge_grounding_enabled: event.target.checked,
+                      }))
+                    }
+                    className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-600 bg-slate-950 text-sky-500 focus:ring-2 focus:ring-sky-400/70 focus:ring-offset-0 disabled:opacity-60"
+                  />
+                  <div className="min-w-0">
+                    <label
+                      htmlFor="agent-form-knowledge-grounding"
+                      className="block cursor-pointer text-xs font-medium text-slate-200"
+                    >
+                      Enable Knowledge Grounding
+                    </label>
+                    <p className="mt-0.5 text-[11px] leading-relaxed text-slate-400">
+                      Automatically searches your saved facts and evaluates your
+                      knowledge rules before replying. Off by default.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex items-start gap-2.5 border-t border-slate-800/80 pt-3">
+                  <input
+                    id="agent-form-auto-knowledge-tools"
+                    data-testid="agent-auto-knowledge-tools-checkbox"
+                    type="checkbox"
+                    disabled={submitting}
+                    checked={form.auto_knowledge_tools_enabled}
+                    onChange={(event) =>
+                      setForm((prev) => ({
+                        ...prev,
+                        auto_knowledge_tools_enabled: event.target.checked,
+                      }))
+                    }
+                    className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-600 bg-slate-950 text-indigo-500 focus:ring-2 focus:ring-indigo-400/70 focus:ring-offset-0 disabled:opacity-60"
+                  />
+                  <div className="min-w-0">
+                    <label
+                      htmlFor="agent-form-auto-knowledge-tools"
+                      className="block cursor-pointer text-xs font-medium text-slate-200"
+                    >
+                      Enable Read-Only Knowledge Tools
+                    </label>
+                    <p className="mt-0.5 text-[11px] leading-relaxed text-slate-400">
+                      Lets this agent safely look up entities and run rule
+                      checks alongside your conversation without modifying data.
+                    </p>
+                  </div>
+                </div>
+              </div>
+
               {mode === "edit" && (
                 <div>
                   <label
@@ -920,6 +1161,32 @@ export function PrivateAgentManager({
           )}
         </div>
       </div>
+  );
+
+  if (inline) {
+    return (
+      <section
+        aria-labelledby="private-agent-manager-title"
+        data-testid="private-agent-manager-inline"
+      >
+        {panelContent}
+      </section>
+    );
+  }
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center p-4"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="private-agent-manager-title"
+      data-testid="private-agent-manager-dialog"
+    >
+      <div
+        className="fixed inset-0 bg-black/75 backdrop-blur-xs"
+        onClick={onClose}
+      />
+      {panelContent}
     </div>
   );
 }

@@ -43,19 +43,26 @@ from nexa_ai.core.logging import (
     configure_logging,
 )
 from nexa_ai.core.unit_of_work import create_unit_of_work
+from nexa_ai.execution import ToolExecutionEngine, create_full_tool_execution_engine
 from nexa_ai.inference import create_inference_provider
 from nexa_ai.intelligence import ActiveTurnGuard
 from nexa_ai.knowledge import (
+    KnowledgeGraphService,
+    KnowledgeInferenceService,
+    KnowledgeService,
     SemanticIndexWorker,
+    SemanticSearchService,
     create_embedding_provider,
     create_qdrant_semantic_index,
 )
+from nexa_ai.memory import MemoryService
 from nexa_ai.monitoring import (
     AdminDiagnosticsService,
     HealthService,
     OperationalMetrics,
     SecurityAuditSubscriber,
 )
+from nexa_ai.research import create_research_service
 from nexa_ai.security import (
     InMemoryRateLimiter,
     PasswordService,
@@ -155,6 +162,45 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "qdrant_index",
                 qdrant_index.aclose,
                 runtime_settings.provider_shutdown_timeout_seconds,
+            )
+        )
+
+    research_service = create_research_service(runtime_settings)
+    shutdown_hooks_list.append(
+        (
+            "research_service",
+            research_service.aclose,
+            runtime_settings.provider_shutdown_timeout_seconds,
+        )
+    )
+
+    tool_execution_engine: ToolExecutionEngine | None = None
+    if db_manager.is_configured:
+        uow_factory = lambda: create_unit_of_work(db_manager)  # noqa: E731
+        semantic_search_service = SemanticSearchService(
+            uow_factory=uow_factory,
+            embedding_provider=embedding_provider,
+            qdrant_index=qdrant_index,
+            collection_prefix=runtime_settings.qdrant_collection_prefix,
+        )
+        tool_execution_engine = create_full_tool_execution_engine(
+            knowledge_service=KnowledgeService(uow_factory),
+            graph_service=KnowledgeGraphService(uow_factory),
+            inference_service=KnowledgeInferenceService(uow_factory),
+            semantic_search_service=semantic_search_service,
+            memory_service=MemoryService(uow_factory),
+            research_service=research_service,
+        )
+
+        async def _shutdown_tool_engine() -> None:
+            if tool_execution_engine is not None:
+                tool_execution_engine.shutdown(wait=False)
+
+        shutdown_hooks_list.append(
+            (
+                "tool_execution_engine",
+                _shutdown_tool_engine,
+                2.0,
             )
         )
 
@@ -321,6 +367,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.state.embedding_provider = embedding_provider
     application.state.qdrant_index = qdrant_index
     application.state.semantic_worker = semantic_worker
+    application.state.research_service = research_service
+    application.state.tool_execution_engine = tool_execution_engine
     application.state.agent_policy_resolver = agent_policy_resolver
     application.state.active_turn_guard = active_turn_guard
     application.state.event_dispatcher = event_dispatcher
@@ -368,13 +416,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         hsts_max_age=runtime_settings.security_hsts_max_age,
         trust_proxy_proto=runtime_settings.security_trust_proxy_proto,
     )
-    application.add_middleware(
-        RequestContextMiddleware,
-        on_request_complete=lambda method, route, status_code: metrics.record_http_request(
+    def _record_request_complete(
+        method: str,
+        route: str,
+        status_code: int,
+        duration_ms: float,
+    ) -> None:
+        metrics.record_http_request(
             method=method,
             route_template=route,
             status_code=status_code,
-        ),
+            duration_ms=duration_ms,
+        )
+
+    application.add_middleware(
+        RequestContextMiddleware,
+        on_request_complete=_record_request_complete,
     )
 
     register_exception_handlers(

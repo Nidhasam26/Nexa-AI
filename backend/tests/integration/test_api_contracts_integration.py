@@ -70,7 +70,7 @@ async def test_api_error_envelope_cors_and_request_id_consistency(
         assert "X-Request-ID" in modules.headers.get("Access-Control-Expose-Headers", "")
         assert modules.headers["X-Request-ID"] != "unsafe id <script>"
         assert len(modules.headers["X-Request-ID"]) == 36
-        assert modules.json()["active_modules"] == 8
+        assert modules.json()["active_modules"] == 12
         assert modules.json()["total_modules"] == 19
 
         # 3. Consistent error envelopes across 404, 405, 422, and 503 with CORS + security headers.
@@ -138,6 +138,10 @@ async def test_health_and_readiness_unconfigured_and_unreachable_database_contra
         database_url=None,
     )
     async with open_integration_app(settings=unconfigured) as (_, client):
+        live = await client.get("/api/v1/health/live")
+        assert live.status_code == 200
+        assert live.json()["status"] == "alive"
+
         health = await client.get("/api/v1/health")
         assert health.status_code == 200
         assert health.json()["status"] == "ok"

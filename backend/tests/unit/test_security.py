@@ -532,3 +532,140 @@ def test_log_redaction_scrubs_bare_jwts_csrf_and_cookie_headers() -> None:
         "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5-"
     )
     assert redact_string(f"raw {jwt_trailing_hyphen} end") == f"raw {REDACTED} end"
+
+
+def test_production_hardening_qdrant_workers_docs_and_rate_limiting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    strong = _strong_test_secret()
+    qdrant_secret = _strong_test_secret()
+
+    staging_kwargs: dict[str, Any] = {
+        "_env_file": None,
+        "env": "staging",
+        "database_url": "postgresql+psycopg://nexa:secret@127.0.0.1:5432/nexa_ai",
+        "secret_key": strong,
+        "cors_origins": "https://staging.nexa.example",
+        "allowed_hosts": "staging-api.nexa.example",
+    }
+
+    # Multi-worker WEB_CONCURRENCY must fail closed in production/staging.
+    monkeypatch.setenv("WEB_CONCURRENCY", "2")
+    with pytest.raises(ConfigurationError, match="WEB_CONCURRENCY=2"):
+        validate_runtime_security(Settings(**_prod_base_kwargs(), secret_key=strong))
+    with pytest.raises(ConfigurationError, match="WEB_CONCURRENCY=2"):
+        validate_runtime_security(Settings(**staging_kwargs))
+
+    monkeypatch.setenv("WEB_CONCURRENCY", "abc")
+    with pytest.raises(ConfigurationError, match="WEB_CONCURRENCY must be set to '1'"):
+        validate_runtime_security(Settings(**_prod_base_kwargs(), secret_key=strong))
+
+    monkeypatch.setenv("WEB_CONCURRENCY", "1")
+    validate_runtime_security(Settings(**_prod_base_kwargs(), secret_key=strong))
+    monkeypatch.delenv("WEB_CONCURRENCY", raising=False)
+
+    # Disabling rate limiting or enabling OpenAPI docs in production must fail.
+    with pytest.raises(ConfigurationError, match="NEXA_RATE_LIMIT_ENABLED"):
+        validate_runtime_security(
+            Settings(**_prod_base_kwargs(), secret_key=strong, rate_limit_enabled=False)
+        )
+    with pytest.raises(ConfigurationError, match="NEXA_DOCS_ENABLED"):
+        validate_runtime_security(
+            Settings(**_prod_base_kwargs(), secret_key=strong, docs_enabled=True)
+        )
+
+    # Qdrant security validation when NEXA_QDRANT_URL is configured.
+    with pytest.raises(ConfigurationError, match="NEXA_QDRANT_API_KEY is required"):
+        validate_runtime_security(
+            Settings(**_prod_base_kwargs(), secret_key=strong, qdrant_url="http://qdrant:6333")
+        )
+    with pytest.raises(ConfigurationError, match="placeholder"):
+        validate_runtime_security(
+            Settings(
+                **_prod_base_kwargs(),
+                secret_key=strong,
+                qdrant_url="http://qdrant:6333",
+                qdrant_api_key=SecretStr("CHANGE_ME_QDRANT_KEY"),
+            )
+        )
+    with pytest.raises(ConfigurationError, match="valid HTTP/HTTPS URL"):
+        validate_runtime_security(
+            Settings(
+                **_prod_base_kwargs(),
+                secret_key=strong,
+                qdrant_url="ftp://qdrant:6333",
+                qdrant_api_key=qdrant_secret,
+            )
+        )
+    with pytest.raises(ConfigurationError, match="Remote NEXA_QDRANT_URL"):
+        validate_runtime_security(
+            Settings(
+                **_prod_base_kwargs(),
+                secret_key=strong,
+                qdrant_url="http://qdrant.internal.example:6333",
+                qdrant_api_key=qdrant_secret,
+            )
+        )
+    with pytest.raises(ConfigurationError, match="high-entropy random secret"):
+        validate_runtime_security(
+            Settings(
+                **_prod_base_kwargs(),
+                secret_key=strong,
+                qdrant_url="http://qdrant:6333",
+                qdrant_api_key=SecretStr("short-weak-key"),
+            )
+        )
+    with pytest.raises(ConfigurationError, match="embedded credentials"):
+        validate_runtime_security(
+            Settings(
+                **_prod_base_kwargs(),
+                secret_key=strong,
+                qdrant_url="https://user:pass@qdrant.nexa.example:6333",
+                qdrant_api_key=qdrant_secret,
+            )
+        )
+    with pytest.raises(ConfigurationError, match="query strings"):
+        validate_runtime_security(
+            Settings(
+                **_prod_base_kwargs(),
+                secret_key=strong,
+                qdrant_url="https://qdrant.nexa.example:6333?token=foo",
+                qdrant_api_key=qdrant_secret,
+            )
+        )
+    with pytest.raises(ConfigurationError, match="fragments"):
+        validate_runtime_security(
+            Settings(
+                **_prod_base_kwargs(),
+                secret_key=strong,
+                qdrant_url="https://qdrant.nexa.example:6333#frag",
+                qdrant_api_key=qdrant_secret,
+            )
+        )
+    # Local development continues working without Qdrant API key or TLS.
+    validate_runtime_security(
+        Settings(
+            _env_file=None,
+            env="development",
+            qdrant_url="http://127.0.0.1:6333",
+            qdrant_api_key=None,
+        )
+    )
+
+    # Internal compose DNS (`http://qdrant:6333`) and remote HTTPS pass with strong key.
+    validate_runtime_security(
+        Settings(
+            **_prod_base_kwargs(),
+            secret_key=strong,
+            qdrant_url="http://qdrant:6333",
+            qdrant_api_key=qdrant_secret,
+        )
+    )
+    validate_runtime_security(
+        Settings(
+            **_prod_base_kwargs(),
+            secret_key=strong,
+            qdrant_url="https://qdrant.nexa.example:6333",
+            qdrant_api_key=qdrant_secret,
+        )
+    )

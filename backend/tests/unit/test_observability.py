@@ -104,6 +104,25 @@ def test_operational_metrics_bounds_route_cardinality_and_is_thread_safe() -> No
     assert conc_snap.throttle_events["login_rate_limited"] == 1000
     assert conc_snap.turns_completed == 1000
 
+    # Latency p50/p95 tracking and reset behavior.
+    metrics.reset()
+    empty_snap = metrics.snapshot()
+    assert empty_snap.http_latency_p50_ms is None
+    assert empty_snap.http_latency_p95_ms is None
+
+    for ms in range(1, 21):
+        metrics.record_http_request(
+            method="GET",
+            route_template="/api/v1/health",
+            status_code=200,
+            duration_ms=float(ms * 10),
+        )
+    latency_snap = metrics.snapshot()
+    assert latency_snap.http_latency_p50_ms == 100.0
+    assert latency_snap.http_latency_p95_ms == 190.0
+    metrics.reset()
+    assert metrics.snapshot().http_latency_p95_ms is None
+
 
 def test_security_audit_event_rejects_disallowed_metadata_keys() -> None:
     for disallowed_key in ("email", "acct_hash", "client_ip", "password", "token"):
@@ -1004,6 +1023,27 @@ async def test_admin_diagnostics_reports_semantic_outbox_counts(tmp_path: Path) 
         assert diag.semantic_outbox.embedding_model == embedder.model_id
         assert diag.semantic_outbox.pending == 1
         assert diag.semantic_outbox.completed == 0
+        assert diag.alerts == []
+
+        # High p95 latency triggers structured http_latency_p95_high alert cleanly.
+        high_lat_metrics = OperationalMetrics()
+        high_lat_metrics.record_http_request(
+            method="GET",
+            route_template="/api/v1/health",
+            status_code=200,
+            duration_ms=2500.0,
+        )
+        alert_diag_svc = AdminDiagnosticsService(
+            settings=settings,
+            db_manager=db_manager,
+            lifecycle=lifecycle,
+            task_manager=task_manager,
+            active_turn_guard=ActiveTurnGuard(),
+            rate_limiter=InMemoryRateLimiter(),
+            metrics=high_lat_metrics,
+        )
+        alert_diag = await alert_diag_svc.get_diagnostics_async()
+        assert [a.code for a in alert_diag.alerts] == ["http_latency_p95_high"]
     finally:
         db_manager.dispose()
 

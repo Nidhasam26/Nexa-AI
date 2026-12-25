@@ -248,6 +248,21 @@ async def test_gemini_adapter_request_mapping_headers_and_success_parsing() -> N
             "inference_invalid_response",
         ),
         (
+            400,
+            {
+                "json": {
+                    "error": {
+                        "code": 400,
+                        "message": "API key not valid. Please pass a valid API key.",
+                        "details": [{"reason": "API_KEY_INVALID"}],
+                    }
+                }
+            },
+            InferenceAuthenticationError,
+            502,
+            "inference_provider_auth_error",
+        ),
+        (
             200,
             {"content": b"not-valid-json RAW_UPSTREAM_LEAK"},
             InferenceResponseError,
@@ -365,7 +380,7 @@ def test_create_inference_provider_factory_and_production_guards() -> None:
         )
     )
     assert isinstance(gemini_provider, GeminiInferenceProvider)
-    assert gemini_provider.default_model == "gemini-2.5-flash"
+    assert gemini_provider.default_model == "gemini-3.5-flash-lite"
 
 
 async def test_mock_inference_provider_streaming_deltas_mid_stream_failure_and_cancellation() -> (
@@ -528,3 +543,44 @@ async def test_gemini_adapter_streaming_sse_parsing_headers_errors_and_cancellat
                 pass
     assert bad_err.value.reason == "malformed_stream_chunk"
     assert "RAW_BAD_BODY" not in f"{bad_err.value} {bad_err.value.details}"
+
+    # Stream 400 API_KEY_INVALID -> InferenceAuthenticationError; 302 does not redirect.
+    def _invalid_key_stream_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            status_code=400,
+            json={
+                "error": {
+                    "code": 400,
+                    "message": "API key not valid. Please pass a valid API key.",
+                    "details": [{"reason": "API_KEY_INVALID"}],
+                }
+            },
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_invalid_key_stream_handler)
+    ) as client:
+        provider = GeminiInferenceProvider(api_key=secret_key, http_client=client)
+        with pytest.raises(InferenceAuthenticationError) as stream_auth_err:
+            async for _ in provider.stream(req):
+                pass
+        assert secret_key not in f"{stream_auth_err.value}"
+
+    redirect_hits = 0
+
+    def _redirect_handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal redirect_hits
+        redirect_hits += 1
+        return httpx.Response(302, headers={"location": "https://evil.example/steal"})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_redirect_handler),
+        follow_redirects=True,
+    ) as client:
+        provider = GeminiInferenceProvider(api_key=secret_key, http_client=client)
+        with pytest.raises(InferenceResponseError):
+            await provider.generate(req)
+        with pytest.raises(InferenceResponseError):
+            async for _ in provider.stream(req):
+                pass
+    assert redirect_hits == 2

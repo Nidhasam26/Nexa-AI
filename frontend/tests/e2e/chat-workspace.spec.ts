@@ -104,6 +104,9 @@ test.describe("Phase 2.4 Chat Workspace & Streaming Integration", () => {
     await page
       .getByRole("button", { name: "Archive Renamed Phase 2.4 Chat" })
       .click();
+    await expect(
+      page.getByRole("button", { name: "Archive Renamed Phase 2.4 Chat" })
+    ).toBeHidden();
     await page.getByRole("tab", { name: "Archived" }).click();
     await expect(
       page.getByRole("heading", { name: "Renamed Phase 2.4 Chat" })
@@ -701,7 +704,8 @@ test.describe("Phase 2.4 Chat Workspace & Streaming Integration", () => {
       }
     });
 
-    // 1. Verify production CSP (no 'unsafe-eval') and absent HSTS over plain HTTP across routes.
+    // 1. Verify strict per-request nonce CSP (no 'unsafe-eval', no script 'unsafe-inline') and absent HSTS over plain HTTP.
+    const seenNonces = new Set<string>();
     for (const routePath of ["/", "/login", "/chat", "/admin"]) {
       const resp = await page.goto(routePath, { waitUntil: "domcontentloaded" });
       expect(resp).not.toBeNull();
@@ -711,6 +715,16 @@ test.describe("Phase 2.4 Chat Workspace & Streaming Integration", () => {
       expect(csp).toContain("object-src 'none'");
       expect(csp).toContain("frame-ancestors 'none'");
       expect(csp).not.toContain("'unsafe-eval'");
+      const scriptSrc = csp
+        .split(";")
+        .map((part) => part.trim())
+        .find((part) => part.startsWith("script-src"));
+      expect(scriptSrc).toBeDefined();
+      expect(scriptSrc!).not.toContain("'unsafe-inline'");
+      expect(scriptSrc!).toContain("'strict-dynamic'");
+      const nonceMatch = scriptSrc!.match(/'nonce-([A-Za-z0-9+/=]+)'/);
+      expect(nonceMatch).not.toBeNull();
+      seenNonces.add(nonceMatch![1]);
       expect(headers["strict-transport-security"]).toBeUndefined();
 
       const pageViolations = await page.evaluate(
@@ -720,6 +734,7 @@ test.describe("Phase 2.4 Chat Workspace & Streaming Integration", () => {
       );
       cspViolations.push(...pageViolations);
     }
+    expect(seenNonces.size).toBe(4);
 
     // 2. Verify live registration + SSE streaming run cleanly under production CSP.
     const email = uniqueEmail("phase25a_sec");
@@ -760,5 +775,75 @@ test.describe("Phase 2.4 Chat Workspace & Streaming Integration", () => {
     });
     expect(healthResp.status()).toBe(200);
     expect(healthResp.headers()["x-request-id"]).toBe("req-p25a-e2e-check");
+  });
+
+  test("supports collapsible sidebar, conversation search, knowledge file attachment, markdown/code formatting, and regenerate", async ({
+    page,
+  }) => {
+    const email = uniqueEmail("milestone1_ux");
+    const password = "Milestone1-Strong-Password-2026!";
+
+    await page.goto("/login");
+    await page.getByRole("tab", { name: "Create account" }).click();
+    await page.getByLabel("Display name").fill("Milestone1 User");
+    await page.getByLabel("Email address").fill(email);
+    await page.getByLabel("Password").fill(password);
+    await page.getByRole("button", { name: "Create account" }).click();
+    await expect(page).toHaveURL(/\/chat$/);
+
+    // 1. Desktop sidebar collapse & expand
+    const sidebar = page.getByRole("complementary", { name: "Conversation history" });
+    await expect(sidebar).toBeVisible();
+    await page.getByTestId("collapse-sidebar-button").click();
+    await expect(sidebar).toBeHidden();
+    await page.getByTestId("expand-sidebar-button").click();
+    await expect(sidebar).toBeVisible();
+
+    // 2. Attach real Markdown knowledge file in composer -> indexed in PostgreSQL
+    await page.getByTestId("knowledge-file-input").setInputFiles({
+      name: "q4-operations-brief.md",
+      mimeType: "text/markdown",
+      buffer: Buffer.from(
+        "# Q4 Operations Brief\n\nOperations targets a 99.95% uptime SLA with zero downtime deployments.\n"
+      ),
+    });
+    await expect(page.getByTestId("composer-attachment-chip")).toContainText(
+      "q4-operations-brief",
+      { timeout: 10_000 }
+    );
+
+    // 3. Send prompt referencing attached doc & verify grounding + Markdown code block + Regenerate
+    await page
+      .getByLabel("Message Nexa-AI")
+      .fill("What uptime SLA is in Q4 Operations Brief? Keep format clean:\n```sql\nSELECT 1;\n```");
+    await page.getByRole("button", { name: "Send message" }).click();
+
+    const firstAssistant = page.getByTestId("message-bubble-assistant").last();
+    await expect(firstAssistant).toContainText("SELECT 1;", { timeout: 15_000 });
+    await expect(
+      firstAssistant.getByTestId("knowledge-grounding-toggle")
+    ).toContainText("1 source", { timeout: 15_000 });
+
+    // Click Regenerate on latest assistant response
+    await firstAssistant.getByTestId("regenerate-response-button").click();
+    await expect(page.getByTestId("message-bubble-assistant")).toHaveCount(2, {
+      timeout: 15_000,
+    });
+
+    // 4. Create second conversation and verify sidebar search filters accurately
+    await page.getByRole("button", { name: "New chat" }).click();
+    await page.getByLabel("Message Nexa-AI").fill("Billing invoice policy overview");
+    await page.getByRole("button", { name: "Send message" }).click();
+    await expect(
+      page.getByTestId("message-bubble-assistant").last()
+    ).toContainText("Billing invoice policy overview", { timeout: 15_000 });
+
+    const searchInput = page.getByTestId("conversation-search-input");
+    await searchInput.fill("Billing");
+    const list = page.getByRole("list", { name: "Conversations" });
+    await expect(list).toContainText("Billing invoice policy overview");
+    await expect(list).not.toContainText("Q4 Operations Brief");
+    await page.getByRole("button", { name: "Clear conversation search" }).click();
+    await expect(list).toContainText("Q4 Operations Brief");
   });
 });

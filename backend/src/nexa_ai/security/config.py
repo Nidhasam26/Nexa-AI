@@ -1,11 +1,15 @@
 """Centralized runtime security policy validation."""
 
+import os
+from typing import Final
+from urllib.parse import urlparse
+
 from sqlalchemy.engine import make_url
 
 from nexa_ai.core.config import Settings
 from nexa_ai.core.exceptions import ConfigurationError
 from nexa_ai.security.rate_limit import parse_ip_networks
-from nexa_ai.security.secrets import validate_secret_key
+from nexa_ai.security.secrets import evaluate_secret_strength, validate_secret_key
 
 _PLACEHOLDER_API_KEY_MARKERS: tuple[str, ...] = (
     "change_me",
@@ -17,6 +21,8 @@ _PLACEHOLDER_API_KEY_MARKERS: tuple[str, ...] = (
     "placeholder",
     "dummy",
 )
+
+_LOCAL_QDRANT_HOSTS: Final[frozenset[str]] = frozenset({"localhost", "127.0.0.1", "::1", "qdrant"})
 
 
 def _validate_provider_api_key(api_key: str, *, env_var: str) -> None:
@@ -64,14 +70,25 @@ def validate_runtime_security(settings: Settings) -> None:
         setting_name="NEXA_SECURITY_SHARED_BFF_PROXIES",
     )
 
-    if settings.inference_provider == "gemini":
+    if settings.inference_provider == "gemini" or settings.embedding_provider == "gemini":
         if settings.gemini_api_key is None:
             raise ConfigurationError(
-                "NEXA_GEMINI_API_KEY is required when NEXA_INFERENCE_PROVIDER='gemini'."
+                "NEXA_GEMINI_API_KEY is required when Gemini inference or embeddings are enabled."
             )
         _validate_provider_api_key(
             settings.gemini_api_key.get_secret_value(),
             env_var="NEXA_GEMINI_API_KEY",
+        )
+
+    if settings.research_enabled and settings.research_search_provider != "none":
+        if settings.research_search_api_key is None:
+            raise ConfigurationError(
+                "NEXA_RESEARCH_SEARCH_API_KEY is required when "
+                "NEXA_RESEARCH_ENABLED=true and an external search provider is configured."
+            )
+        _validate_provider_api_key(
+            settings.research_search_api_key.get_secret_value(),
+            env_var="NEXA_RESEARCH_SEARCH_API_KEY",
         )
 
     is_strict_env = settings.env in {"production", "staging"}
@@ -81,6 +98,10 @@ def validate_runtime_security(settings: Settings) -> None:
     if settings.inference_provider == "mock":
         raise ConfigurationError(
             f"NEXA_INFERENCE_PROVIDER='mock' is forbidden when NEXA_ENV is '{settings.env}'."
+        )
+    if settings.embedding_provider == "mock":
+        raise ConfigurationError(
+            f"NEXA_EMBEDDING_PROVIDER='mock' is forbidden when NEXA_ENV is '{settings.env}'."
         )
 
     if not settings.is_database_configured or settings.database_url is None:
@@ -134,7 +155,75 @@ def validate_runtime_security(settings: Settings) -> None:
             f"the 60.0s maximum permitted when NEXA_ENV is '{settings.env}'."
         )
 
+    raw_concurrency = os.environ.get("WEB_CONCURRENCY")
+    if raw_concurrency is not None and raw_concurrency.strip():
+        try:
+            workers = int(raw_concurrency.strip())
+        except ValueError as exc:
+            raise ConfigurationError(
+                "WEB_CONCURRENCY must be set to '1' when configured; Nexa-AI requires a "
+                "single backend worker because rate limiting, turn concurrency caps, and "
+                "lifespan semantic indexing state are process-local."
+            ) from exc
+        if workers != 1:
+            raise ConfigurationError(
+                f"WEB_CONCURRENCY={workers} is unsupported when NEXA_ENV is '{settings.env}'; "
+                "Nexa-AI requires a single backend worker (WEB_CONCURRENCY=1) because rate "
+                "limiting, turn concurrency caps, and lifespan semantic indexing state are "
+                "process-local."
+            )
+
+    if settings.is_qdrant_configured and settings.qdrant_url is not None:
+        raw_qdrant_url = settings.qdrant_url.strip()
+        parsed_qdrant = urlparse(raw_qdrant_url)
+        if parsed_qdrant.scheme not in {"http", "https"} or not parsed_qdrant.hostname:
+            raise ConfigurationError(
+                f"NEXA_QDRANT_URL must be a valid HTTP/HTTPS URL when NEXA_ENV is '{settings.env}'."
+            )
+        if (
+            parsed_qdrant.username is not None
+            or parsed_qdrant.password is not None
+            or parsed_qdrant.query
+            or parsed_qdrant.fragment
+        ):
+            raise ConfigurationError(
+                f"NEXA_QDRANT_URL must not contain embedded credentials, query strings, "
+                f"or fragments when NEXA_ENV is '{settings.env}'."
+            )
+        if settings.qdrant_api_key is None:
+            raise ConfigurationError(
+                f"NEXA_QDRANT_API_KEY is required when NEXA_QDRANT_URL is configured and "
+                f"NEXA_ENV is '{settings.env}'."
+            )
+        raw_qdrant_key = settings.qdrant_api_key.get_secret_value()
+        _validate_provider_api_key(
+            raw_qdrant_key,
+            env_var="NEXA_QDRANT_API_KEY",
+        )
+        if evaluate_secret_strength(raw_qdrant_key) is not None:
+            raise ConfigurationError(
+                f"NEXA_QDRANT_API_KEY must be a high-entropy random secret (>= 32 chars) "
+                f"when NEXA_ENV is '{settings.env}'."
+            )
+        if (
+            settings.env == "production"
+            and parsed_qdrant.scheme != "https"
+            and parsed_qdrant.hostname.lower() not in _LOCAL_QDRANT_HOSTS
+        ):
+            raise ConfigurationError(
+                "Remote NEXA_QDRANT_URL endpoints must use 'https://' in production."
+            )
+
     if settings.env == "production":
+        if not settings.rate_limit_enabled:
+            raise ConfigurationError(
+                "NEXA_RATE_LIMIT_ENABLED must be true when NEXA_ENV is 'production'."
+            )
+        if settings.is_docs_enabled:
+            raise ConfigurationError(
+                "OpenAPI documentation (NEXA_DOCS_ENABLED) must remain disabled when "
+                "NEXA_ENV is 'production'."
+            )
         if not settings.security_hsts_enabled:
             raise ConfigurationError(
                 "NEXA_SECURITY_HSTS_ENABLED must be true when NEXA_ENV is 'production'."
@@ -148,9 +237,19 @@ def validate_runtime_security(settings: Settings) -> None:
                 raise ConfigurationError(
                     "All NEXA_CORS_ORIGINS entries must use 'https://' in production."
                 )
-        if settings.inference_provider == "gemini" and not settings.gemini_base_url.startswith(
-            "https://"
-        ):
+        if (
+            settings.inference_provider == "gemini" or settings.embedding_provider == "gemini"
+        ) and not settings.gemini_base_url.startswith("https://"):
             raise ConfigurationError(
                 "NEXA_GEMINI_BASE_URL must use 'https://' in production."
+            )
+        if (
+            settings.research_enabled
+            and settings.research_search_provider != "none"
+            and settings.research_search_base_url
+            and settings.research_search_base_url.strip()
+            and not settings.research_search_base_url.strip().startswith("https://")
+        ):
+            raise ConfigurationError(
+                "NEXA_RESEARCH_SEARCH_BASE_URL must use 'https://' in production."
             )

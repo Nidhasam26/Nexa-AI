@@ -112,3 +112,66 @@ def test_strict_env_validation_enforces_shutdown_budget_and_probe_vs_pool_timeou
     )
     with pytest.raises(ConfigurationError, match="lifespan shutdown waiting budget"):
         validate_runtime_security(oversized_budget)
+
+
+def test_embedding_provider_runtime_security_validation() -> None:
+    strong_secret = SecretStr(f"DevKey_{secrets.token_urlsafe(40)}")
+    with pytest.raises(ConfigurationError, match="NEXA_GEMINI_API_KEY"):
+        validate_runtime_security(
+            Settings(
+                _env_file=None,
+                env="development",
+                secret_key=strong_secret,
+                embedding_provider="gemini",
+                gemini_api_key=None,
+            )
+        )
+
+    with pytest.raises(ConfigurationError, match="placeholder"):
+        validate_runtime_security(
+            Settings(
+                _env_file=None,
+                env="development",
+                secret_key=strong_secret,
+                embedding_provider="gemini",
+                gemini_api_key=SecretStr("CHANGE_ME_placeholder"),
+            )
+        )
+
+    with pytest.raises(ConfigurationError, match="NEXA_EMBEDDING_PROVIDER='mock'"):
+        validate_runtime_security(
+            Settings(
+                _env_file=None,
+                env="production",
+                secret_key=SecretStr(f"ProdKey_{secrets.token_urlsafe(40)}"),
+                database_url=SecretStr("postgresql+psycopg://nexa:pw@db.internal:5432/nexa_ai"),
+                cors_origins="https://app.example.com",
+                allowed_hosts="api.example.com",
+                security_hsts_enabled=True,
+                security_hsts_max_age=31_536_000,
+                embedding_provider="mock",
+            )
+        )
+
+    with pytest.raises(ConfigurationError, match="NEXA_GEMINI_BASE_URL"):
+        validate_runtime_security(
+            Settings(
+                _env_file=None,
+                env="production",
+                secret_key=SecretStr(f"ProdKey_{secrets.token_urlsafe(40)}"),
+                database_url=SecretStr("postgresql+psycopg://nexa:pw@db.internal:5432/nexa_ai"),
+                cors_origins="https://app.example.com",
+                allowed_hosts="api.example.com",
+                security_hsts_enabled=True,
+                security_hsts_max_age=31_536_000,
+                embedding_provider="gemini",
+                gemini_api_key=SecretStr("AIzaSyValidRuntimeKey_99887766"),
+                gemini_base_url="http://insecure.example.com/v1beta",
+            )
+        )
+
+    blank_thresh = Settings(
+        _env_file=None,
+        knowledge_grounding_semantic_score_threshold="",  # type: ignore[arg-type]
+    )
+    assert blank_thresh.knowledge_grounding_semantic_score_threshold is None

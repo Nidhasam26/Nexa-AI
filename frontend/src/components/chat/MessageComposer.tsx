@@ -1,8 +1,26 @@
 "use client";
 
-import { FormEvent, KeyboardEvent, useEffect, useRef } from "react";
+import { ChangeEvent, FormEvent, KeyboardEvent, useEffect, useRef, useState } from "react";
+import { ApiHttpError } from "@/lib/api";
+import {
+  acquireKnowledgeCsvTriples,
+  acquireKnowledgeDocument,
+  acquireKnowledgeJsonBundle,
+} from "@/lib/knowledgeApi";
 
 const MAX_MESSAGE_LENGTH = 32_768;
+const MAX_ATTACHED_FILE_BYTES = 262_144;
+
+interface AttachedKnowledgeSummary {
+  title: string;
+  detail: string;
+}
+
+function normalizeSourceTitle(fileName: string): string {
+  const withoutExt = fileName.replace(/\.(md|markdown|txt|csv|json)$/i, "").trim();
+  const normalized = withoutExt || fileName.trim() || "Uploaded Knowledge File";
+  return normalized.slice(0, 180);
+}
 
 interface MessageComposerProps {
   value: string;
@@ -15,6 +33,11 @@ interface MessageComposerProps {
   isArchived: boolean;
   unarchiving: boolean;
   onUnarchive: () => void;
+  unifiedMode?: boolean;
+  legacyAgentName?: string | null;
+  onAttachedSource?: (source: { id: string; title: string }) => void;
+  onClearAttachedSources?: () => void;
+  attachmentResetSeq?: number;
 }
 
 export function MessageComposer({
@@ -28,17 +51,64 @@ export function MessageComposer({
   isArchived,
   unarchiving,
   onUnarchive,
+  unifiedMode = true,
+  legacyAgentName = null,
+  onAttachedSource,
+  onClearAttachedSources,
+  attachmentResetSeq = 0,
 }: MessageComposerProps) {
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const attachmentResetSeqRef = useRef(attachmentResetSeq);
+  const mountedRef = useRef(true);
+  const [attachingFile, setAttachingFile] = useState(false);
+  const [attachmentSummary, setAttachmentSummary] =
+    useState<AttachedKnowledgeSummary | null>(null);
+  const [attachmentError, setAttachmentError] = useState<string | null>(null);
+  const [isWideComposer, setIsWideComposer] = useState(false);
+
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+      return;
+    }
+    const mq = window.matchMedia("(min-width: 640px)");
+    const syncWidth = () => setIsWideComposer(mq.matches);
+    syncWidth();
+    mq.addEventListener("change", syncWidth);
+    return () => mq.removeEventListener("change", syncWidth);
+  }, []);
 
   useEffect(() => {
     const el = textareaRef.current;
     if (!el) {
       return;
     }
-    el.style.height = "auto";
-    el.style.height = `${Math.min(el.scrollHeight, 176)}px`;
-  }, [value]);
+    const syncHeight = () => {
+      el.style.height = "auto";
+      const nextHeight = Math.min(el.scrollHeight, 176);
+      el.style.height = `${nextHeight}px`;
+      el.style.overflowY = el.scrollHeight > 176 ? "auto" : "hidden";
+    };
+    syncHeight();
+    window.addEventListener("resize", syncHeight);
+    return () => window.removeEventListener("resize", syncHeight);
+  }, [value, isWideComposer, isStreaming]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    attachmentResetSeqRef.current = attachmentResetSeq;
+    if (attachmentResetSeq > 0) {
+      setAttachmentSummary(null);
+      setAttachmentError(null);
+      setAttachingFile(false);
+    }
+  }, [attachmentResetSeq]);
 
   const trimmedLength = value.trim().length;
   const overLimit = value.length > MAX_MESSAGE_LENGTH;
@@ -65,9 +135,119 @@ export function MessageComposer({
     }
   };
 
+  const handleFileSelected = async (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file) {
+      return;
+    }
+    setAttachmentError(null);
+    setAttachmentSummary(null);
+    const lowerName = file.name.toLowerCase();
+    const isKbFile =
+      lowerName.endsWith(".md") ||
+      lowerName.endsWith(".markdown") ||
+      lowerName.endsWith(".txt") ||
+      lowerName.endsWith(".csv") ||
+      lowerName.endsWith(".json");
+    const isCodeFile =
+      lowerName.endsWith(".py") ||
+      lowerName.endsWith(".ts") ||
+      lowerName.endsWith(".tsx") ||
+      lowerName.endsWith(".js") ||
+      lowerName.endsWith(".sql");
+    if (!isKbFile && !isCodeFile) {
+      setAttachmentError(
+        "Unsupported file type. Attach .md, .txt, .csv, .json, or code files (.py, .ts, .js, .sql)."
+      );
+      return;
+    }
+    if (file.size === 0 || file.size > MAX_ATTACHED_FILE_BYTES) {
+      setAttachmentError(
+        "File must be non-empty and at most 256 KB."
+      );
+      return;
+    }
+
+    const uploadResetSeq = attachmentResetSeqRef.current;
+    setAttachingFile(true);
+    try {
+      const content = await file.text();
+      if (!mountedRef.current || attachmentResetSeqRef.current !== uploadResetSeq) {
+        return;
+      }
+      if (!content.trim()) {
+        setAttachmentError("Attached file is empty.");
+        return;
+      }
+      if (isCodeFile) {
+        const ext = lowerName.split(".").pop() || "python";
+        const lang = ext === "py" ? "python" : ext === "tsx" || ext === "ts" ? "typescript" : ext === "js" ? "javascript" : "sql";
+        const boundedCode = content.slice(0, 7_500);
+        const fence = `\n\`\`\`${lang}\n${boundedCode}\n\`\`\`\n`;
+        const nextVal = value.trim() ? `${value.trim()}${fence}` : `Analyze this ${lang} code:${fence}`;
+        onChange(nextVal.slice(0, MAX_MESSAGE_LENGTH));
+        setAttachmentSummary({
+          title: file.name.slice(0, 120),
+          detail: "attached code snippet for static analysis",
+        });
+        return;
+      }
+      const title = normalizeSourceTitle(file.name);
+      const response = lowerName.endsWith(".json")
+        ? await acquireKnowledgeJsonBundle({ title, raw_json: content })
+        : lowerName.endsWith(".csv")
+          ? await acquireKnowledgeCsvTriples({ title, raw_csv: content })
+          : await acquireKnowledgeDocument({
+              title,
+              format:
+                lowerName.endsWith(".md") || lowerName.endsWith(".markdown")
+                  ? "markdown"
+                  : "plain_text",
+              content,
+            });
+
+      if (!mountedRef.current || attachmentResetSeqRef.current !== uploadResetSeq) {
+        return;
+      }
+
+      const detailParts: string[] = [];
+      if (response.segments_created > 0) {
+        detailParts.push(`${response.segments_created} segments`);
+      }
+      if (response.facts_created > 0) {
+        detailParts.push(`${response.facts_created} facts`);
+      }
+      if (response.deduplicated) {
+        detailParts.push("already indexed");
+      }
+      setAttachmentSummary({
+        title: response.source.title,
+        detail: detailParts.length > 0 ? detailParts.join(" · ") : "indexed in Knowledge Base",
+      });
+      onAttachedSource?.({
+        id: response.source.id,
+        title: response.source.title,
+      });
+    } catch (error) {
+      if (!mountedRef.current || attachmentResetSeqRef.current !== uploadResetSeq) {
+        return;
+      }
+      const msg =
+        error instanceof ApiHttpError
+          ? error.message
+          : "Unable to ingest attached file into Knowledge Base.";
+      setAttachmentError(msg);
+    } finally {
+      if (mountedRef.current && attachmentResetSeqRef.current === uploadResetSeq) {
+        setAttachingFile(false);
+      }
+    }
+  };
+
   if (isArchived) {
     return (
-      <div className="border-t border-slate-800/80 bg-slate-950/90 px-4 py-4 sm:px-6">
+      <div className="border-t border-slate-400/[0.14] bg-[#090f20]/92 px-4 py-4 sm:px-6">
         <div className="mx-auto flex max-w-3xl flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/30 bg-amber-950/20 px-4 py-3">
           <p className="text-xs text-amber-200 sm:text-sm">
             This conversation is archived and read-only. Unarchive it to send
@@ -87,12 +267,83 @@ export function MessageComposer({
   }
 
   return (
-    <div className="border-t border-slate-800/80 bg-slate-950/95 px-4 py-3.5 sm:px-6">
-      <form
-        onSubmit={handleFormSubmit}
-        className="mx-auto max-w-3xl"
-      >
-        <div className="flex items-end gap-2 rounded-2xl border border-slate-700/80 bg-slate-900/90 p-2 shadow-inner shadow-black/20 focus-within:border-sky-500/70 focus-within:ring-2 focus-within:ring-sky-500/20">
+    <div className="border-t border-slate-400/[0.14] bg-[#090f20]/92 px-4 py-3.5 backdrop-blur-md sm:px-6">
+      <form onSubmit={handleFormSubmit} className="mx-auto max-w-3xl">
+        {attachmentError && (
+          <div
+            role="alert"
+            data-testid="composer-attachment-error"
+            className="mb-2 flex items-center justify-between gap-2 rounded-lg border border-rose-500/35 bg-rose-950/30 px-3 py-1.5 text-xs text-rose-200"
+          >
+            <span>{attachmentError}</span>
+            <button
+              type="button"
+              onClick={() => setAttachmentError(null)}
+              className="shrink-0 font-medium text-rose-300 hover:underline"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+        {attachmentSummary && (
+          <div
+            role="status"
+            data-testid="composer-attachment-chip"
+            className="mb-2 flex items-center justify-between gap-2 rounded-lg border border-cyan-400/30 bg-cyan-400/10 px-3 py-1.5 text-xs text-cyan-100"
+          >
+            <span className="truncate">
+              Knowledge indexed: <strong className="font-semibold">{attachmentSummary.title}</strong> ({attachmentSummary.detail})
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                setAttachmentSummary(null);
+                onClearAttachedSources?.();
+              }}
+              aria-label="Dismiss indexed knowledge notice"
+              className="shrink-0 text-cyan-300 hover:text-white"
+            >
+              ×
+            </button>
+          </div>
+        )}
+        <div className="flex items-end gap-2 rounded-2xl border border-slate-400/[0.18] bg-[#0b1224]/95 p-2 shadow-[0_12px_32px_-18px_rgba(2,6,23,0.9)] transition focus-within:border-cyan-400/55 focus-within:ring-2 focus-within:ring-cyan-400/15">
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept=".md,.markdown,.txt,.csv,.json,.py,.ts,.tsx,.js,.sql"
+            onChange={(event) => void handleFileSelected(event)}
+            className="hidden"
+            data-testid="knowledge-file-input"
+          />
+          <button
+            type="button"
+            data-testid="attach-knowledge-file-button"
+            onClick={() => fileInputRef.current?.click()}
+            disabled={attachingFile || isSubmitting || isStreaming}
+            title="Attach .md, .txt, .csv, or .json file into your Knowledge Base"
+            aria-label="Attach knowledge file"
+            className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-slate-400/20 bg-slate-900/70 text-slate-300 transition hover:border-cyan-400/45 hover:text-cyan-200 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            {attachingFile ? (
+              <span className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-slate-600 border-t-cyan-400" />
+            ) : (
+              <svg
+                className="h-4 w-4"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth={1.9}
+                aria-hidden="true"
+              >
+                <path
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  d="M18.375 12.739l-7.693 7.693a4.5 4.5 0 01-6.364-6.364l10.94-10.94A3 3 0 1119.5 7.372L8.552 18.32a1.5 1.5 0 01-2.121-2.121l9.88-9.88"
+                />
+              </svg>
+            )}
+          </button>
           <label htmlFor="nexa-message-input" className="sr-only">
             Message Nexa-AI
           </label>
@@ -106,10 +357,14 @@ export function MessageComposer({
             disabled={isSubmitting}
             placeholder={
               isStreaming
-                ? "Streaming response... press Stop to cancel"
-                : "Message Nexa-AI..."
+                ? isWideComposer
+                  ? "Streaming response... press Stop to cancel"
+                  : "Streaming..."
+                : isWideComposer
+                  ? "Ask Nexa-AI across your knowledge, rules, or general topics..."
+                  : "Ask Nexa-AI..."
             }
-            className="nexa-scroll max-h-44 min-h-[40px] flex-1 resize-none bg-transparent px-2.5 py-2 text-sm leading-relaxed text-slate-100 placeholder:text-slate-500 focus:outline-none disabled:opacity-60"
+            className="nexa-scroll max-h-44 min-h-[40px] min-w-0 flex-1 resize-none bg-transparent px-2.5 py-2 text-sm leading-relaxed text-slate-100 placeholder:truncate placeholder:text-slate-500 focus:outline-none disabled:opacity-60"
           />
 
           {isStreaming ? (
@@ -118,7 +373,7 @@ export function MessageComposer({
               onClick={onStop}
               disabled={isStopping}
               aria-label="Stop generation"
-              className="inline-flex h-10 shrink-0 items-center gap-1.5 rounded-xl border border-rose-500/40 bg-rose-500/15 px-3.5 text-xs font-semibold text-rose-200 transition hover:bg-rose-500/25 disabled:cursor-not-allowed disabled:opacity-60"
+              className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/15 px-3.5 text-xs font-semibold text-rose-200 transition hover:bg-rose-500/25 disabled:cursor-not-allowed disabled:opacity-60"
             >
               <span className="h-2.5 w-2.5 rounded-xs bg-rose-400" />
               <span>{isStopping ? "Stopping..." : "Stop"}</span>
@@ -128,7 +383,7 @@ export function MessageComposer({
               type="submit"
               disabled={!canSend}
               aria-label="Send message"
-              className="inline-flex h-10 shrink-0 items-center gap-1.5 rounded-xl bg-sky-500 px-4 text-xs font-semibold text-slate-950 transition hover:bg-sky-400 disabled:cursor-not-allowed disabled:bg-slate-800 disabled:text-slate-500"
+              className="nexa-btn-primary inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg px-4 text-xs disabled:cursor-not-allowed disabled:bg-slate-800 disabled:text-slate-500 disabled:shadow-none"
             >
               <span>{isSubmitting ? "Sending..." : "Send"}</span>
               <svg
@@ -143,14 +398,33 @@ export function MessageComposer({
           )}
         </div>
 
-        <div className="mt-1.5 flex items-center justify-between px-1 text-[11px] text-slate-500">
-          <span>Enter to send · Shift+Enter for new line</span>
-          {(value.length > 28_000 || overLimit) && (
-            <span className={overLimit ? "font-medium text-rose-400" : ""}>
-              {value.length.toLocaleString()} /{" "}
-              {MAX_MESSAGE_LENGTH.toLocaleString()}
+        <div className="mt-2 flex flex-wrap items-center justify-between gap-2 px-1 text-[11px] text-slate-400">
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            {unifiedMode ? (
+              <span className="inline-flex min-w-0 flex-wrap items-center gap-1.5 text-slate-300">
+                <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-cyan-400" />
+                <span>Nexa-AI</span>
+                <span className="text-cyan-300/90">
+                  · Intent routing, Knowledge &amp; Rules active
+                </span>
+              </span>
+            ) : (
+              <span className="text-slate-400">
+                Historical conversation{legacyAgentName ? ` · ${legacyAgentName}` : ""}
+              </span>
+            )}
+          </div>
+          <div className="flex items-center gap-3 text-slate-500">
+            <span className="hidden sm:inline">
+              Attach .md/.txt/.csv/.json · Enter to send · Shift+Enter for new line
             </span>
-          )}
+            {overLimit && (
+              <span className="font-medium text-rose-400">
+                {value.length.toLocaleString()} /{" "}
+                {MAX_MESSAGE_LENGTH.toLocaleString()} chars
+              </span>
+            )}
+          </div>
         </div>
       </form>
     </div>

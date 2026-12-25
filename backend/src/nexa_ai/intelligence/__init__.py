@@ -1,5 +1,28 @@
 """Intelligence orchestration module coordinating conversational AI turns."""
 
+from nexa_ai.intelligence.cognitive import (
+    CapabilityId,
+    CognitiveExecutionPlan,
+    CognitiveTaskDomain,
+    CognitiveUnderstanding,
+    ExtractedConstraint,
+    LifecyclePhase,
+    PlanStepTrace,
+    StepStatus,
+    SubTaskSpec,
+    analyze_turn_cognition,
+    apply_cognitive_plan_to_generation_config,
+    build_execution_plan,
+)
+from nexa_ai.intelligence.grounding import (
+    GroundingStatus,
+    KnowledgeGroundingPolicy,
+    KnowledgeGroundingResult,
+    KnowledgeGroundingService,
+    apply_grounding_to_generation_config,
+    extract_perception_terms,
+    resolve_grounding_policy,
+)
 from nexa_ai.intelligence.orchestration import (
     ActiveTurnGuard,
     ActiveTurnHandle,
@@ -17,6 +40,20 @@ from nexa_ai.intelligence.orchestration import (
     TurnStreamEvent,
     build_inference_messages,
 )
+from nexa_ai.intelligence.routing import (
+    TurnIntentKind,
+    TurnIntentRoute,
+    build_unified_assistant_snapshot,
+    classify_turn_intent,
+)
+from nexa_ai.intelligence.tool_integration import (
+    AgentToolPolicy,
+    PlannedToolCall,
+    TurnToolExecutionSummary,
+    apply_tool_observations_to_generation_config,
+    execute_controlled_turn_tools,
+    resolve_agent_tool_policy,
+)
 
 MODULE_STATUS = "active"
 
@@ -24,17 +61,46 @@ __all__ = [
     "MODULE_STATUS",
     "ActiveTurnGuard",
     "ActiveTurnHandle",
+    "AgentToolPolicy",
     "CancelReason",
+    "CapabilityId",
+    "CognitiveExecutionPlan",
+    "CognitiveTaskDomain",
+    "CognitiveUnderstanding",
     "DisconnectChecker",
+    "ExtractedConstraint",
+    "GroundingStatus",
+    "KnowledgeGroundingPolicy",
+    "KnowledgeGroundingResult",
+    "KnowledgeGroundingService",
+    "LifecyclePhase",
     "MessageDeltaEvent",
+    "PlanStepTrace",
+    "PlannedToolCall",
     "PreparedStreamTurn",
+    "StepStatus",
+    "SubTaskSpec",
     "TurnCancelledEvent",
     "TurnCompletedEvent",
     "TurnErrorEvent",
     "TurnHeartbeatEvent",
+    "TurnIntentKind",
+    "TurnIntentRoute",
     "TurnOrchestrator",
     "TurnResult",
     "TurnStartedEvent",
     "TurnStreamEvent",
+    "TurnToolExecutionSummary",
+    "analyze_turn_cognition",
+    "apply_cognitive_plan_to_generation_config",
+    "apply_grounding_to_generation_config",
+    "apply_tool_observations_to_generation_config",
+    "build_execution_plan",
     "build_inference_messages",
+    "build_unified_assistant_snapshot",
+    "classify_turn_intent",
+    "execute_controlled_turn_tools",
+    "extract_perception_terms",
+    "resolve_agent_tool_policy",
+    "resolve_grounding_policy",
 ]

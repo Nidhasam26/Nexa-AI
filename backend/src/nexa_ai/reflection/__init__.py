@@ -1,10 +1,22 @@
-"""Reflection module (scaffolded).
+"""Nexa-AI Verification & Self-Correction module (`reflection`)."""
 
-Planned responsibility: Post-action evaluation, self-critique, quality checks,
-and verification of outputs against goals and safety constraints.
-Status: Not yet implemented in Phase 0 (foundation).
-"""
+from nexa_ai.reflection.verification import (
+    TurnVerificationResult,
+    VerificationIssue,
+    VerificationSeverity,
+    VerificationStatus,
+    build_self_correction_request,
+    verify_turn_response,
+)
 
-MODULE_STATUS = "scaffolded"
+MODULE_STATUS = "active"
 
-__all__ = ["MODULE_STATUS"]
+__all__ = [
+    "MODULE_STATUS",
+    "TurnVerificationResult",
+    "VerificationIssue",
+    "VerificationSeverity",
+    "VerificationStatus",
+    "build_self_correction_request",
+    "verify_turn_response",
+]

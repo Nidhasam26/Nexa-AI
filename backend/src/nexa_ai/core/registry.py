@@ -69,9 +69,9 @@ ARCHITECTURAL_MODULES: tuple[ModuleDescriptor, ...] = (
     ),
     ModuleDescriptor(
         name="memory",
-        status="scaffolded",
+        status="active",
         responsibility=(
-            "Short-term working context and long-term persistent episodic/semantic memory."
+            "Short-term working context and owner-isolated persistent memory management."
         ),
     ),
     ModuleDescriptor(
@@ -91,12 +91,12 @@ ARCHITECTURAL_MODULES: tuple[ModuleDescriptor, ...] = (
     ),
     ModuleDescriptor(
         name="tools",
-        status="scaffolded",
+        status="active",
         responsibility="Tool contracts, schema registry, and capability discovery.",
     ),
     ModuleDescriptor(
         name="execution",
-        status="scaffolded",
+        status="active",
         responsibility=(
             "Controlled tool invocation, sandboxing, retries, and autonomous task runtime."
         ),
@@ -110,9 +110,9 @@ ARCHITECTURAL_MODULES: tuple[ModuleDescriptor, ...] = (
     ),
     ModuleDescriptor(
         name="reflection",
-        status="scaffolded",
+        status="active",
         responsibility=(
-            "Self-evaluation, output critique, and verification against goals and constraints."
+            "Post-generation verification, conflict checks, and bounded self-correction."
         ),
     ),
     ModuleDescriptor(
@@ -120,8 +120,8 @@ ARCHITECTURAL_MODULES: tuple[ModuleDescriptor, ...] = (
         status="active",
         responsibility=(
             "Internal async event dispatcher, bounded background task manager, application "
-            "lifecycle coordination, and owner-scoped conversations and messages; streaming "
-            "delivery planned later."
+            "lifecycle coordination, and owner-scoped conversations and messages (with live SSE "
+            "turn streaming coordinated by intelligence)."
         ),
     ),
     ModuleDescriptor(

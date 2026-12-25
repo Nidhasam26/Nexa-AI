@@ -42,8 +42,8 @@ async def test_system_modules_endpoint_lists_all_19_modules(
     data = response.json()
     assert data["architecture"] == "modular-monolith"
     assert data["total_modules"] == 19
-    assert data["active_modules"] == 8
-    assert data["scaffolded_modules"] == 11
+    assert data["active_modules"] == 12
+    assert data["scaffolded_modules"] == 7
     assert len(data["modules"]) == 19
     active_names = {m["name"] for m in data["modules"] if m["status"] == "active"}
     assert active_names == {
@@ -51,10 +51,14 @@ async def test_system_modules_endpoint_lists_all_19_modules(
         "api",
         "communication",
         "core",
+        "execution",
         "inference",
         "intelligence",
+        "memory",
         "monitoring",
+        "reflection",
         "security",
+        "tools",
     }
 
 

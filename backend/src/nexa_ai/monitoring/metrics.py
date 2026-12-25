@@ -10,7 +10,9 @@ Privacy & cardinality guarantees:
 
 from __future__ import annotations
 
+import math
 import threading
+from collections import deque
 from typing import Literal
 
 from pydantic import BaseModel
@@ -94,6 +96,17 @@ class OperationalMetricsSnapshot(BaseModel):
     payload_too_large_413: int
     invalid_content_length_400: int
     validation_errors_422: int
+    http_latency_p50_ms: float | None = None
+    http_latency_p95_ms: float | None = None
+
+
+def _compute_percentile(sorted_values: list[float], percentile: float) -> float | None:
+    """Compute a nearest-rank percentile from pre-sorted latency samples in milliseconds."""
+    if not sorted_values:
+        return None
+    rank_idx = math.ceil((percentile / 100.0) * len(sorted_values)) - 1
+    clamped_idx = max(0, min(len(sorted_values) - 1, rank_idx))
+    return round(sorted_values[clamped_idx], 2)
 
 
 class OperationalMetrics:
@@ -108,6 +121,7 @@ class OperationalMetrics:
         self._http_status_classes: dict[StatusClassLabel, int] = {}
         self._known_routes: set[str] = set()
         self._http_routes: dict[tuple[HttpMethodLabel, str, StatusClassLabel], int] = {}
+        self._http_latencies_ms: deque[float] = deque(maxlen=512)
         self._audit_events: dict[str, int] = {}
         self._throttle_events: dict[str, int] = {}
         self._turns_completed = 0
@@ -126,6 +140,7 @@ class OperationalMetrics:
         method: str,
         route_template: str | None,
         status_code: int,
+        duration_ms: float | None = None,
     ) -> None:
         """Record one completed HTTP request under strict low-cardinality labels."""
         norm_method = _normalize_method(method)
@@ -137,6 +152,8 @@ class OperationalMetrics:
             self._http_status_classes[norm_status] = (
                 self._http_status_classes.get(norm_status, 0) + 1
             )
+            if duration_ms is not None and math.isfinite(duration_ms) and duration_ms >= 0.0:
+                self._http_latencies_ms.append(float(duration_ms))
 
             if not raw_route or raw_route == "unmatched":
                 route_label = "unmatched"
@@ -221,6 +238,7 @@ class OperationalMetrics:
                 )
                 for (method, route, status_cls), count in sorted(self._http_routes.items())
             ]
+            sorted_latencies = sorted(self._http_latencies_ms)
             return OperationalMetricsSnapshot(
                 http_requests_total=self._http_total,
                 http_status_classes=dict(sorted(self._http_status_classes.items())),
@@ -236,6 +254,8 @@ class OperationalMetrics:
                 payload_too_large_413=self._payload_too_large_413,
                 invalid_content_length_400=self._invalid_content_length_400,
                 validation_errors_422=self._validation_errors_422,
+                http_latency_p50_ms=_compute_percentile(sorted_latencies, 50.0),
+                http_latency_p95_ms=_compute_percentile(sorted_latencies, 95.0),
             )
 
     def reset(self) -> None:
@@ -245,6 +265,7 @@ class OperationalMetrics:
             self._http_status_classes.clear()
             self._known_routes.clear()
             self._http_routes.clear()
+            self._http_latencies_ms.clear()
             self._audit_events.clear()
             self._throttle_events.clear()
             self._turns_completed = 0

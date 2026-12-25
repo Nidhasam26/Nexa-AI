@@ -7,6 +7,7 @@ Qdrant. Neither document text nor upstream API keys are ever logged.
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import math
 import re
@@ -391,12 +392,23 @@ class GeminiEmbeddingProvider:
         self._api_key = clean_key
         self._model_id = validate_embedding_model_name(model_id)
         self._dimensions = validate_embedding_dimensions(dimensions, field="dimensions")
-        self._base_url = base_url.rstrip("/")
+        clean_base = base_url.strip().rstrip("/")
+        if not clean_base.startswith(("https://", "http://")):
+            raise EmbeddingConfigurationError(
+                "Gemini embedding base_url must start with https:// or http://."
+            )
+        self._base_url = clean_base
         if timeout_seconds <= 0.0:
             raise EmbeddingConfigurationError("Embedding timeout_seconds must be positive.")
         self._client = httpx.AsyncClient(
-            timeout=httpx.Timeout(timeout_seconds, connect=min(5.0, timeout_seconds)),
+            timeout=httpx.Timeout(timeout_seconds, connect=min(10.0, timeout_seconds)),
             transport=transport,
+        )
+
+    def __repr__(self) -> str:
+        return (
+            f"GeminiEmbeddingProvider(model_id={self._model_id!r}, "
+            f"dimensions={self._dimensions}, base_url={self._base_url!r})"
         )
 
     @property
@@ -433,14 +445,44 @@ class GeminiEmbeddingProvider:
         }
 
         try:
-            resp = await self._client.post(url, json=payload, headers=headers)
+            resp = await self._client.post(
+                url,
+                json=payload,
+                headers=headers,
+                follow_redirects=False,
+            )
         except httpx.TimeoutException as exc:
-            raise EmbeddingTimeoutError(provider=self.provider_name) from exc
-        except httpx.RequestError as exc:
-            raise EmbeddingUnavailableError(provider=self.provider_name) from exc
+            logger.warning(
+                "Gemini embedding request timed out",
+                extra={"provider": self.provider_name, "error_type": type(exc).__name__},
+            )
+            raise EmbeddingTimeoutError(provider=self.provider_name) from None
+        except httpx.HTTPError as exc:
+            logger.warning(
+                "Gemini embedding transport error",
+                extra={"provider": self.provider_name, "error_type": type(exc).__name__},
+            )
+            raise EmbeddingUnavailableError(provider=self.provider_name) from None
 
         if resp.status_code in (401, 403):
             raise EmbeddingAuthenticationError(provider=self.provider_name)
+        if resp.status_code == 400:
+            try:
+                err_json = json.loads(resp.content[:8192].decode("utf-8", errors="ignore"))
+            except ValueError:
+                err_json = None
+            err_obj = err_json.get("error") if isinstance(err_json, dict) else None
+            details = err_obj.get("details") if isinstance(err_obj, dict) else None
+            msg = err_obj.get("message") if isinstance(err_obj, dict) else None
+            is_invalid_key = (
+                isinstance(details, list)
+                and any(
+                    isinstance(d, dict) and d.get("reason") == "API_KEY_INVALID"
+                    for d in details
+                )
+            ) or (isinstance(msg, str) and "api key not valid" in msg.lower())
+            if is_invalid_key:
+                raise EmbeddingAuthenticationError(provider=self.provider_name)
         if resp.status_code == 429:
             raise EmbeddingRateLimitError(provider=self.provider_name)
         if resp.status_code >= 500:

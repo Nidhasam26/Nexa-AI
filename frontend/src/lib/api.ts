@@ -250,11 +250,11 @@ export async function apiRequest<T>(
 }
 
 export function fetchHealthReport(): Promise<HealthReport> {
-  return apiRequest<HealthReport>("/api/v1/health", { timeoutMs: 4000 });
+  return apiRequest<HealthReport>("/api/v1/health", { timeoutMs: 10000 });
 }
 
 export function fetchSystemModules(): Promise<SystemModulesReport> {
   return apiRequest<SystemModulesReport>("/api/v1/system/modules", {
-    timeoutMs: 4000,
+    timeoutMs: 10000,
   });
 }

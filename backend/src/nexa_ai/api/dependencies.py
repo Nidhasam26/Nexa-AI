@@ -5,7 +5,7 @@ import hmac
 import logging
 import socket
 import uuid
-from collections.abc import Awaitable, Callable, Generator
+from collections.abc import AsyncGenerator, Awaitable, Callable, Generator
 from dataclasses import dataclass
 from typing import cast
 from urllib.parse import urlparse
@@ -28,22 +28,31 @@ from nexa_ai.core.exceptions import (
     ServiceUnavailableError,
 )
 from nexa_ai.core.unit_of_work import create_unit_of_work
+from nexa_ai.execution import ToolExecutionEngine
 from nexa_ai.inference import InferenceProvider
-from nexa_ai.intelligence import ActiveTurnGuard, TurnOrchestrator
+from nexa_ai.intelligence import (
+    ActiveTurnGuard,
+    KnowledgeGroundingService,
+    TurnOrchestrator,
+)
 from nexa_ai.knowledge import (
     EmbeddingProvider,
     KnowledgeAcquisitionService,
     KnowledgeGraphService,
+    KnowledgeInferenceService,
+    KnowledgeRuleService,
     KnowledgeService,
     SemanticIndex,
     SemanticIndexingPolicy,
     SemanticSearchService,
 )
+from nexa_ai.memory import MemoryService
 from nexa_ai.monitoring import (
     AdminDiagnosticsService,
     OperationalMetrics,
     publish_audit_event,
 )
+from nexa_ai.research import ResearchIntelligenceService, create_research_service
 from nexa_ai.security import (
     AuditReason,
     AuthService,
@@ -239,6 +248,24 @@ def get_knowledge_graph_service(
     return KnowledgeGraphService(lambda: create_unit_of_work(db_manager))
 
 
+def get_knowledge_rule_service(
+    db_manager: DatabaseManager = Depends(get_db_manager),  # noqa: B008
+) -> KnowledgeRuleService:
+    """Provide a request-wired ``KnowledgeRuleService`` backed by the app's DB manager."""
+    if not db_manager.is_configured:
+        raise ServiceUnavailableError("Database is not configured.")
+    return KnowledgeRuleService(lambda: create_unit_of_work(db_manager))
+
+
+def get_knowledge_inference_service(
+    db_manager: DatabaseManager = Depends(get_db_manager),  # noqa: B008
+) -> KnowledgeInferenceService:
+    """Provide a request-wired ``KnowledgeInferenceService`` backed by the app's DB manager."""
+    if not db_manager.is_configured:
+        raise ServiceUnavailableError("Database is not configured.")
+    return KnowledgeInferenceService(lambda: create_unit_of_work(db_manager))
+
+
 def get_semantic_indexing_policy(
     settings: Settings = Depends(get_settings_dep),  # noqa: B008
 ) -> SemanticIndexingPolicy:
@@ -281,12 +308,84 @@ def get_semantic_search_service(
     )
 
 
+def get_knowledge_grounding_service(
+    settings: Settings = Depends(get_settings_dep),  # noqa: B008
+    knowledge_service: KnowledgeService = Depends(get_knowledge_service),  # noqa: B008
+    graph_service: KnowledgeGraphService = Depends(get_knowledge_graph_service),  # noqa: B008
+    inference_service: KnowledgeInferenceService = Depends(  # noqa: B008
+        get_knowledge_inference_service
+    ),
+    semantic_search_service: SemanticSearchService = Depends(  # noqa: B008
+        get_semantic_search_service
+    ),
+) -> KnowledgeGroundingService:
+    """Provide a request-wired ``KnowledgeGroundingService`` for opt-in grounded agent turns."""
+    return KnowledgeGroundingService(
+        knowledge_service=knowledge_service,
+        graph_service=graph_service,
+        inference_service=inference_service,
+        semantic_search_service=semantic_search_service,
+        server_enabled=settings.knowledge_grounding_enabled,
+        max_seed_entities=settings.knowledge_grounding_max_seed_entities,
+        max_facts=settings.knowledge_grounding_max_facts,
+        max_derived_facts=settings.knowledge_grounding_max_derived_facts,
+        max_semantic_hits=settings.knowledge_grounding_max_semantic_hits,
+        max_execution_seconds=settings.knowledge_grounding_max_execution_seconds,
+        semantic_timeout_seconds=settings.knowledge_grounding_semantic_timeout_seconds,
+        max_context_chars=settings.knowledge_grounding_max_context_chars,
+        semantic_score_threshold=settings.knowledge_grounding_semantic_score_threshold,
+    )
+
+
+def get_tool_execution_engine(request: Request) -> ToolExecutionEngine | None:
+    """Return the application's bounded ``ToolExecutionEngine`` when configured."""
+    engine: ToolExecutionEngine | None = getattr(
+        request.app.state,
+        "tool_execution_engine",
+        None,
+    )
+    return engine
+
+
+def get_memory_service(
+    db_manager: DatabaseManager = Depends(get_db_manager),  # noqa: B008
+) -> MemoryService:
+    """Provide a request-wired ``MemoryService`` backed by the app's DB manager."""
+    if not db_manager.is_configured:
+        raise ServiceUnavailableError("Database is not configured.")
+    return MemoryService(lambda: create_unit_of_work(db_manager))
+
+
+async def get_research_service(
+    request: Request,
+    settings: Settings = Depends(get_settings_dep),  # noqa: B008
+) -> AsyncGenerator[ResearchIntelligenceService, None]:
+    """Provide a request-wired SSRF-safe ``ResearchIntelligenceService``."""
+    app_svc = getattr(request.app.state, "research_service", None)
+    if app_svc is not None:
+        yield cast(ResearchIntelligenceService, app_svc)
+        return
+    svc = create_research_service(settings)
+    try:
+        yield svc
+    finally:
+        await svc.aclose()
+
+
 def get_turn_orchestrator(
     settings: Settings = Depends(get_settings_dep),  # noqa: B008
     conversation_service: ConversationService = Depends(get_conversation_service),  # noqa: B008
     inference_provider: InferenceProvider = Depends(get_inference_provider),  # noqa: B008
     agent_policy_resolver: AgentPolicyResolver = Depends(get_agent_policy_resolver),  # noqa: B008
     active_turn_guard: ActiveTurnGuard = Depends(get_active_turn_guard),  # noqa: B008
+    grounding_service: KnowledgeGroundingService = Depends(  # noqa: B008
+        get_knowledge_grounding_service
+    ),
+    tool_execution_engine: ToolExecutionEngine | None = Depends(  # noqa: B008
+        get_tool_execution_engine
+    ),
+    memory_service: MemoryService = Depends(get_memory_service),  # noqa: B008
+    research_service: ResearchIntelligenceService = Depends(get_research_service),  # noqa: B008
     metrics: OperationalMetrics = Depends(get_metrics),  # noqa: B008
 ) -> TurnOrchestrator:
     """Provide a request-wired ``TurnOrchestrator`` sharing the app's active-turn guard."""
@@ -302,6 +401,10 @@ def get_turn_orchestrator(
         stream_max_duration_seconds=settings.inference_stream_max_duration_seconds,
         default_system_prompt=settings.inference_system_prompt,
         agent_policy_resolver=agent_policy_resolver,
+        grounding_service=grounding_service,
+        tool_execution_engine=tool_execution_engine,
+        memory_service=memory_service,
+        research_service=research_service,
         on_turn_outcome=lambda kind, outcome: metrics.record_turn_outcome(
             kind=kind,
             outcome=outcome,
@@ -623,6 +726,46 @@ async def enforce_knowledge_query_rate_limit(
             window_seconds=float(settings.rate_limit_knowledge_query_window_seconds),
         ),
         limit_reason="knowledge_query_rate_limited",
+        actor=actor,
+        rate_limiter=rate_limiter,
+        dispatcher=dispatcher,
+    )
+
+
+async def enforce_tool_execution_rate_limit(
+    actor: ActorContext = Depends(get_actor_context),  # noqa: B008
+    settings: Settings = Depends(get_settings_dep),  # noqa: B008
+    rate_limiter: InMemoryRateLimiter = Depends(get_rate_limiter),  # noqa: B008
+    dispatcher: EventDispatcher = Depends(get_event_dispatcher),  # noqa: B008
+) -> None:
+    """Enforce per-user rate limiting on controlled tool execution calls."""
+    await _enforce_user_rate_limit(
+        key=f"tools:execute:user:{actor.user_id}",
+        policy=RateLimitPolicy(
+            max_requests=settings.rate_limit_turns_requests,
+            window_seconds=float(settings.rate_limit_turns_window_seconds),
+        ),
+        limit_reason="tool_rate_limited",
+        actor=actor,
+        rate_limiter=rate_limiter,
+        dispatcher=dispatcher,
+    )
+
+
+async def enforce_memory_mutation_rate_limit(
+    actor: ActorContext = Depends(get_actor_context),  # noqa: B008
+    settings: Settings = Depends(get_settings_dep),  # noqa: B008
+    rate_limiter: InMemoryRateLimiter = Depends(get_rate_limiter),  # noqa: B008
+    dispatcher: EventDispatcher = Depends(get_event_dispatcher),  # noqa: B008
+) -> None:
+    """Enforce per-user rate limiting on persistent memory write endpoints."""
+    await _enforce_user_rate_limit(
+        key=f"memory:mutate:user:{actor.user_id}",
+        policy=RateLimitPolicy(
+            max_requests=settings.rate_limit_knowledge_mutation_requests,
+            window_seconds=float(settings.rate_limit_knowledge_mutation_window_seconds),
+        ),
+        limit_reason="memory_rate_limited",
         actor=actor,
         rate_limiter=rate_limiter,
         dispatcher=dispatcher,

@@ -1,21 +1,38 @@
 import { NextRequest, NextResponse } from "next/server";
 import {
   DEFAULT_HSTS_MAX_AGE,
+  buildContentSecurityPolicy,
   buildFrontendHstsHeader,
+  generateCspNonce,
   parsePositiveIntEnv,
   shouldEmitFrontendHsts,
 } from "@/lib/proxyHelpers";
 
 /**
- * Runtime HTTP security middleware for HTTPS-conditional HSTS.
+ * Runtime HTTP security middleware for per-request CSP nonces and HTTPS-conditional HSTS.
  *
- * Unlike `next.config.ts` `headers()` (which is baked at `next build` time),
- * middleware evaluates `NEXA_FRONTEND_HSTS_ENABLED` and request protocol at
- * runtime so one production build works cleanly on both local HTTP and HTTPS
- * deployments without ever emitting HSTS over plain HTTP.
+ * Unlike static `next.config.ts` `headers()` (which cannot generate per-request nonces),
+ * middleware generates a cryptographic nonce on each request and propagates it to Next.js
+ * App Router rendering via `content-security-policy` / `x-nonce`, while also evaluating
+ * `NEXA_FRONTEND_HSTS_ENABLED` and request protocol at runtime.
  */
 export function middleware(request: NextRequest): NextResponse {
-  const response = NextResponse.next();
+  const nonce = generateCspNonce();
+  const csp = buildContentSecurityPolicy({
+    isProduction: process.env.NODE_ENV === "production",
+    nonce,
+  });
+
+  const requestHeaders = new Headers(request.headers);
+  requestHeaders.set("x-nonce", nonce);
+  requestHeaders.set("content-security-policy", csp);
+
+  const response = NextResponse.next({
+    request: {
+      headers: requestHeaders,
+    },
+  });
+  response.headers.set("Content-Security-Policy", csp);
 
   const hstsEnabled = process.env.NEXA_FRONTEND_HSTS_ENABLED === "true";
   const trustProxyProto =

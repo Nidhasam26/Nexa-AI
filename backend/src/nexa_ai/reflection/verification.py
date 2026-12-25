@@ -1,0 +1,254 @@
+"""Deterministic post-generation verification and bounded self-correction engine."""
+
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Final, Literal
+
+from nexa_ai.inference.contracts import GenerationConfig, InferenceMessage, InferenceRequest
+
+if TYPE_CHECKING:
+    from nexa_ai.intelligence.cognitive import CognitiveUnderstanding
+    from nexa_ai.intelligence.grounding import KnowledgeGroundingResult
+    from nexa_ai.intelligence.tool_integration import TurnToolExecutionSummary
+    from nexa_ai.research import ResearchResult
+
+VerificationStatus = Literal["verified", "corrected", "warnings"]
+VerificationSeverity = Literal["low", "medium", "high"]
+
+_CONFLICT_ACK_RE: Final[re.Pattern[str]] = re.compile(
+    r"\b(conflict|conflicting|disputed|contradict|discrepanc|inconsistent|differ|uncertain|competing)\b",
+    re.IGNORECASE,
+)
+_HALLUCINATED_AUTH_RE: Final[re.Pattern[str]] = re.compile(
+    r"\b(verified database fact proves|authoritative rule derived|confirmed in stored knowledge)\b",
+    re.IGNORECASE,
+)
+_TOOL_SUCCESS_CLAIM_RE: Final[re.Pattern[str]] = re.compile(
+    r"\b(tool (?:succeeded|completed successfully)|all tools passed)\b",
+    re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class VerificationIssue:
+    """Single deterministic verification issue discovered during draft inspection."""
+
+    code: str
+    severity: VerificationSeverity
+    message: str
+    retryable_correction: bool = True
+
+
+@dataclass(frozen=True, slots=True)
+class TurnVerificationResult:
+    """Outcome of deterministic response verification and optional self-correction."""
+
+    status: VerificationStatus
+    passed: bool
+    issues: tuple[VerificationIssue, ...] = ()
+    corrected: bool = False
+    attempts: int = 1
+
+    @property
+    def needs_correction(self) -> bool:
+        return any(issue.retryable_correction for issue in self.issues)
+
+    def to_metadata(self) -> dict[str, Any]:
+        return {
+            "status": self.status,
+            "passed": self.passed,
+            "corrected": self.corrected,
+            "attempts": self.attempts,
+            "issue_codes": [issue.code for issue in self.issues[:5]],
+        }
+
+
+def verify_turn_response(
+    draft_text: str,
+    *,
+    understanding: CognitiveUnderstanding | None = None,
+    grounding_result: KnowledgeGroundingResult | None = None,
+    tool_summary: TurnToolExecutionSummary | None = None,
+    research_result: ResearchResult | None = None,
+    attempts: int = 1,
+    corrected: bool = False,
+) -> TurnVerificationResult:
+    """Verify draft response consistency against math tools, evidence, conflicts, and format."""
+    issues: list[VerificationIssue] = []
+    text = draft_text.strip()
+
+    # 1. Exact math calculation verification when math.evaluate_expression succeeded.
+    if tool_summary is not None and tool_summary.enabled:
+        for outcome in tool_summary.outcomes:
+            rec = outcome.record
+            if rec.tool_name == "math.evaluate_expression" and outcome.result.ok:
+                data = outcome.result.data or {}
+                formatted = str(data.get("formatted", "")).strip()
+                if formatted and not re.search(rf"(?<!\w){re.escape(formatted)}(?!\w)", text):
+                    issues.append(
+                        VerificationIssue(
+                            code="math_result_mismatch",
+                            severity="high",
+                            message=(
+                                f"Exact verified calculation for {data.get('expression', 'math')} "
+                                f"is {formatted}, which was missing or differed in the draft."
+                            ),
+                            retryable_correction=True,
+                        )
+                    )
+            elif (
+                rec.tool_name == "code.analyze_snippet"
+                and outcome.result.ok
+                and outcome.result.data is not None
+                and outcome.result.data.get("syntax_valid") is False
+            ):
+                if "syntax" not in text.lower() and "error" not in text.lower():
+                    issues.append(
+                        VerificationIssue(
+                            code="code_syntax_warning_omitted",
+                            severity="medium",
+                            message=(
+                                "Static code analyzer found syntax errors not cited in draft."
+                            ),
+                            retryable_correction=True,
+                        )
+                    )
+            elif (
+                rec.status in {"failed", "denied", "timed_out", "cancelled"}
+                and _TOOL_SUCCESS_CLAIM_RE.search(text)
+            ):
+                    issues.append(
+                        VerificationIssue(
+                            code="tool_failure_misstated",
+                            severity="high",
+                            message=f"Tool '{rec.tool_name}' ended with status '{rec.status}'.",
+                            retryable_correction=True,
+                        )
+                    )
+
+    # 2. Knowledge conflicts or research discrepancies must be disclosed honestly.
+    has_kb_conflicts = bool(grounding_result is not None and grounding_result.conflicts)
+    has_res_conflicts = bool(
+        research_result is not None
+        and research_result.comparison is not None
+        and research_result.comparison.contradictions
+    )
+    if (has_kb_conflicts or has_res_conflicts) and not _CONFLICT_ACK_RE.search(text):
+        issues.append(
+            VerificationIssue(
+                code="undisclosed_conflict",
+                severity="high",
+                message=(
+                    "Unresolved knowledge or source discrepancies must be explicitly disclosed."
+                ),
+                retryable_correction=True,
+            )
+        )
+
+    # 3. Missing evidence guard for grounded knowledge turns with empty retrieval.
+    if (
+        grounding_result is not None
+        and grounding_result.enabled
+        and grounding_result.status in {"empty", "degraded"}
+        and not grounding_result.verified_facts
+        and not grounding_result.derived_facts
+        and not grounding_result.semantic_hits
+        and _HALLUCINATED_AUTH_RE.search(text)
+    ):
+        issues.append(
+            VerificationIssue(
+                code="unsupported_authority_claim",
+                severity="high",
+                message="Draft claims authoritative knowledge backing despite empty retrieval.",
+                retryable_correction=True,
+            )
+        )
+
+    # 4. Output-format constraint verification (JSON).
+    if understanding is not None and any(
+        c.kind == "output_format" and c.value == "json" for c in understanding.constraints
+    ):
+        candidate_json = text
+        if candidate_json.startswith("```"):
+            candidate_json = re.sub(
+                r"^```(?:json)?\s*|\s*```$", "", candidate_json, flags=re.IGNORECASE
+            )
+        try:
+            json.loads(candidate_json)
+        except ValueError:
+            issues.append(
+                VerificationIssue(
+                    code="json_format_violation",
+                    severity="low",
+                    message="User requested strict JSON output but draft was not valid JSON.",
+                    retryable_correction=True,
+                )
+            )
+
+    passed = len(issues) == 0
+    status: VerificationStatus = (
+        "corrected" if (passed and corrected) else ("verified" if passed else "warnings")
+    )
+    return TurnVerificationResult(
+        status=status,
+        passed=passed,
+        issues=tuple(issues),
+        corrected=corrected,
+        attempts=attempts,
+    )
+
+
+def build_self_correction_request(
+    original_request: InferenceRequest,
+    *,
+    draft_text: str,
+    issues: Sequence[VerificationIssue],
+) -> InferenceRequest:
+    """Construct a bounded single-retry self-correction request with explicit critique guidance."""
+    critique_lines = [
+        "[Verification Critique — Bounded Self-Correction]",
+        "Your previous draft failed deterministic verification checks. Revise the answer to fix:",
+    ]
+    for idx, issue in enumerate(issues[:5], start=1):
+        critique_lines.append(f"{idx}. [{issue.code}] {issue.message}")
+    critique_lines.append("Fix ONLY the listed issues faithfully without inventing new facts.")
+    critique_block = "\n".join(critique_lines)
+
+    base_sys = (original_request.config.system_instruction or "").strip()
+    updated_sys = f"{base_sys}\n\n{critique_block}" if base_sys else critique_block
+    updated_cfg = GenerationConfig(
+        model=original_request.config.model,
+        temperature=0.0,
+        max_output_tokens=original_request.config.max_output_tokens,
+        top_p=original_request.config.top_p,
+        system_instruction=updated_sys,
+    )
+    repair_messages = tuple(original_request.messages) + (
+        InferenceMessage(role="assistant", content=draft_text[:4000]),
+        InferenceMessage(
+            role="user",
+            content=(
+                "Please revise your previous response so every verification check passes."
+            ),
+        ),
+    )
+    return InferenceRequest(
+        messages=repair_messages,
+        config=updated_cfg,
+        request_id=original_request.request_id,
+        timeout_seconds=original_request.timeout_seconds,
+    )
+
+
+__all__ = [
+    "TurnVerificationResult",
+    "VerificationIssue",
+    "VerificationSeverity",
+    "VerificationStatus",
+    "build_self_correction_request",
+    "verify_turn_response",
+]

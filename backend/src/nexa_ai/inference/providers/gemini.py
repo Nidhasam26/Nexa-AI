@@ -27,7 +27,7 @@ from nexa_ai.inference.errors import (
 logger = logging.getLogger("nexa_ai.inference.gemini")
 
 DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
-DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
+DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 _MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
 
@@ -54,6 +54,26 @@ def _parse_optional_int(value: Any) -> int | None:
     if isinstance(value, int) and value >= 0:
         return value
     return None
+
+
+def _is_gemini_invalid_key_payload(raw_bytes: bytes) -> bool:
+    """Return True only when a Gemini 400 payload specifically indicates an invalid API key."""
+    if not raw_bytes:
+        return False
+    try:
+        parsed = json.loads(raw_bytes[:8192].decode("utf-8", errors="ignore"))
+    except ValueError:
+        return False
+    err = parsed.get("error") if isinstance(parsed, dict) else None
+    if not isinstance(err, dict):
+        return False
+    details = err.get("details")
+    if isinstance(details, list):
+        for item in details:
+            if isinstance(item, dict) and item.get("reason") == "API_KEY_INVALID":
+                return True
+    msg = err.get("message")
+    return isinstance(msg, str) and "api key not valid" in msg.lower()
 
 
 class GeminiInferenceProvider:
@@ -311,8 +331,9 @@ class GeminiInferenceProvider:
         retry_after_header: str | None,
         model: str,
         latency_ms: float,
+        is_invalid_api_key: bool = False,
     ) -> None:
-        if status_code in {401, 403}:
+        if status_code in {401, 403} or (status_code == 400 and is_invalid_api_key):
             logger.error(
                 "Gemini provider rejected authentication credentials",
                 extra={
@@ -390,6 +411,7 @@ class GeminiInferenceProvider:
                 url,
                 json=payload,
                 headers=headers,
+                follow_redirects=False,
                 timeout=timeout,
             )
         except httpx.TimeoutException as exc:
@@ -418,11 +440,15 @@ class GeminiInferenceProvider:
             raise InferenceUnavailableError(provider=self.provider_name) from None
 
         latency_ms = round((time.perf_counter() - start) * 1000.0, 2)
+        invalid_key = (
+            response.status_code == 400 and _is_gemini_invalid_key_payload(response.content)
+        )
         self._raise_for_upstream_status(
             status_code=response.status_code,
             retry_after_header=response.headers.get("retry-after"),
             model=model,
             latency_ms=latency_ms,
+            is_invalid_api_key=invalid_key,
         )
 
         try:
@@ -506,14 +532,31 @@ class GeminiInferenceProvider:
                 params={"alt": "sse"},
                 json=payload,
                 headers=headers,
+                follow_redirects=False,
                 timeout=timeout,
             ) as response:
                 latency_ms = round((time.perf_counter() - start) * 1000.0, 2)
+                invalid_key = False
+                if response.status_code == 400:
+                    err_chunks: list[bytes] = []
+                    total_err_bytes = 0
+                    async for err_chunk in response.aiter_bytes():
+                        if not err_chunk:
+                            continue
+                        rem = 8192 - total_err_bytes
+                        if rem <= 0:
+                            break
+                        err_chunks.append(err_chunk[:rem])
+                        total_err_bytes += min(len(err_chunk), rem)
+                        if total_err_bytes >= 8192:
+                            break
+                    invalid_key = _is_gemini_invalid_key_payload(b"".join(err_chunks))
                 self._raise_for_upstream_status(
                     status_code=response.status_code,
                     retry_after_header=response.headers.get("retry-after"),
                     model=model,
                     latency_ms=latency_ms,
+                    is_invalid_api_key=invalid_key,
                 )
 
                 data_lines: list[str] = []

@@ -1,0 +1,70 @@
+"""Nexa-AI Research Intelligence module: SSRF-safe external retrieval, comparison, and citations."""
+
+from nexa_ai.research.safety import (
+    MAX_FETCH_BYTES,
+    MAX_REDIRECTS,
+    MAX_URL_LENGTH,
+    DnsResolver,
+    default_dns_resolver,
+    extract_clean_text_from_html,
+    extract_urls_from_text,
+    validate_public_research_url,
+)
+from nexa_ai.research.search_providers import (
+    DEFAULT_BRAVE_BASE_URL,
+    DEFAULT_TAVILY_BASE_URL,
+    BraveSearchBackend,
+    SearchProviderName,
+    TavilySearchBackend,
+    create_research_search_backend,
+    create_research_service,
+)
+from nexa_ai.research.service import (
+    MAX_RESEARCH_CONTEXT_CHARS,
+    ReliabilityTier,
+    ResearchComparison,
+    ResearchContradiction,
+    ResearchIntelligenceService,
+    ResearchResult,
+    ResearchSearchBackend,
+    ResearchSourceHit,
+    ResearchStatus,
+    SearchBackendError,
+    SearchErrorReason,
+    apply_research_to_generation_config,
+    compare_research_sources,
+)
+
+MODULE_STATUS = "active"
+
+__all__ = [
+    "DEFAULT_BRAVE_BASE_URL",
+    "DEFAULT_TAVILY_BASE_URL",
+    "MAX_FETCH_BYTES",
+    "MAX_REDIRECTS",
+    "MAX_RESEARCH_CONTEXT_CHARS",
+    "MAX_URL_LENGTH",
+    "MODULE_STATUS",
+    "BraveSearchBackend",
+    "DnsResolver",
+    "ReliabilityTier",
+    "ResearchComparison",
+    "ResearchContradiction",
+    "ResearchIntelligenceService",
+    "ResearchResult",
+    "ResearchSearchBackend",
+    "ResearchSourceHit",
+    "ResearchStatus",
+    "SearchBackendError",
+    "SearchErrorReason",
+    "SearchProviderName",
+    "TavilySearchBackend",
+    "apply_research_to_generation_config",
+    "compare_research_sources",
+    "create_research_search_backend",
+    "create_research_service",
+    "default_dns_resolver",
+    "extract_clean_text_from_html",
+    "extract_urls_from_text",
+    "validate_public_research_url",
+]

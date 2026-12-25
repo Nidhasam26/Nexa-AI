@@ -747,3 +747,241 @@ def test_semantic_indexing_policy_and_atomic_outbox_enqueueing(
         )
     )
     assert dev_policy.enabled is True
+
+
+def test_object_datatype_contracts_domain_bundle_and_rollback_atomicity(
+    acq_env: tuple[
+        KnowledgeAcquisitionService,
+        KnowledgeService,
+        sessionmaker[Session],
+        uuid.UUID,
+        uuid.UUID,
+    ],
+) -> None:
+    acq_svc, _kb_svc, session_factory, user_a, _user_b = acq_env
+
+    # Seed pre-existing baseline document/knowledge to confirm preservation across failed bundles.
+    baseline = acq_svc.ingest_document(
+        DocumentIngestionInput(
+            title="Baseline Preservation Doc",
+            format="plain_text",
+            content="Existing knowledge base record.",
+        ),
+        actor_user_id=user_a,
+    )
+
+    # All five contractually supported literal object_datatype values succeed together.
+    all_supported_json = json.dumps(
+        {
+            "entities": [{"slug": "sensor-1", "name": "Sensor 1", "entity_type": "device"}],
+            "relations": [
+                {"slug": "label", "name": "Label"},
+                {"slug": "reading", "name": "Reading"},
+                {"slug": "active", "name": "Active"},
+                {"slug": "calibrated-at", "name": "Calibrated At"},
+                {"slug": "thresholds", "name": "Thresholds"},
+            ],
+            "facts": [
+                {
+                    "subject_slug": "sensor-1",
+                    "relation_slug": "label",
+                    "object_value": "North Wing",
+                    "object_datatype": "string",
+                },
+                {
+                    "subject_slug": "sensor-1",
+                    "relation_slug": "reading",
+                    "object_value": "42.5",
+                    "object_datatype": "number",
+                },
+                {
+                    "subject_slug": "sensor-1",
+                    "relation_slug": "active",
+                    "object_value": "true",
+                    "object_datatype": "boolean",
+                },
+                {
+                    "subject_slug": "sensor-1",
+                    "relation_slug": "calibrated-at",
+                    "object_value": "2026-12-25T10:00:00Z",
+                    "object_datatype": "datetime",
+                },
+                {
+                    "subject_slug": "sensor-1",
+                    "relation_slug": "thresholds",
+                    "object_value": '{"min": 10, "max": 90}',
+                    "object_datatype": "json",
+                },
+            ],
+        }
+    )
+    supported_res = acq_svc.ingest_json_bundle(
+        title="All Supported Datatypes",
+        raw_json=all_supported_json,
+        actor_user_id=user_a,
+    )
+    assert supported_res.facts_created == 5
+
+    # Unsupported datatypes, raw numeric literals, and mixed object_slug/datatype fail cleanly
+    # and never leave partial sources, entities, relations, or facts behind.
+    bad_payloads = [
+        json.dumps(
+            {
+                "entities": [
+                    {"slug": "student-bad", "name": "Student Bad", "entity_type": "student"},
+                    {"slug": "section-bad", "name": "Section Bad", "entity_type": "section"},
+                ],
+                "relations": [{"slug": "belongs-to-bad", "name": "Belongs To"}],
+                "facts": [
+                    {
+                        "subject_slug": "student-bad",
+                        "relation_slug": "belongs-to-bad",
+                        "object_value": "section-bad",
+                        "object_datatype": "entity_ref",
+                    }
+                ],
+            }
+        ),
+        json.dumps(
+            {
+                "entities": [
+                    {"slug": "student-int", "name": "Student Int", "entity_type": "student"}
+                ],
+                "relations": [{"slug": "attendance-int", "name": "Attendance"}],
+                "facts": [
+                    {
+                        "subject_slug": "student-int",
+                        "relation_slug": "attendance-int",
+                        "object_value": "68",
+                        "object_datatype": "integer",
+                    }
+                ],
+            }
+        ),
+        json.dumps(
+            {
+                "entities": [
+                    {"slug": "student-raw", "name": "Student Raw", "entity_type": "student"}
+                ],
+                "relations": [{"slug": "attendance-raw", "name": "Attendance"}],
+                "facts": [
+                    {
+                        "subject_slug": "student-raw",
+                        "relation_slug": "attendance-raw",
+                        "object_value": 68,
+                        "object_datatype": "number",
+                    }
+                ],
+            }
+        ),
+        json.dumps(
+            {
+                "entities": [
+                    {"slug": "student-mix", "name": "Student Mix", "entity_type": "student"},
+                    {"slug": "section-mix", "name": "Section Mix", "entity_type": "section"},
+                ],
+                "relations": [{"slug": "belongs-to-mix", "name": "Belongs To"}],
+                "facts": [
+                    {
+                        "subject_slug": "student-mix",
+                        "relation_slug": "belongs-to-mix",
+                        "object_slug": "section-mix",
+                        "object_datatype": "string",
+                    }
+                ],
+            }
+        ),
+    ]
+    for bad_json in bad_payloads:
+        with pytest.raises(ValidationError):
+            acq_svc.ingest_json_bundle(
+                title="Invalid Datatype Bundle",
+                raw_json=bad_json,
+                actor_user_id=user_a,
+            )
+
+    with session_factory() as session:
+        assert (
+            session.query(KnowledgeSource)
+            .filter(KnowledgeSource.id == baseline.source.id, KnowledgeSource.status == "active")
+            .count()
+            == 1
+        )
+        assert (
+            session.query(KnowledgeSource)
+            .filter(KnowledgeSource.title == "Invalid Datatype Bundle")
+            .count()
+            == 0
+        )
+        assert (
+            session.query(KnowledgeEntity)
+            .filter(
+                KnowledgeEntity.slug.in_(
+                    ["student-bad", "student-int", "student-raw", "student-mix"]
+                )
+            )
+            .count()
+            == 0
+        )
+
+    # Exact corrected Student / Section Q / Dr. Velk / Attendance JSON bundle succeeds atomically.
+    corrected_student_bundle = json.dumps(
+        {
+            "entities": [
+                {"slug": "student", "name": "Student", "entity_type": "student"},
+                {"slug": "section-q", "name": "Section Q", "entity_type": "section"},
+                {"slug": "dr-velk", "name": "Dr. Velk", "entity_type": "faculty"},
+            ],
+            "relations": [
+                {"slug": "attendance", "name": "Attendance", "is_functional": True},
+                {"slug": "belongs-to", "name": "Belongs To"},
+                {"slug": "mentored-by", "name": "Mentored By"},
+                {
+                    "slug": "min-attendance-requirement",
+                    "name": "Minimum Attendance Requirement",
+                    "is_functional": True,
+                },
+            ],
+            "facts": [
+                {
+                    "subject_slug": "student",
+                    "relation_slug": "attendance",
+                    "object_value": "68",
+                    "object_datatype": "number",
+                    "verification_status": "verified",
+                    "excerpt": "Student attendance: 68",
+                },
+                {
+                    "subject_slug": "student",
+                    "relation_slug": "belongs-to",
+                    "object_slug": "section-q",
+                    "verification_status": "verified",
+                    "excerpt": "Student belongs to Section Q",
+                },
+                {
+                    "subject_slug": "section-q",
+                    "relation_slug": "mentored-by",
+                    "object_slug": "dr-velk",
+                    "verification_status": "verified",
+                    "excerpt": "Section Q mentored by Dr. Velk",
+                },
+                {
+                    "subject_slug": "section-q",
+                    "relation_slug": "min-attendance-requirement",
+                    "object_value": "75",
+                    "object_datatype": "number",
+                    "verification_status": "verified",
+                    "excerpt": "Minimum attendance requirement: 75",
+                },
+            ],
+        }
+    )
+    student_res = acq_svc.ingest_json_bundle(
+        title="Section Q Attendance Policy",
+        raw_json=corrected_student_bundle,
+        actor_user_id=user_a,
+    )
+    assert student_res.deduplicated is False
+    assert student_res.entities_created == 3
+    assert student_res.relations_created == 4
+    assert student_res.facts_created == 4

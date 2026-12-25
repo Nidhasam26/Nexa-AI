@@ -105,3 +105,11 @@ logs/
 ehthumbs.db
 Thumbs.db
 Desktop.ini
+
+# Next.js Generated & Local Backup Artifacts
+frontend/AGENTS.md
+*.dump
+*.dump.enc
+*.snapshot
+*.snapshot.enc
+*.sha256

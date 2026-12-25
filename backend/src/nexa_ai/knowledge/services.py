@@ -517,6 +517,19 @@ class KnowledgeRelationPage:
 
 
 @dataclass(frozen=True, slots=True)
+class DocumentSegmentSearchHit:
+    """Authoritative PostgreSQL lexical search hit over active document segments."""
+
+    segment_id: uuid.UUID
+    source: KnowledgeSourceSpec
+    content: str
+    segment_index: int
+    locator: str
+    matched_terms: int
+    score: float
+
+
+@dataclass(frozen=True, slots=True)
 class KnowledgeSourcePage:
     """Paginated slice of immutable ``KnowledgeSourceSpec`` items."""
 
@@ -1518,4 +1531,124 @@ class KnowledgeService:
                 total=page.total,
                 limit=page.limit,
                 offset=page.offset,
+            )
+
+    def search_facts_by_terms(
+        self,
+        terms: Sequence[str],
+        *,
+        actor_user_id: uuid.UUID | None = None,
+        include_system: bool = True,
+        limit: int = 15,
+    ) -> tuple[KnowledgeFactSpec, ...]:
+        """Search visible active non-deprecated facts by entity, relation, value, or evidence."""
+        if isinstance(terms, (str, bytes)) or not isinstance(terms, Sequence):
+            raise ValidationError(
+                "terms must be a sequence of strings.",
+                details={"field": "terms"},
+            )
+        if not isinstance(include_system, bool):
+            raise ValidationError("include_system must be a boolean.")
+        if isinstance(limit, bool) or not isinstance(limit, int) or not (1 <= limit <= 50):
+            raise ValidationError(
+                "limit must be an integer between 1 and 50.",
+                details={"field": "limit"},
+            )
+        with self._uow_factory() as uow:
+            fact_repo = KnowledgeFactRepository(uow.session)
+            facts = fact_repo.search_visible_facts_by_terms(
+                terms=terms,
+                actor_user_id=actor_user_id,
+                include_system=include_system,
+                limit=limit,
+            )
+            return tuple(KnowledgeFactSpec.from_orm_model(item) for item in facts)
+
+    def search_document_segments(
+        self,
+        terms: Sequence[str],
+        *,
+        actor_user_id: uuid.UUID | None = None,
+        include_system: bool = True,
+        limit: int = 5,
+    ) -> tuple[DocumentSegmentSearchHit, ...]:
+        """Search visible active document segments in PostgreSQL deterministically by terms."""
+        if isinstance(terms, (str, bytes)) or not isinstance(terms, Sequence):
+            raise ValidationError(
+                "terms must be a sequence of strings.",
+                details={"field": "terms"},
+            )
+        if not isinstance(include_system, bool):
+            raise ValidationError("include_system must be a boolean.")
+        if isinstance(limit, bool) or not isinstance(limit, int) or not (1 <= limit <= 20):
+            raise ValidationError(
+                "limit must be an integer between 1 and 20.",
+                details={"field": "limit"},
+            )
+        with self._uow_factory() as uow:
+            seg_repo = KnowledgeDocumentSegmentRepository(uow.session)
+            hits = seg_repo.search_visible_segments(
+                terms=terms,
+                actor_user_id=actor_user_id,
+                include_system=include_system,
+                limit=limit,
+            )
+            concept_count = len({t.strip().lower() for t in terms if len(t.strip()) >= 2})
+            denom = float(max(1, min(10, concept_count)))
+            return tuple(
+                DocumentSegmentSearchHit(
+                    segment_id=seg.id,
+                    source=KnowledgeSourceSpec.from_orm_model(src),
+                    content=seg.content,
+                    segment_index=seg.segment_index,
+                    locator=seg.locator,
+                    matched_terms=matched_count,
+                    score=min(1.0, round(matched_count / denom, 4)),
+                )
+                for seg, src, matched_count in hits
+            )
+
+    def list_visible_segments_for_sources(
+        self,
+        source_ids: Sequence[uuid.UUID],
+        *,
+        actor_user_id: uuid.UUID | None = None,
+        include_system: bool = True,
+        limit: int = 5,
+    ) -> tuple[DocumentSegmentSearchHit, ...]:
+        """Return active document segments for explicit source IDs within actor scope."""
+        if isinstance(source_ids, (str, bytes)) or not isinstance(source_ids, Sequence):
+            raise ValidationError(
+                "source_ids must be a sequence of UUIDs.",
+                details={"field": "source_ids"},
+            )
+        if not isinstance(include_system, bool):
+            raise ValidationError("include_system must be a boolean.")
+        if isinstance(limit, bool) or not isinstance(limit, int) or not (1 <= limit <= 20):
+            raise ValidationError(
+                "limit must be an integer between 1 and 20.",
+                details={"field": "limit"},
+            )
+        clean_ids = [sid for sid in source_ids if isinstance(sid, uuid.UUID)]
+        if not clean_ids:
+            return ()
+        with self._uow_factory() as uow:
+            seg_repo = KnowledgeDocumentSegmentRepository(uow.session)
+            rows = seg_repo.list_visible_segments_for_sources(
+                source_ids=clean_ids,
+                actor_user_id=actor_user_id,
+                include_system=include_system,
+                limit=limit,
+            )
+            return tuple(
+                DocumentSegmentSearchHit(
+                    segment_id=seg.id,
+                    source=KnowledgeSourceSpec.from_orm_model(src),
+                    content=seg.content,
+                    segment_index=seg.segment_index,
+                    locator=seg.locator,
+                    matched_terms=1,
+                    score=1.0,
+                )
+                for seg, src in rows
             )

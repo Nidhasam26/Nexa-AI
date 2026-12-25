@@ -4,7 +4,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal, Self
 
-from pydantic import Field, SecretStr, model_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # Resolve repository root `.env` if present, without requiring it to exist.
@@ -487,7 +487,7 @@ class Settings(BaseSettings):
         max_length=128,
         description=(
             "Default model identifier for the configured inference provider. "
-            "Defaults to 'gemini-2.5-flash' for Gemini and 'nexa-mock-v1' for mock."
+            "Defaults to 'gemini-3.5-flash-lite' for Gemini and 'nexa-mock-v1' for mock."
         ),
     )
     inference_timeout_seconds: float = Field(
@@ -562,6 +562,105 @@ class Settings(BaseSettings):
         le=8192,
         description="Maximum permitted character length for agent system instructions.",
     )
+    knowledge_grounding_enabled: bool = Field(
+        default=True,
+        description=(
+            "Master server switch enabling opt-in knowledge-grounded agent execution "
+            "(agents must still explicitly opt in via metadata['knowledge']['enabled']=true)."
+        ),
+    )
+    knowledge_grounding_max_execution_seconds: float = Field(
+        default=2.0,
+        ge=0.1,
+        le=10.0,
+        description="Maximum deterministic inference execution seconds per grounded agent turn.",
+    )
+    knowledge_grounding_semantic_timeout_seconds: float = Field(
+        default=2.0,
+        ge=0.1,
+        le=10.0,
+        description="Maximum semantic search timeout seconds per grounded agent turn.",
+    )
+    knowledge_grounding_max_context_chars: int = Field(
+        default=6000,
+        ge=1024,
+        le=16_384,
+        description=(
+            "Maximum character length of the grounded knowledge context injected into "
+            "model system instructions."
+        ),
+    )
+    knowledge_grounding_max_seed_entities: int = Field(
+        default=5,
+        ge=1,
+        le=20,
+        description="Maximum seed entities matched during agent perception per turn.",
+    )
+    research_enabled: bool = Field(
+        default=False,
+        description=(
+            "Enable bounded outbound HTTPS/HTTP research fetching for public URLs and "
+            "configured web-research backends."
+        ),
+    )
+    research_timeout_seconds: float = Field(
+        default=5.0,
+        ge=0.5,
+        le=30.0,
+        description="Maximum HTTP timeout in seconds per outbound research fetch.",
+    )
+    research_max_sources: int = Field(
+        default=5,
+        ge=1,
+        le=10,
+        description="Maximum number of web sources retained per research turn.",
+    )
+    research_search_provider: Literal["none", "tavily", "brave"] = Field(
+        default="none",
+        description=(
+            "External web search provider for open-web research "
+            "('none', 'tavily', 'brave')."
+        ),
+    )
+    research_search_api_key: SecretStr | None = Field(
+        default=None,
+        description=(
+            "API key for configured external web search provider when "
+            "NEXA_RESEARCH_ENABLED=true and NEXA_RESEARCH_SEARCH_PROVIDER!='none'."
+        ),
+    )
+    research_search_base_url: str | None = Field(
+        default=None,
+        max_length=256,
+        description="Optional REST endpoint override for configured web search provider.",
+    )
+    knowledge_grounding_max_facts: int = Field(
+        default=25,
+        ge=1,
+        le=100,
+        description="Maximum structured facts selected into model context per turn.",
+    )
+    knowledge_grounding_max_derived_facts: int = Field(
+        default=25,
+        ge=1,
+        le=100,
+        description="Maximum deterministically derived facts selected into model context per turn.",
+    )
+    knowledge_grounding_max_semantic_hits: int = Field(
+        default=5,
+        ge=1,
+        le=20,
+        description="Maximum semantic document excerpts selected into model context per turn.",
+    )
+    knowledge_grounding_semantic_score_threshold: float | None = Field(
+        default=None,
+        ge=-1.0,
+        le=1.0,
+        description=(
+            "Optional minimum cosine similarity score required for semantic vector hits "
+            "during grounded turns."
+        ),
+    )
     gemini_api_key: SecretStr | None = Field(
         default=None,
         description="Google Gemini API key (required when NEXA_INFERENCE_PROVIDER='gemini').",
@@ -572,6 +671,13 @@ class Settings(BaseSettings):
         max_length=256,
         description="Base URL for Google Gemini Generative Language REST API.",
     )
+
+    @field_validator("knowledge_grounding_semantic_score_threshold", mode="before")
+    @classmethod
+    def _coerce_blank_optional_float(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
 
     @model_validator(mode="after")
     def _validate_timeout_relationships(self) -> Self:
@@ -687,7 +793,7 @@ class Settings(BaseSettings):
         if self.inference_default_model and self.inference_default_model.strip():
             return self.inference_default_model.strip()
         if self.inference_provider == "gemini":
-            return "gemini-2.5-flash"
+            return "gemini-3.5-flash-lite"
         return "nexa-mock-v1"
 
     @property

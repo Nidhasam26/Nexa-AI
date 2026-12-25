@@ -7,7 +7,7 @@ from collections.abc import Sequence
 from datetime import datetime, timedelta
 from typing import Final, Literal
 
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import and_, case, exists, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, aliased, selectinload
 from sqlalchemy.orm.util import AliasedClass
@@ -35,6 +35,7 @@ from nexa_ai.knowledge.models import (
     KnowledgeFact,
     KnowledgeFactEvidence,
     KnowledgeRelation,
+    KnowledgeRule,
     KnowledgeSemanticOutbox,
     KnowledgeSource,
 )
@@ -53,6 +54,56 @@ OUTBOX_STATUS_VALUES: Final[tuple[OutboxStatus, ...]] = (
 
 def _escape_like_pattern(raw: str) -> str:
     return raw.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _expand_term_variants(raw_term: str) -> tuple[str, ...]:
+    """Generate conservative lowercase morphological and delimiter variants for matching."""
+    base = raw_term.strip().lower()
+    if len(base) < 2:
+        return ()
+    variants: list[str] = [base]
+
+    def _add(candidate: str) -> None:
+        if len(candidate) >= 2 and candidate not in variants:
+            variants.append(candidate)
+
+    if "-" in base or "_" in base:
+        spaced = base.replace("-", " ").replace("_", " ").strip()
+        _add(spaced)
+    elif " " in base:
+        hyphenated = "-".join(part for part in base.split() if part)
+        _add(hyphenated)
+
+    if len(base) >= 5 and base.endswith("ies"):
+        _add(base[:-3] + "y")
+    elif len(base) >= 5 and base.endswith(("ches", "shes", "xes", "zes", "sses")):
+        _add(base[:-2])
+    elif len(base) >= 4 and base.endswith("s") and not base.endswith(("ss", "us", "is")):
+        _add(base[:-1])
+
+    return tuple(variants[:4])
+
+
+def _build_term_groups(
+    terms: Sequence[str],
+    *,
+    max_groups: int = 10,
+) -> tuple[tuple[str, ...], ...]:
+    """Group query terms by unique canonical concept while keeping bounded variant coverage."""
+    groups: list[tuple[str, ...]] = []
+    seen_variants: set[str] = set()
+    for raw_term in terms:
+        base = raw_term.strip().lower()
+        if len(base) < 2 or base in seen_variants:
+            continue
+        variants = _expand_term_variants(base)
+        if not variants or any(v in seen_variants for v in variants):
+            continue
+        seen_variants.update(variants)
+        groups.append(variants)
+        if len(groups) >= max_groups:
+            break
+    return tuple(groups)
 
 
 def _validate_scope_filter(scope: KnowledgeScope | None) -> None:
@@ -88,7 +139,8 @@ def _visibility_clause(
     | type[KnowledgeRelation]
     | type[KnowledgeSource]
     | type[KnowledgeDocumentSegment]
-    | type[KnowledgeFact],
+    | type[KnowledgeFact]
+    | type[KnowledgeRule],
     *,
     actor_user_id: uuid.UUID | None,
 ) -> ColumnElement[bool]:
@@ -269,13 +321,74 @@ class KnowledgeEntityRepository:
         if total == 0 or page.offset >= total:
             return Page(items=(), total=total, limit=page.limit, offset=page.offset)
 
-        items_stmt = (
-            base_stmt.order_by(KnowledgeEntity.name.asc(), KnowledgeEntity.id.asc())
-            .limit(page.limit)
-            .offset(page.offset)
-        )
+        if trimmed:
+            lowered = trimmed.lower()
+            prefix_pattern = f"{_escape_like_pattern(lowered)}%"
+            exact_rank = case(
+                (func.lower(KnowledgeEntity.slug) == lowered, 0),
+                (func.lower(KnowledgeEntity.name) == lowered, 1),
+                (func.lower(KnowledgeEntity.slug).like(prefix_pattern, escape="\\"), 2),
+                (func.lower(KnowledgeEntity.name).like(prefix_pattern, escape="\\"), 3),
+                else_=4,
+            )
+            items_stmt = (
+                base_stmt.order_by(
+                    exact_rank.asc(),
+                    KnowledgeEntity.name.asc(),
+                    KnowledgeEntity.id.asc(),
+                )
+                .limit(page.limit)
+                .offset(page.offset)
+            )
+        else:
+            items_stmt = (
+                base_stmt.order_by(KnowledgeEntity.name.asc(), KnowledgeEntity.id.asc())
+                .limit(page.limit)
+                .offset(page.offset)
+            )
         items = tuple(self._session.scalars(items_stmt).all())
         return Page(items=items, total=total, limit=page.limit, offset=page.offset)
+
+    def list_active_for_inference(
+        self,
+        *,
+        actor_user_id: uuid.UUID | None,
+        include_system: bool = True,
+        limit: int = 2000,
+    ) -> tuple[tuple[KnowledgeEntity, ...], bool]:
+        """Return bounded active visible entities ordered deterministically for inference."""
+        if not isinstance(include_system, bool):
+            raise ValidationError(
+                "include_system must be a boolean.",
+                details={"field": "include_system"},
+            )
+        if isinstance(limit, bool) or not isinstance(limit, int) or not (1 <= limit <= 5000):
+            raise ValidationError(
+                "limit must be an integer between 1 and 5000.",
+                details={"field": "limit"},
+            )
+        if not include_system and actor_user_id is None:
+            raise ValidationError(
+                "actor_user_id is required when include_system=False.",
+                details={"field": "include_system"},
+            )
+        if include_system:
+            vis = _visibility_clause(KnowledgeEntity, actor_user_id=actor_user_id)
+        else:
+            vis = and_(
+                KnowledgeEntity.scope == "user",
+                KnowledgeEntity.owner_id == actor_user_id,
+            )
+        stmt = (
+            select(KnowledgeEntity)
+            .where(vis, KnowledgeEntity.status == "active")
+            .order_by(KnowledgeEntity.id.asc())
+            .limit(limit + 1)
+        )
+        rows = tuple(self._session.scalars(stmt).all())
+        if len(rows) > limit:
+            return rows[:limit], True
+        return rows, False
 
 
 class KnowledgeRelationRepository:
@@ -383,6 +496,47 @@ class KnowledgeRelationRepository:
         )
         items = tuple(self._session.scalars(items_stmt).all())
         return Page(items=items, total=total, limit=page.limit, offset=page.offset)
+
+    def list_active_for_inference(
+        self,
+        *,
+        actor_user_id: uuid.UUID | None,
+        include_system: bool = True,
+        limit: int = 500,
+    ) -> tuple[tuple[KnowledgeRelation, ...], bool]:
+        """Return bounded active visible relations ordered deterministically for inference."""
+        if not isinstance(include_system, bool):
+            raise ValidationError(
+                "include_system must be a boolean.",
+                details={"field": "include_system"},
+            )
+        if isinstance(limit, bool) or not isinstance(limit, int) or not (1 <= limit <= 1000):
+            raise ValidationError(
+                "limit must be an integer between 1 and 1000.",
+                details={"field": "limit"},
+            )
+        if not include_system and actor_user_id is None:
+            raise ValidationError(
+                "actor_user_id is required when include_system=False.",
+                details={"field": "include_system"},
+            )
+        if include_system:
+            vis = _visibility_clause(KnowledgeRelation, actor_user_id=actor_user_id)
+        else:
+            vis = and_(
+                KnowledgeRelation.scope == "user",
+                KnowledgeRelation.owner_id == actor_user_id,
+            )
+        stmt = (
+            select(KnowledgeRelation)
+            .where(vis, KnowledgeRelation.status == "active")
+            .order_by(KnowledgeRelation.id.asc())
+            .limit(limit + 1)
+        )
+        rows = tuple(self._session.scalars(stmt).all())
+        if len(rows) > limit:
+            return rows[:limit], True
+        return rows, False
 
 
 class KnowledgeSourceRepository:
@@ -844,6 +998,262 @@ class KnowledgeFactRepository:
             stmt = stmt.with_for_update()
         return self._session.scalars(stmt).first()
 
+    def list_active_for_inference(
+        self,
+        *,
+        actor_user_id: uuid.UUID | None,
+        include_system: bool = True,
+        as_of: datetime | None = None,
+        limit: int = 5000,
+    ) -> tuple[tuple[KnowledgeFact, ...], bool]:
+        """Return bounded active visible facts with active visible endpoints for inference."""
+        if not isinstance(include_system, bool):
+            raise ValidationError(
+                "include_system must be a boolean.",
+                details={"field": "include_system"},
+            )
+        if isinstance(limit, bool) or not isinstance(limit, int) or not (1 <= limit <= 10_000):
+            raise ValidationError(
+                "limit must be an integer between 1 and 10000.",
+                details={"field": "limit"},
+            )
+        if not include_system and actor_user_id is None:
+            raise ValidationError(
+                "actor_user_id is required when include_system=False.",
+                details={"field": "include_system"},
+            )
+
+        subject_ent = aliased(KnowledgeEntity)
+        object_ent = aliased(KnowledgeEntity)
+
+        if include_system:
+            fact_vis = _visibility_clause(KnowledgeFact, actor_user_id=actor_user_id)
+            rel_vis = _visibility_clause(KnowledgeRelation, actor_user_id=actor_user_id)
+            subj_vis = _visibility_clause(subject_ent, actor_user_id=actor_user_id)
+            obj_vis = _visibility_clause(object_ent, actor_user_id=actor_user_id)
+        else:
+            fact_vis = and_(
+                KnowledgeFact.scope == "user",
+                KnowledgeFact.owner_id == actor_user_id,
+            )
+            rel_vis = _visibility_clause(KnowledgeRelation, actor_user_id=actor_user_id)
+            subj_vis = _visibility_clause(subject_ent, actor_user_id=actor_user_id)
+            obj_vis = _visibility_clause(object_ent, actor_user_id=actor_user_id)
+
+        filters: list[AnyClause] = [
+            fact_vis,
+            KnowledgeFact.status == "active",
+            KnowledgeRelation.status == "active",
+            rel_vis,
+            subject_ent.status == "active",
+            subj_vis,
+            or_(
+                KnowledgeFact.object_entity_id.is_(None),
+                and_(
+                    object_ent.status == "active",
+                    obj_vis,
+                ),
+            ),
+        ]
+        if as_of is not None:
+            filters.append(
+                or_(KnowledgeFact.valid_from.is_(None), KnowledgeFact.valid_from <= as_of)
+            )
+            filters.append(
+                or_(KnowledgeFact.valid_until.is_(None), KnowledgeFact.valid_until >= as_of)
+            )
+
+        stmt = (
+            select(KnowledgeFact)
+            .join(KnowledgeRelation, KnowledgeFact.relation_id == KnowledgeRelation.id)
+            .join(subject_ent, KnowledgeFact.subject_entity_id == subject_ent.id)
+            .outerjoin(object_ent, KnowledgeFact.object_entity_id == object_ent.id)
+            .options(selectinload(KnowledgeFact.evidence_links))
+            .where(*filters)
+            .order_by(KnowledgeFact.created_at.asc(), KnowledgeFact.id.asc())
+            .limit(limit + 1)
+        )
+        rows = tuple(self._session.scalars(stmt).all())
+        if len(rows) > limit:
+            return rows[:limit], True
+        return rows, False
+
+    def search_visible_facts_by_terms(
+        self,
+        *,
+        terms: Sequence[str],
+        actor_user_id: uuid.UUID | None,
+        include_system: bool = True,
+        limit: int = 15,
+    ) -> tuple[KnowledgeFact, ...]:
+        """Search visible active non-deprecated facts by subject, relation, value, and evidence."""
+        if not isinstance(include_system, bool):
+            raise ValidationError(
+                "include_system must be a boolean.",
+                details={"field": "include_system"},
+            )
+        if limit <= 0:
+            return ()
+        if actor_user_id is None and not include_system:
+            return ()
+
+        term_groups = _build_term_groups(terms, max_groups=10)
+        if not term_groups:
+            return ()
+
+        subject_ent = aliased(KnowledgeEntity)
+        object_ent = aliased(KnowledgeEntity)
+
+        source_vis = (
+            _visibility_clause(KnowledgeSource, actor_user_id=actor_user_id)
+            if include_system
+            else and_(
+                KnowledgeSource.scope == "user",
+                KnowledgeSource.owner_id == actor_user_id,
+            )
+        )
+
+        group_clauses: list[AnyClause] = []
+        group_per_concept: list[AnyClause] = []
+        for variants in term_groups:
+            concept_or: list[AnyClause] = []
+            for variant in variants:
+                pattern = f"%{_escape_like_pattern(variant)}%"
+                evidence_match = exists(
+                    select(1)
+                    .select_from(KnowledgeFactEvidence)
+                    .join(KnowledgeSource, KnowledgeFactEvidence.source_id == KnowledgeSource.id)
+                    .where(
+                        KnowledgeFactEvidence.fact_id == KnowledgeFact.id,
+                        KnowledgeSource.status == "active",
+                        source_vis,
+                        or_(
+                            func.lower(KnowledgeFactEvidence.excerpt).like(pattern, escape="\\"),
+                            func.lower(KnowledgeSource.title).like(pattern, escape="\\"),
+                        ),
+                    )
+                )
+                concept_or.extend(
+                    [
+                        func.lower(subject_ent.name).like(pattern, escape="\\"),
+                        func.lower(subject_ent.slug).like(pattern, escape="\\"),
+                        func.lower(KnowledgeRelation.name).like(pattern, escape="\\"),
+                        func.lower(KnowledgeRelation.slug).like(pattern, escape="\\"),
+                        and_(
+                            KnowledgeFact.object_value.is_not(None),
+                            func.lower(KnowledgeFact.object_value).like(pattern, escape="\\"),
+                        ),
+                        and_(
+                            KnowledgeFact.object_entity_id.is_not(None),
+                            or_(
+                                func.lower(object_ent.name).like(pattern, escape="\\"),
+                                func.lower(object_ent.slug).like(pattern, escape="\\"),
+                            ),
+                        ),
+                        evidence_match,
+                    ]
+                )
+            combined_concept = or_(*concept_or)
+            group_per_concept.append(combined_concept)
+            group_clauses.append(combined_concept)
+
+        if include_system:
+            fact_vis = _visibility_clause(KnowledgeFact, actor_user_id=actor_user_id)
+        else:
+            fact_vis = and_(
+                KnowledgeFact.scope == "user",
+                KnowledgeFact.owner_id == actor_user_id,
+            )
+
+        filters: list[AnyClause] = [
+            fact_vis,
+            KnowledgeFact.status == "active",
+            KnowledgeFact.verification_status != "deprecated",
+            KnowledgeRelation.status == "active",
+            _visibility_clause(KnowledgeRelation, actor_user_id=actor_user_id),
+            subject_ent.status == "active",
+            _visibility_clause(subject_ent, actor_user_id=actor_user_id),
+            or_(
+                KnowledgeFact.object_entity_id.is_(None),
+                and_(
+                    object_ent.status == "active",
+                    _visibility_clause(object_ent, actor_user_id=actor_user_id),
+                ),
+            ),
+            or_(*group_clauses),
+        ]
+
+        bounded_limit = min(50, max(1, limit))
+        candidate_limit = min(100, max(bounded_limit * 5, 25))
+        sql_relevance = sum(
+            (case((clause, 1), else_=0) for clause in group_per_concept),
+            start=case((group_per_concept[0], 0), else_=0),
+        )
+        stmt = (
+            select(KnowledgeFact, subject_ent, KnowledgeRelation, object_ent)
+            .join(KnowledgeRelation, KnowledgeFact.relation_id == KnowledgeRelation.id)
+            .join(subject_ent, KnowledgeFact.subject_entity_id == subject_ent.id)
+            .outerjoin(object_ent, KnowledgeFact.object_entity_id == object_ent.id)
+            .options(selectinload(KnowledgeFact.evidence_links))
+            .where(*filters)
+            .order_by(sql_relevance.desc(), KnowledgeFact.confidence.desc(), KnowledgeFact.id.asc())
+            .limit(candidate_limit)
+        )
+        rows = self._session.execute(stmt).all()
+        if not rows:
+            return ()
+
+        # Batch-load active, visible evidence excerpts and source titles so scoring
+        # matches SQL predicates identically and never leaks archived/deleted sources.
+        cand_fact_ids = [fact.id for fact, _s, _r, _o in rows]
+        ev_stmt = (
+            select(
+                KnowledgeFactEvidence.fact_id,
+                KnowledgeFactEvidence.excerpt,
+                KnowledgeSource.title,
+            )
+            .join(KnowledgeSource, KnowledgeFactEvidence.source_id == KnowledgeSource.id)
+            .where(
+                KnowledgeFactEvidence.fact_id.in_(cand_fact_ids),
+                KnowledgeSource.status == "active",
+                source_vis,
+            )
+        )
+        active_ev_by_fact: dict[uuid.UUID, list[str]] = {}
+        for fid, excerpt, src_title in self._session.execute(ev_stmt).all():
+            bucket = active_ev_by_fact.setdefault(fid, [])
+            if excerpt:
+                bucket.append(excerpt)
+            if src_title:
+                bucket.append(src_title)
+
+        status_rank = {"verified": 0, "unverified": 1, "disputed": 2}
+        scored: list[tuple[int, int, float, str, KnowledgeFact]] = []
+        for fact, subj, rel, obj in rows:
+            ev_text = " ".join(active_ev_by_fact.get(fact.id, ())).lower()
+            parts = [
+                subj.name.lower(),
+                subj.slug.lower(),
+                rel.name.lower(),
+                rel.slug.lower(),
+                (fact.object_value or "").lower(),
+                obj.name.lower() if obj is not None else "",
+                obj.slug.lower() if obj is not None else "",
+                ev_text,
+            ]
+            combined = " ".join(parts)
+            concept_hits = sum(
+                1 for variants in term_groups if any(v in combined for v in variants)
+            )
+            if concept_hits <= 0:
+                continue
+            ver_rank = status_rank.get(fact.verification_status, 3)
+            scored.append(
+                (concept_hits, -ver_rank, float(fact.confidence), str(fact.id), fact)
+            )
+        scored.sort(key=lambda item: (-item[0], -item[1], -item[2], item[3]))
+        return tuple(item[4] for item in scored[:bounded_limit])
+
 
 class KnowledgeDocumentSegmentRepository:
     """Data access methods for deterministic ``KnowledgeDocumentSegment`` records."""
@@ -937,6 +1347,166 @@ class KnowledgeDocumentSegmentRepository:
         )
         rows = self._session.execute(stmt).all()
         return {seg.id: (seg, src) for seg, src in rows}
+
+    def search_visible_segments(
+        self,
+        *,
+        terms: Sequence[str],
+        actor_user_id: uuid.UUID | None,
+        include_system: bool = True,
+        limit: int = 5,
+    ) -> tuple[tuple[KnowledgeDocumentSegment, KnowledgeSource, int], ...]:
+        """Search visible active document segments in PostgreSQL by normalized query terms."""
+        if actor_user_id is None and not include_system:
+            return ()
+        term_groups = _build_term_groups(terms, max_groups=10)
+        if not term_groups or limit <= 0:
+            return ()
+
+        term_clauses = []
+        concept_clauses = []
+        for variants in term_groups:
+            per_variant: list[AnyClause] = []
+            for variant in variants:
+                pattern = f"%{_escape_like_pattern(variant)}%"
+                per_variant.append(
+                    func.lower(KnowledgeDocumentSegment.content).like(pattern, escape="\\")
+                )
+                per_variant.append(func.lower(KnowledgeSource.title).like(pattern, escape="\\"))
+            combined_var = or_(*per_variant)
+            concept_clauses.append(combined_var)
+            term_clauses.append(combined_var)
+
+        filters: list[AnyClause] = [
+            KnowledgeSource.status == "active",
+            or_(*term_clauses),
+        ]
+        if include_system:
+            filters.append(
+                _visibility_clause(KnowledgeDocumentSegment, actor_user_id=actor_user_id)
+            )
+            filters.append(_visibility_clause(KnowledgeSource, actor_user_id=actor_user_id))
+        else:
+            filters.extend(
+                [
+                    KnowledgeDocumentSegment.scope == "user",
+                    KnowledgeDocumentSegment.owner_id == actor_user_id,
+                    KnowledgeSource.scope == "user",
+                    KnowledgeSource.owner_id == actor_user_id,
+                ]
+            )
+
+        # Deduplicate raw terms before slicing so identifier/bigram signals cover all unique bases.
+        raw_bases: list[str] = []
+        seen_raw_lower: set[str] = set()
+        for raw_t in terms:
+            cleaned_t = raw_t.strip()
+            lowered_t = cleaned_t.lower()
+            if len(cleaned_t) >= 2 and lowered_t not in seen_raw_lower:
+                seen_raw_lower.add(lowered_t)
+                raw_bases.append(cleaned_t)
+                if len(raw_bases) >= 10:
+                    break
+        identifier_bases = tuple(
+            b.lower()
+            for b in raw_bases
+            if ("-" in b or "_" in b or b.isupper() or any(c.isdigit() for c in b))
+        )
+        bigrams = tuple(
+            f"{raw_bases[i].lower()} {raw_bases[i + 1].lower()}"
+            for i in range(max(0, len(raw_bases) - 1))
+        )
+
+        candidate_limit = min(120, max(limit * 12, 40))
+        sql_relevance = sum(
+            (case((clause, 1), else_=0) for clause in concept_clauses),
+            start=case((concept_clauses[0], 0), else_=0),
+        )
+        stmt = (
+            select(KnowledgeDocumentSegment, KnowledgeSource)
+            .join(KnowledgeSource, KnowledgeDocumentSegment.source_id == KnowledgeSource.id)
+            .where(*filters)
+            .order_by(
+                sql_relevance.desc(),
+                KnowledgeSource.updated_at.desc(),
+                KnowledgeDocumentSegment.segment_index.asc(),
+                KnowledgeDocumentSegment.id.asc(),
+            )
+            .limit(candidate_limit)
+        )
+        rows = self._session.execute(stmt).all()
+        scored: list[tuple[int, int, int, int, str, KnowledgeDocumentSegment, KnowledgeSource]] = []
+        for seg, src in rows:
+            content_lower = seg.content.lower()
+            title_lower = src.title.lower()
+            content_hits = sum(
+                1 for variants in term_groups if any(v in content_lower for v in variants)
+            )
+            total_hits = sum(
+                1
+                for variants in term_groups
+                if any(v in content_lower or v in title_lower for v in variants)
+            )
+            if total_hits <= 0:
+                continue
+            signal_bonus = sum(1 for tok in identifier_bases if tok in content_lower) + sum(
+                1 for bg in bigrams if bg in content_lower or bg in title_lower
+            )
+            scored.append(
+                (total_hits, content_hits, signal_bonus, -seg.segment_index, str(seg.id), seg, src)
+            )
+        scored.sort(key=lambda item: (-item[0], -item[1], -item[2], -item[3], item[4]))
+        if scored and scored[0][0] >= 3:
+            scored = [item for item in scored if item[0] >= 2]
+        return tuple((seg, src, total_hits) for total_hits, _, _, _, _, seg, src in scored[:limit])
+
+    def list_visible_segments_for_sources(
+        self,
+        *,
+        source_ids: Sequence[uuid.UUID],
+        actor_user_id: uuid.UUID | None,
+        include_system: bool = True,
+        limit: int = 5,
+    ) -> tuple[tuple[KnowledgeDocumentSegment, KnowledgeSource], ...]:
+        """Return ordered segments from active visible ``source_ids`` strictly scoped."""
+        if (actor_user_id is None and not include_system) or limit <= 0:
+            return ()
+        unique_ids = list(dict.fromkeys(source_ids))[:6]
+        if not unique_ids:
+            return ()
+
+        filters: list[AnyClause] = [
+            KnowledgeSource.id.in_(unique_ids),
+            KnowledgeSource.status == "active",
+        ]
+        if include_system:
+            filters.append(
+                _visibility_clause(KnowledgeDocumentSegment, actor_user_id=actor_user_id)
+            )
+            filters.append(_visibility_clause(KnowledgeSource, actor_user_id=actor_user_id))
+        else:
+            filters.extend(
+                [
+                    KnowledgeDocumentSegment.scope == "user",
+                    KnowledgeDocumentSegment.owner_id == actor_user_id,
+                    KnowledgeSource.scope == "user",
+                    KnowledgeSource.owner_id == actor_user_id,
+                ]
+            )
+
+        stmt = (
+            select(KnowledgeDocumentSegment, KnowledgeSource)
+            .join(KnowledgeSource, KnowledgeDocumentSegment.source_id == KnowledgeSource.id)
+            .where(*filters)
+            .order_by(
+                KnowledgeSource.updated_at.desc(),
+                KnowledgeDocumentSegment.segment_index.asc(),
+                KnowledgeDocumentSegment.id.asc(),
+            )
+            .limit(limit)
+        )
+        rows = self._session.execute(stmt).all()
+        return tuple((seg, src) for seg, src in rows)
 
 
 class KnowledgeSemanticOutboxRepository:
@@ -1550,3 +2120,225 @@ class KnowledgeSemanticOutboxRepository:
                 (src_id, data[0], data[1], data[2], data[3], tuple(data[4]))
             )
         return tuple(results)
+
+
+class KnowledgeRuleRepository:
+    """Data access methods for declarative ``KnowledgeRule`` records."""
+
+    def __init__(self, session: Session) -> None:
+        self._session = session
+
+    def add(self, rule: KnowledgeRule) -> KnowledgeRule:
+        """Stage a new ``KnowledgeRule`` instance in the current session."""
+        self._session.add(rule)
+        return rule
+
+    def get_visible_by_id(
+        self,
+        rule_id: uuid.UUID,
+        *,
+        actor_user_id: uuid.UUID | None,
+        include_deleted: bool = False,
+        for_update: bool = False,
+    ) -> KnowledgeRule | None:
+        """Return rule visible to ``actor_user_id`` or None if missing/hidden."""
+        stmt = select(KnowledgeRule).where(
+            KnowledgeRule.id == rule_id,
+            _visibility_clause(KnowledgeRule, actor_user_id=actor_user_id),
+        )
+        if not include_deleted:
+            stmt = stmt.where(KnowledgeRule.status != "deleted")
+        if for_update:
+            stmt = stmt.with_for_update().execution_options(populate_existing=True)
+        return self._session.scalars(stmt).first()
+
+    def get_by_slug(
+        self,
+        *,
+        slug: str,
+        scope: KnowledgeScope,
+        owner_id: uuid.UUID | None = None,
+        include_deleted: bool = False,
+        for_update: bool = False,
+    ) -> KnowledgeRule | None:
+        """Return rule matching exact (slug, scope, owner_id)."""
+        _validate_scope_filter(scope)
+        stmt = select(KnowledgeRule).where(
+            KnowledgeRule.slug == slug,
+            KnowledgeRule.scope == scope,
+        )
+        if scope == "system":
+            stmt = stmt.where(KnowledgeRule.owner_id.is_(None))
+        else:
+            stmt = stmt.where(KnowledgeRule.owner_id == owner_id)
+        if not include_deleted:
+            stmt = stmt.where(KnowledgeRule.status != "deleted")
+        stmt = stmt.order_by(KnowledgeRule.updated_at.desc(), KnowledgeRule.id.asc())
+        if for_update:
+            stmt = stmt.with_for_update().execution_options(populate_existing=True)
+        return self._session.scalars(stmt).first()
+
+    def list_visible(
+        self,
+        *,
+        actor_user_id: uuid.UUID | None,
+        page: PageRequest,
+        scope: KnowledgeScope | None = None,
+        status: KnowledgeStatus | None = None,
+        is_enabled: bool | None = None,
+        query: str = "",
+    ) -> Page[KnowledgeRule]:
+        """List non-deleted (or status-filtered) rules visible to ``actor_user_id``."""
+        _validate_scope_filter(scope)
+        _validate_status_filter(status)
+        if is_enabled is not None and not isinstance(is_enabled, bool):
+            raise ValidationError(
+                "is_enabled must be a boolean.",
+                details={"field": "is_enabled"},
+            )
+
+        filters: list[AnyClause] = [
+            _visibility_clause(KnowledgeRule, actor_user_id=actor_user_id)
+        ]
+        if scope is not None:
+            filters.append(KnowledgeRule.scope == scope)
+        if status is not None:
+            filters.append(KnowledgeRule.status == status)
+        else:
+            filters.append(KnowledgeRule.status != "deleted")
+        if is_enabled is not None:
+            filters.append(KnowledgeRule.is_enabled.is_(is_enabled))
+
+        trimmed = query.strip()
+        if trimmed:
+            pattern = f"%{_escape_like_pattern(trimmed.lower())}%"
+            filters.append(
+                or_(
+                    func.lower(KnowledgeRule.slug).like(pattern, escape="\\"),
+                    func.lower(KnowledgeRule.name).like(pattern, escape="\\"),
+                )
+            )
+
+        base_stmt = select(KnowledgeRule).where(*filters)
+        count_stmt = select(func.count()).select_from(base_stmt.subquery())
+        total = int(self._session.scalar(count_stmt) or 0)
+        items_stmt = (
+            base_stmt.order_by(
+                KnowledgeRule.priority.desc(),
+                KnowledgeRule.specificity.desc(),
+                KnowledgeRule.updated_at.desc(),
+                KnowledgeRule.id.asc(),
+            )
+            .limit(page.limit)
+            .offset(page.offset)
+        )
+        items = tuple(self._session.scalars(items_stmt).all())
+        return Page(items=items, total=total, limit=page.limit, offset=page.offset)
+
+    def list_runnable(
+        self,
+        *,
+        actor_user_id: uuid.UUID | None,
+        include_system: bool = True,
+        limit: int = 200,
+    ) -> tuple[KnowledgeRule, ...]:
+        """Return bounded active & enabled rules ordered deterministically for reasoning."""
+        if not isinstance(include_system, bool):
+            raise ValidationError(
+                "include_system must be a boolean.",
+                details={"field": "include_system"},
+            )
+        if isinstance(limit, bool) or not isinstance(limit, int) or not (1 <= limit <= 500):
+            raise ValidationError(
+                "limit must be an integer between 1 and 500.",
+                details={"field": "limit"},
+            )
+        if not include_system and actor_user_id is None:
+            raise ValidationError(
+                "actor_user_id is required when include_system=False.",
+                details={"field": "include_system"},
+            )
+
+        if include_system:
+            vis = _visibility_clause(KnowledgeRule, actor_user_id=actor_user_id)
+        else:
+            vis = and_(
+                KnowledgeRule.scope == "user",
+                KnowledgeRule.owner_id == actor_user_id,
+            )
+
+        stmt = (
+            select(KnowledgeRule)
+            .where(
+                vis,
+                KnowledgeRule.status == "active",
+                KnowledgeRule.is_enabled.is_(True),
+            )
+            .order_by(
+                KnowledgeRule.priority.desc(),
+                KnowledgeRule.specificity.desc(),
+                KnowledgeRule.scope.asc(),
+                KnowledgeRule.id.asc(),
+            )
+            .limit(limit)
+        )
+        return tuple(self._session.scalars(stmt).all())
+
+    def list_runnable_for_inference(
+        self,
+        *,
+        actor_user_id: uuid.UUID | None,
+        include_system: bool = True,
+        rule_ids: Sequence[uuid.UUID] | None = None,
+        limit: int = 200,
+    ) -> tuple[tuple[KnowledgeRule, ...], bool]:
+        """Return bounded active & enabled rules with SQL-level ``rule_ids`` and truncation flag."""
+        if not isinstance(include_system, bool):
+            raise ValidationError(
+                "include_system must be a boolean.",
+                details={"field": "include_system"},
+            )
+        if isinstance(limit, bool) or not isinstance(limit, int) or not (1 <= limit <= 500):
+            raise ValidationError(
+                "limit must be an integer between 1 and 500.",
+                details={"field": "limit"},
+            )
+        if not include_system and actor_user_id is None:
+            raise ValidationError(
+                "actor_user_id is required when include_system=False.",
+                details={"field": "include_system"},
+            )
+        if include_system:
+            vis = _visibility_clause(KnowledgeRule, actor_user_id=actor_user_id)
+        else:
+            vis = and_(
+                KnowledgeRule.scope == "user",
+                KnowledgeRule.owner_id == actor_user_id,
+            )
+
+        filters: list[AnyClause] = [
+            vis,
+            KnowledgeRule.status == "active",
+            KnowledgeRule.is_enabled.is_(True),
+        ]
+        if rule_ids is not None:
+            ordered_ids = sorted(set(rule_ids))
+            if not ordered_ids:
+                return (), False
+            filters.append(KnowledgeRule.id.in_(ordered_ids))
+
+        stmt = (
+            select(KnowledgeRule)
+            .where(*filters)
+            .order_by(
+                KnowledgeRule.priority.desc(),
+                KnowledgeRule.specificity.desc(),
+                KnowledgeRule.scope.asc(),
+                KnowledgeRule.id.asc(),
+            )
+            .limit(limit + 1)
+        )
+        rows = tuple(self._session.scalars(stmt).all())
+        if len(rows) > limit:
+            return rows[:limit], True
+        return rows, False

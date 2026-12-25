@@ -10,11 +10,13 @@ import {
   readBoundedRequestBody,
 } from "../../src/lib/proxyBody.ts";
 import {
+  buildContentSecurityPolicy,
   buildFrontendHstsHeader,
   classifyProxyRoute,
   computeProxyDeadlines,
   computeRemainingDeadlineMs,
   createProxyPassThroughStream,
+  generateCspNonce,
   isAllowedApiNamespace,
   resolveProxyForwardedFor,
   resolveProxyRequestId,
@@ -436,6 +438,19 @@ describe("Phase 2.5a proxy hardening, HSTS policy & absolute deadlines", () => {
       buildFrontendHstsHeader(31_536_000),
       "max-age=31536000; includeSubDomains"
     );
+
+    const n1 = generateCspNonce();
+    const n2 = generateCspNonce();
+    assert.notEqual(n1, n2);
+    assert.match(n1, /^[A-Za-z0-9+/=]{20,}$/);
+
+    const prodCsp = buildContentSecurityPolicy({ isProduction: true, nonce: n1 });
+    assert.ok(prodCsp.includes(`script-src 'self' 'nonce-${n1}' 'strict-dynamic'`));
+    assert.ok(!prodCsp.includes("'unsafe-eval'"));
+    assert.ok(!/script-src[^;]*'unsafe-inline'/.test(prodCsp));
+
+    const devCsp = buildContentSecurityPolicy({ isProduction: false, nonce: n1 });
+    assert.ok(devCsp.includes("'unsafe-eval'"));
   });
 
   it("classifies routes and computes single absolute non-restarting deadlines", () => {
@@ -703,7 +718,7 @@ describe("Phase 3.0c-2b default agent resolution & assistant provenance", () => 
     ) => boolean;
   }>("src/components/agents/AgentSelector.tsx");
 
-  const { extractAssistantMetadata } = loadTsxModule<{
+  const { extractAssistantMetadata } = loadAliasTsModule<{
     extractAssistantMetadata: (message: Message) => {
       provider: string;
       model: string;
@@ -712,7 +727,7 @@ describe("Phase 3.0c-2b default agent resolution & assistant provenance", () => 
       agentVersion?: number;
       agentScope?: string;
     } | null;
-  }>("src/components/chat/MessageBubble.tsx");
+  }>("src/components/chat/MessageBubble.tsx", new Map());
 
   it("selects active default system agent and falls back to null when none active", () => {
     const baseAgent: AgentResponse = {

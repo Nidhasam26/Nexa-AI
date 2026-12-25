@@ -1,24 +1,20 @@
 "use client";
 
-import { useRouter } from "next/navigation";
-import { useEffect } from "react";
-import { AuthForm } from "@/components/auth/AuthForm";
-import { useAuth } from "@/context/AuthProvider";
+import { useEffect, useState } from "react";
+import { AuthExperience } from "@/components/auth/AuthExperience";
+import type { AuthFormMode } from "@/components/auth/AuthForm";
 
 export default function LoginPage() {
-  const router = useRouter();
-  const { status } = useAuth();
+  const [initialMode, setInitialMode] = useState<AuthFormMode>("login");
 
   useEffect(() => {
-    if (status === "authenticated") {
-      router.replace("/chat");
+    if (typeof window !== "undefined") {
+      const params = new URLSearchParams(window.location.search);
+      if (params.get("mode") === "register") {
+        setInitialMode("register");
+      }
     }
-  }, [status, router]);
+  }, []);
 
-  return (
-    <div className="flex min-h-[calc(100dvh-10rem)] flex-col items-center justify-center py-6">
-      <h1 className="sr-only">Nexa-AI Authentication</h1>
-      <AuthForm onSuccess={() => router.replace("/chat")} />
-    </div>
-  );
+  return <AuthExperience key={initialMode} initialMode={initialMode} />;
 }

@@ -1,10 +1,118 @@
-"""Tools module (scaffolded).
+"""Controlled tool contracts, authorization policies, registry, and initial definitions."""
 
-Planned responsibility: Tool capability contracts, typed schemas,
-registration, and discovery for agent-callable actions.
-Status: Not yet implemented in Phase 0 (foundation).
-"""
+from nexa_ai.tools.contracts import (
+    ADMIN_ONLY_PERMISSIONS,
+    MAX_ARRAY_ITEMS_CEILING,
+    MAX_CALLS_PER_TURN_CEILING,
+    MAX_INPUT_PAYLOAD_BYTES_CEILING,
+    MAX_OUTPUT_PAYLOAD_BYTES_CEILING,
+    MAX_SCHEMA_DEPTH,
+    MAX_SCHEMA_ENUM_VALUES,
+    MAX_SCHEMA_PROPERTIES,
+    MAX_STRING_LENGTH_CEILING,
+    MAX_TOOL_DESCRIPTION_LENGTH,
+    MAX_TOOL_NAME_LENGTH,
+    MAX_TOOL_TITLE_LENGTH,
+    MAX_TOOL_VERSION_LENGTH,
+    WRITE_PERMISSIONS,
+    ToolAvailability,
+    ToolCategory,
+    ToolExecutionClassification,
+    ToolExecutionLimits,
+    ToolFieldSchema,
+    ToolObjectSchema,
+    ToolPermission,
+    ToolPublicDescriptor,
+    ToolResult,
+    ToolSpec,
+    ToolValueType,
+)
+from nexa_ai.tools.definitions import (
+    INITIAL_TOOL_DEFINITIONS,
+    KNOWLEDGE_LOOKUP_RECORD_TOOL,
+    KNOWLEDGE_QUERY_GRAPH_TOOL,
+    KNOWLEDGE_RETRIEVE_DOCUMENTS_TOOL,
+    KNOWLEDGE_RUN_INFERENCE_TOOL,
+    KNOWLEDGE_SEARCH_ENTITIES_TOOL,
+    create_default_tool_registry,
+)
+from nexa_ai.tools.errors import (
+    DuplicateToolError,
+    ToolApprovalRequiredError,
+    ToolDisabledError,
+    ToolNotFoundError,
+    ToolPermissionDeniedError,
+    ToolValidationError,
+)
+from nexa_ai.tools.extended_definitions import (
+    CODE_ANALYZE_TOOL,
+    DOCUMENT_ANALYZE_TOOL,
+    EXTENDED_TOOL_DEFINITIONS,
+    MATH_EVALUATE_TOOL,
+    MEMORY_LOOKUP_TOOL,
+    MEMORY_PROPOSE_SAVE_TOOL,
+    RESEARCH_INSPECT_URL_TOOL,
+    create_all_executable_tool_specs,
+)
+from nexa_ai.tools.policy import (
+    ToolAuthorizationContext,
+    ToolAuthorizationDecision,
+    ToolPolicyEvaluator,
+)
+from nexa_ai.tools.registry import ToolRegistry
 
-MODULE_STATUS = "scaffolded"
+MODULE_STATUS = "active"
 
-__all__ = ["MODULE_STATUS"]
+__all__ = [
+    "ADMIN_ONLY_PERMISSIONS",
+    "CODE_ANALYZE_TOOL",
+    "DOCUMENT_ANALYZE_TOOL",
+    "EXTENDED_TOOL_DEFINITIONS",
+    "INITIAL_TOOL_DEFINITIONS",
+    "KNOWLEDGE_LOOKUP_RECORD_TOOL",
+    "KNOWLEDGE_QUERY_GRAPH_TOOL",
+    "KNOWLEDGE_RETRIEVE_DOCUMENTS_TOOL",
+    "KNOWLEDGE_RUN_INFERENCE_TOOL",
+    "KNOWLEDGE_SEARCH_ENTITIES_TOOL",
+    "MATH_EVALUATE_TOOL",
+    "MEMORY_LOOKUP_TOOL",
+    "MEMORY_PROPOSE_SAVE_TOOL",
+    "RESEARCH_INSPECT_URL_TOOL",
+    "MAX_ARRAY_ITEMS_CEILING",
+    "MAX_CALLS_PER_TURN_CEILING",
+    "MAX_INPUT_PAYLOAD_BYTES_CEILING",
+    "MAX_OUTPUT_PAYLOAD_BYTES_CEILING",
+    "MAX_SCHEMA_DEPTH",
+    "MAX_SCHEMA_ENUM_VALUES",
+    "MAX_SCHEMA_PROPERTIES",
+    "MAX_STRING_LENGTH_CEILING",
+    "MAX_TOOL_DESCRIPTION_LENGTH",
+    "MAX_TOOL_NAME_LENGTH",
+    "MAX_TOOL_TITLE_LENGTH",
+    "MAX_TOOL_VERSION_LENGTH",
+    "MODULE_STATUS",
+    "WRITE_PERMISSIONS",
+    "DuplicateToolError",
+    "ToolApprovalRequiredError",
+    "ToolAuthorizationContext",
+    "ToolAuthorizationDecision",
+    "ToolAvailability",
+    "ToolCategory",
+    "ToolDisabledError",
+    "ToolExecutionClassification",
+    "ToolExecutionLimits",
+    "ToolFieldSchema",
+    "ToolNotFoundError",
+    "ToolObjectSchema",
+    "ToolPermission",
+    "ToolPermissionDeniedError",
+    "ToolPolicyEvaluator",
+    "ToolPublicDescriptor",
+    "ToolRegistry",
+    "ToolResult",
+    "ToolSpec",
+    "ToolValidationError",
+    "ToolValueType",
+    "create_all_executable_tool_specs",
+    "create_default_tool_registry",
+]

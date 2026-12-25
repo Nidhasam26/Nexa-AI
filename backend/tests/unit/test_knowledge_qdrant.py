@@ -144,6 +144,40 @@ async def test_gemini_embedding_provider_with_mock_transport() -> None:
             await err_provider.embed(EmbeddingRequest(texts=("x",)))
         await err_provider.aclose()
 
+    bad_key_provider = GeminiEmbeddingProvider(
+        api_key="secret-embed-key",
+        dimensions=16,
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(
+                400,
+                json={
+                    "error": {
+                        "code": 400,
+                        "message": "API key not valid. Please pass a valid API key.",
+                        "details": [{"reason": "API_KEY_INVALID"}],
+                    }
+                },
+            )
+        ),
+    )
+    with pytest.raises(EmbeddingAuthenticationError) as emb_auth_err:
+        await bad_key_provider.embed(EmbeddingRequest(texts=("x",)))
+    assert "secret-embed-key" not in str(emb_auth_err.value)
+    assert emb_auth_err.value.__cause__ is None
+    await bad_key_provider.aclose()
+
+    redir_provider = GeminiEmbeddingProvider(
+        api_key="secret-embed-key",
+        dimensions=16,
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(302, headers={"location": "https://evil.example/leak"})
+        ),
+    )
+    with pytest.raises(EmbeddingResponseError):
+        await redir_provider.embed(EmbeddingRequest(texts=("x",)))
+    assert "secret-embed-key" not in repr(redir_provider)
+    await redir_provider.aclose()
+
     def _timeout_handler(_req: httpx.Request) -> httpx.Response:
         raise httpx.ReadTimeout("timed out")
 
@@ -321,12 +355,27 @@ async def test_qdrant_semantic_index_operations_and_error_handling() -> None:
 
     to_idx = QdrantSemanticIndex(
         base_url="http://127.0.0.1:6333",
+        api_key="SuperSecretQdrantKeyDoNotLeak_1234567890",
         transport=httpx.MockTransport(_timeout),
     )
-    with pytest.raises(SemanticIndexTimeoutError):
+    with pytest.raises(SemanticIndexTimeoutError) as to_exc:
         await to_idx.search(
             "col_16d",
             query_vector=[0.1] * 16,
             search_filter=SemanticSearchFilter(),
         )
+    assert "SuperSecretQdrantKeyDoNotLeak" not in str(to_exc.value)
     await to_idx.aclose()
+
+    from pydantic import SecretStr
+
+    cfg_idx = create_qdrant_semantic_index(
+        Settings(
+            _env_file=None,
+            qdrant_url="http://127.0.0.1:6333",
+            qdrant_api_key=SecretStr("ConfiguredQdrantSecretKey_9876543210"),
+        )
+    )
+    assert cfg_idx is not None
+    assert cfg_idx._client.headers.get("api-key") == "ConfiguredQdrantSecretKey_9876543210"
+    await cfg_idx.aclose()

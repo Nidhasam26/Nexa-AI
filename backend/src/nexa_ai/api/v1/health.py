@@ -1,5 +1,8 @@
 """Health, readiness, and system metadata endpoints for API v1."""
 
+from datetime import UTC, datetime
+from typing import Literal
+
 from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel
 
@@ -30,6 +33,15 @@ class ModuleInfoResponse(BaseModel):
     responsibility: str
 
 
+class LivenessReport(BaseModel):
+    """Zero-dependency process liveness response model."""
+
+    status: Literal["alive"]
+    service: str
+    version: str
+    timestamp: datetime
+
+
 class SystemModulesResponse(BaseModel):
     """Inventory of Nexa-AI modular monolith packages."""
 
@@ -40,6 +52,22 @@ class SystemModulesResponse(BaseModel):
     active_modules: int
     scaffolded_modules: int
     modules: list[ModuleInfoResponse]
+
+
+@router.get(
+    "/health/live",
+    response_model=LivenessReport,
+    summary="Zero-dependency process liveness check",
+)
+async def liveness_check(request: Request) -> LivenessReport:
+    """Return instantaneous process liveness without external DB or Qdrant I/O."""
+    settings = request.app.state.settings
+    return LivenessReport(
+        status="alive",
+        service=settings.app_name,
+        version=__version__,
+        timestamp=datetime.now(tz=UTC),
+    )
 
 
 @router.get("/health", response_model=HealthReport, summary="Service health check")

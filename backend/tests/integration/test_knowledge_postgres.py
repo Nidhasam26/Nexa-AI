@@ -25,6 +25,18 @@ from nexa_ai.core.exceptions import ConflictError, NotFoundError, ValidationErro
 from nexa_ai.core.migrations import build_alembic_config, get_migration_heads
 from nexa_ai.core.orm import utc_now
 from nexa_ai.core.unit_of_work import UnitOfWork, create_unit_of_work
+from nexa_ai.knowledge import (
+    AndNode,
+    AssertFactConclusion,
+    BackwardChainQuery,
+    EmitFlagConclusion,
+    EntityTypeNode,
+    FactPatternNode,
+    KnowledgeInferenceService,
+    KnowledgeRuleService,
+    LiteralTerm,
+    VarTerm,
+)
 from nexa_ai.knowledge.acquisition import (
     DocumentIngestionInput,
     EntityDraft,
@@ -42,6 +54,7 @@ from nexa_ai.knowledge.graph import (
 )
 from nexa_ai.knowledge.models import (
     KnowledgeEntity,
+    KnowledgeRule,
     KnowledgeSemanticOutbox,
     KnowledgeSource,
 )
@@ -52,8 +65,9 @@ from nexa_ai.security.models import User
 
 pytestmark = pytest.mark.integration
 
-_PREVIOUS_REVISION = "b8c9d0e1f2a3"
-_CURRENT_KNOWLEDGE_REVISION = "c9d0e1f2a3b4"
+_PREVIOUS_REVISION = "c9d0e1f2a3b4"
+_CURRENT_KNOWLEDGE_REVISION = "d0e1f2a3b4c5"
+_CURRENT_HEAD_REVISION = "e1f2a3b4c5d6"
 
 
 def test_knowledge_schema_constraints_and_jsonb_on_live_postgres(
@@ -286,10 +300,10 @@ def test_knowledge_alembic_downgrade_and_upgrade_roundtrip(
     cfg = build_alembic_config(
         database_url=live_postgres_settings.database_url.get_secret_value()
     )
-    assert get_migration_heads(cfg) == (_CURRENT_KNOWLEDGE_REVISION,)
+    assert get_migration_heads(cfg) == (_CURRENT_HEAD_REVISION,)
     try:
         command.downgrade(cfg, _PREVIOUS_REVISION)
-        command.upgrade(cfg, _CURRENT_KNOWLEDGE_REVISION)
+        command.upgrade(cfg, _CURRENT_HEAD_REVISION)
     except Exception:
         command.upgrade(cfg, "head")
         raise
@@ -2400,3 +2414,1312 @@ async def test_knowledge_api_postgres_archive_graph_pagination_semantic_reauth_a
             relation_ids=created_relation_ids,
             source_ids=created_source_ids,
         )
+
+
+def test_knowledge_rules_constraints_partial_indexes_and_concurrency_on_postgres(
+    live_postgres_settings: Settings,
+) -> None:
+    manager = create_database_manager(live_postgres_settings)
+    engine = manager.get_engine()
+    session_factory = sessionmaker(bind=engine, class_=Session, expire_on_commit=False)
+    tag = uuid.uuid4().hex[:10]
+    uid_a = uuid.uuid4()
+    uid_b = uuid.uuid4()
+    created_sys_rule_ids: list[uuid.UUID] = []
+
+    try:
+        with engine.connect() as conn:
+            col_types = {
+                (r[0], r[1]): r[2]
+                for r in conn.execute(
+                    text(
+                        """
+                        SELECT table_name, column_name, data_type
+                        FROM information_schema.columns
+                        WHERE table_schema = 'public'
+                          AND table_name = 'knowledge_rules'
+                        """
+                    )
+                ).fetchall()
+            }
+            assert col_types[("knowledge_rules", "condition_ast")] == "jsonb"
+            assert col_types[("knowledge_rules", "conclusions_ast")] == "jsonb"
+            assert col_types[("knowledge_rules", "metadata")] == "jsonb"
+
+        with session_factory() as session:
+            session.add_all(
+                [
+                    User(
+                        id=uid_a,
+                        email=f"krule_a_{tag}@example.com",
+                        display_name="Rule PG A",
+                        role="user",
+                        status="active",
+                    ),
+                    User(
+                        id=uid_b,
+                        email=f"krule_b_{tag}@example.com",
+                        display_name="Rule PG B",
+                        role="user",
+                        status="active",
+                    ),
+                ]
+            )
+            session.commit()
+
+        # Verify DB CHECK constraints directly on PostgreSQL.
+        base_cond = {
+            "node_type": "entity_type",
+            "entity": {"kind": "var", "name": "?x"},
+            "entity_type": "service",
+        }
+        base_concl = [
+            {
+                "conclusion_type": "emit_flag",
+                "flag_code": "checked",
+                "target": {"kind": "var", "name": "?x"},
+                "severity": "info",
+                "message_template": "",
+            }
+        ]
+        bad_rows = [
+            # scope_owner_consistent
+            KnowledgeRule(
+                slug=f"bad-sys-owner-{tag}",
+                name="Bad Sys",
+                scope="system",
+                owner_id=uid_a,
+                condition_ast=base_cond,
+                conclusions_ast=base_concl,
+            ),
+            # enabled_requires_active
+            KnowledgeRule(
+                slug=f"bad-arch-enabled-{tag}",
+                name="Bad Enabled",
+                scope="user",
+                owner_id=uid_a,
+                status="archived",
+                is_enabled=True,
+                condition_ast=base_cond,
+                conclusions_ast=base_concl,
+            ),
+            # priority_range
+            KnowledgeRule(
+                slug=f"bad-prio-{tag}",
+                name="Bad Priority",
+                scope="user",
+                owner_id=uid_a,
+                priority=1001,
+                condition_ast=base_cond,
+                conclusions_ast=base_concl,
+            ),
+            # source_locator_consistent
+            KnowledgeRule(
+                slug=f"bad-loc-{tag}",
+                name="Bad Locator",
+                scope="user",
+                owner_id=uid_a,
+                source_id=None,
+                source_locator="orphan-loc",
+                condition_ast=base_cond,
+                conclusions_ast=base_concl,
+            ),
+            # deleted_at_consistent
+            KnowledgeRule(
+                slug=f"bad-del-{tag}",
+                name="Bad DeletedAt",
+                scope="user",
+                owner_id=uid_a,
+                status="active",
+                deleted_at=utc_now(),
+                condition_ast=base_cond,
+                conclusions_ast=base_concl,
+            ),
+        ]
+        for bad_rule in bad_rows:
+            with session_factory() as session:
+                session.add(bad_rule)
+                with pytest.raises(IntegrityError):
+                    session.commit()
+                session.rollback()
+
+        svc = KnowledgeService(lambda: UnitOfWork(session_factory=session_factory))
+        rule_svc = KnowledgeRuleService(lambda: UnitOfWork(session_factory=session_factory))
+
+        src_a = svc.create_source(
+            source_type="manual",
+            title=f"Rule PG Source {tag}",
+            scope="user",
+            actor_user_id=uid_a,
+        )
+        cond = EntityTypeNode(entity=VarTerm("?x"), entity_type="service")
+        concls = [EmitFlagConclusion(flag_code=f"flag-{tag}", target=VarTerm("?x"))]
+
+        # Concurrent duplicate slug creation -> strictly 1 created, 1 ConflictError.
+        race_slug = f"race-rule-{tag}"
+        barrier_slug = threading.Barrier(2)
+
+        def _create_dup(idx: int) -> str:
+            barrier_slug.wait(timeout=5)
+            try:
+                rule_svc.create_rule(
+                    slug=race_slug,
+                    name=f"Race Rule {idx}",
+                    condition=cond,
+                    conclusions=concls,
+                    priority=20,
+                    source_id=src_a.id,
+                    source_locator=f"line-{idx}",
+                    scope="user",
+                    actor_user_id=uid_a,
+                )
+                return "ok"
+            except ConflictError as exc:
+                assert exc.error_code == "knowledge_rule_slug_conflict"
+                return "conflict"
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            slug_res = list(pool.map(_create_dup, [1, 2]))
+        assert sorted(slug_res) == ["conflict", "ok"]
+
+        # Same slug for User B succeeds (owner partial unique index separation).
+        rule_b = rule_svc.create_rule(
+            slug=race_slug,
+            name="User B Rule",
+            condition=cond,
+            conclusions=concls,
+            priority=10,
+            scope="user",
+            actor_user_id=uid_b,
+        )
+        assert rule_b.owner_id == uid_b
+
+        # System rule & list_runnable ordering.
+        sys_rule = rule_svc.create_rule(
+            slug=f"sys-race-rule-{tag}",
+            name="System PG Rule",
+            condition=cond,
+            conclusions=concls,
+            priority=100,
+            scope="system",
+            is_admin=True,
+        )
+        created_sys_rule_ids.append(sys_rule.id)
+
+        runnable_a = rule_svc.list_runnable_rules(actor_user_id=uid_a, include_system=True)
+        runnable_ids = [r.id for r in runnable_a if tag in r.slug]
+        assert runnable_ids[0] == sys_rule.id
+        assert len(runnable_ids) == 2
+
+        user_a_rule = [r for r in runnable_a if r.slug == race_slug][0]
+
+        # Concurrent optimistic version updates on PostgreSQL -> strictly 1 ok, 1 ConflictError.
+        barrier_ver = threading.Barrier(2)
+
+        def _update_prio(prio: int) -> str:
+            barrier_ver.wait(timeout=5)
+            try:
+                rule_svc.update_rule(
+                    user_a_rule.id,
+                    expected_version=1,
+                    priority=prio,
+                    actor_user_id=uid_a,
+                )
+                return "ok"
+            except ConflictError as exc:
+                assert exc.error_code == "knowledge_version_conflict"
+                return "conflict"
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            ver_res = list(pool.map(_update_prio, [30, 40]))
+        assert sorted(ver_res) == ["conflict", "ok"]
+
+        # Archive forces is_enabled=False; delete frees slug for reuse on partial index.
+        archived = rule_svc.archive_rule(
+            user_a_rule.id,
+            expected_version=2,
+            actor_user_id=uid_a,
+        )
+        assert archived.status == "archived"
+        assert archived.is_enabled is False
+
+        with pytest.raises(ConflictError):
+            rule_svc.create_rule(
+                slug=race_slug,
+                name="Blocked While Archived",
+                condition=cond,
+                conclusions=concls,
+                scope="user",
+                actor_user_id=uid_a,
+            )
+
+        deleted = rule_svc.delete_rule(
+            user_a_rule.id,
+            expected_version=archived.version,
+            actor_user_id=uid_a,
+        )
+        assert deleted.status == "deleted"
+        reused = rule_svc.create_rule(
+            slug=race_slug,
+            name="Reused After Delete",
+            condition=cond,
+            conclusions=concls,
+            scope="user",
+            actor_user_id=uid_a,
+        )
+        assert reused.id != user_a_rule.id
+    finally:
+        with engine.begin() as conn:
+            if created_sys_rule_ids:
+                conn.execute(
+                    text("DELETE FROM knowledge_rules WHERE id = ANY(:rids)"),
+                    {"rids": created_sys_rule_ids},
+                )
+            conn.execute(
+                text("DELETE FROM knowledge_rules WHERE owner_id = ANY(:uids)"),
+                {"uids": [uid_a, uid_b]},
+            )
+            conn.execute(
+                text("DELETE FROM knowledge_sources WHERE owner_id = ANY(:uids)"),
+                {"uids": [uid_a, uid_b]},
+            )
+            conn.execute(
+                text("DELETE FROM users WHERE id = ANY(:uids)"),
+                {"uids": [uid_a, uid_b]},
+            )
+        manager.dispose()
+
+
+def test_knowledge_rules_isolated_schema_migration_roundtrip_on_postgres(
+    isolated_postgres_schema: tuple[Settings, str],
+) -> None:
+    pg_settings, schema_name = isolated_postgres_schema
+    manager = create_database_manager(pg_settings)
+    engine = manager.get_engine()
+
+    try:
+        with engine.connect() as conn:
+            conn.execute(text(f"SET search_path TO {schema_name}"))
+            conn.commit()
+
+            cfg = build_alembic_config(version_table_schema=schema_name)
+            cfg.attributes["connection"] = conn
+
+            command.upgrade(cfg, "head")
+            tables_at_head = {
+                row[0]
+                for row in conn.execute(
+                    text(
+                        "SELECT table_name FROM information_schema.tables "
+                        "WHERE table_schema = :schema"
+                    ),
+                    {"schema": schema_name},
+                ).fetchall()
+            }
+            assert "knowledge_rules" in tables_at_head
+
+            command.downgrade(cfg, _PREVIOUS_REVISION)
+            tables_after_down = {
+                row[0]
+                for row in conn.execute(
+                    text(
+                        "SELECT table_name FROM information_schema.tables "
+                        "WHERE table_schema = :schema"
+                    ),
+                    {"schema": schema_name},
+                ).fetchall()
+            }
+            assert "knowledge_rules" not in tables_after_down
+            assert "knowledge_semantic_outbox" in tables_after_down
+
+            command.upgrade(cfg, _CURRENT_KNOWLEDGE_REVISION)
+            tables_after_reup = {
+                row[0]
+                for row in conn.execute(
+                    text(
+                        "SELECT table_name FROM information_schema.tables "
+                        "WHERE table_schema = :schema"
+                    ),
+                    {"schema": schema_name},
+                ).fetchall()
+            }
+            assert "knowledge_rules" in tables_after_reup
+    finally:
+        manager.dispose()
+
+
+def test_knowledge_inference_postgres_provenance_concurrency_and_isolation(
+    live_postgres_settings: Settings,
+) -> None:
+    """Verify live PostgreSQL forward/backward inference, concurrent persistence, and isolation."""
+    manager = create_database_manager(live_postgres_settings)
+    session_factory = manager.get_session_factory()
+
+    def _uow() -> UnitOfWork:
+        return create_unit_of_work(manager)
+
+    kb_svc = KnowledgeService(_uow)
+    rule_svc = KnowledgeRuleService(_uow)
+    inf_svc = KnowledgeInferenceService(_uow)
+
+    tag = secrets.token_hex(4)
+    uid_a = uuid.uuid4()
+    uid_b = uuid.uuid4()
+
+    try:
+        with session_factory() as session:
+            session.add_all(
+                [
+                    User(
+                        id=uid_a,
+                        email=f"inf_pg_a_{tag}@example.com",
+                        display_name="Inf PG A",
+                        role="user",
+                        status="active",
+                    ),
+                    User(
+                        id=uid_b,
+                        email=f"inf_pg_b_{tag}@example.com",
+                        display_name="Inf PG B",
+                        role="user",
+                        status="active",
+                    ),
+                ]
+            )
+            session.commit()
+
+        src_a = kb_svc.create_source(
+            source_type="manual",
+            title=f"Inf PG Src A {tag}",
+            actor_user_id=uid_a,
+        )
+        src_b = kb_svc.create_source(
+            source_type="manual",
+            title=f"Inf PG Src B {tag}",
+            actor_user_id=uid_b,
+        )
+
+        ent_a = kb_svc.create_entity(
+            slug=f"pg-svc-a-{tag}",
+            name="PG Service A",
+            entity_type="service",
+            actor_user_id=uid_a,
+        )
+        ent_b = kb_svc.create_entity(
+            slug=f"pg-secret-b-{tag}",
+            name="PG Secret B",
+            entity_type="service",
+            actor_user_id=uid_b,
+        )
+        rel_input = kb_svc.create_relation(
+            slug=f"pg-has-alert-{tag}",
+            name="PG Has Alert",
+            actor_user_id=uid_a,
+        )
+        rel_derived = kb_svc.create_relation(
+            slug=f"pg-needs-triage-{tag}",
+            name="PG Needs Triage",
+            actor_user_id=uid_a,
+        )
+        rel_input_b = kb_svc.create_relation(
+            slug=f"pg-has-alert-{tag}",
+            name="PG Has Alert B",
+            actor_user_id=uid_b,
+        )
+
+        kb_svc.create_fact(
+            subject_entity_id=ent_a.id,
+            relation_id=rel_input.id,
+            object_value="high",
+            object_datatype="string",
+            confidence=0.9,
+            evidence=[EvidenceInput(source_id=src_a.id, locator="pg-1")],
+            actor_user_id=uid_a,
+        )
+        kb_svc.create_fact(
+            subject_entity_id=ent_b.id,
+            relation_id=rel_input_b.id,
+            object_value="high",
+            object_datatype="string",
+            evidence=[EvidenceInput(source_id=src_b.id, locator="pg-b1")],
+            actor_user_id=uid_b,
+        )
+
+        rule_svc.create_rule(
+            slug=f"pg-triage-rule-{tag}",
+            name="PG Triage Rule",
+            condition=AndNode(
+                children=(
+                    EntityTypeNode(entity=VarTerm("?x"), entity_type="service"),
+                    FactPatternNode(
+                        subject=VarTerm("?x"),
+                        relation_slug=rel_input.slug,
+                        object=LiteralTerm("high", "string"),
+                    ),
+                )
+            ),
+            conclusions=[
+                AssertFactConclusion(
+                    subject=VarTerm("?x"),
+                    relation_slug=rel_derived.slug,
+                    object=LiteralTerm("true", "boolean"),
+                    confidence_mode="min_premise",
+                    confidence_value=0.95,
+                )
+            ],
+            actor_user_id=uid_a,
+        )
+
+        # 1. Backward chaining proves derived goal before persistence.
+        bc = inf_svc.prove_fact(
+            BackwardChainQuery(
+                subject_entity_id=ent_a.id,
+                relation_id=rel_derived.id,
+                object_value="true",
+                object_datatype="boolean",
+            ),
+            actor_user_id=uid_a,
+        )
+        assert bc.proved is True
+        assert bc.status == "proved"
+        assert bc.proof_tree is not None and bc.proof_tree.kind == "rule"
+
+        # 2. Concurrent persist_derived=True calls serialize cleanly and deduplicate idempotently.
+        barrier = threading.Barrier(2)
+
+        def _worker() -> Any:
+            barrier.wait(timeout=5)
+            return inf_svc.run_forward(actor_user_id=uid_a, persist_derived=True)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(_worker)
+            f2 = pool.submit(_worker)
+            r1 = f1.result(timeout=30)
+            r2 = f2.result(timeout=30)
+
+        assert r1.complete is True and r2.complete is True
+        all_persisted = kb_svc.list_facts(
+            actor_user_id=uid_a,
+            subject_entity_id=ent_a.id,
+            relation_id=rel_derived.id,
+        )
+        assert all_persisted.total == 1
+        derived_fact = all_persisted.items[0]
+        assert derived_fact.metadata.get("derived_by_rule_slug") == f"pg-triage-rule-{tag}"
+        assert len(derived_fact.evidence) == 1
+        assert derived_fact.evidence[0].locator == f"rule:pg-triage-rule-{tag}:v1"
+
+        # 3. Tenant isolation: User B's entity never appears in User A's trace, and User B cannot
+        # see User A's derived fact.
+        for step in r1.trace.steps:
+            for binding_group in step.bindings:
+                assert all(ent_b.slug not in val for _, val in binding_group)
+        assert kb_svc.list_facts(actor_user_id=uid_b, scope="user").total == 1
+    finally:
+        with manager.get_engine().begin() as conn:
+            conn.execute(
+                text(
+                    "DELETE FROM knowledge_fact_evidence WHERE fact_id IN "
+                    "(SELECT id FROM knowledge_facts WHERE owner_id = ANY(:uids))"
+                ),
+                {"uids": [uid_a, uid_b]},
+            )
+            conn.execute(
+                text("DELETE FROM knowledge_facts WHERE owner_id = ANY(:uids)"),
+                {"uids": [uid_a, uid_b]},
+            )
+            conn.execute(
+                text("DELETE FROM knowledge_rules WHERE owner_id = ANY(:uids)"),
+                {"uids": [uid_a, uid_b]},
+            )
+            conn.execute(
+                text("DELETE FROM knowledge_sources WHERE owner_id = ANY(:uids)"),
+                {"uids": [uid_a, uid_b]},
+            )
+            conn.execute(
+                text("DELETE FROM knowledge_relations WHERE owner_id = ANY(:uids)"),
+                {"uids": [uid_a, uid_b]},
+            )
+            conn.execute(
+                text("DELETE FROM knowledge_entities WHERE owner_id = ANY(:uids)"),
+                {"uids": [uid_a, uid_b]},
+            )
+            conn.execute(
+                text("DELETE FROM users WHERE id = ANY(:uids)"),
+                {"uids": [uid_a, uid_b]},
+            )
+        manager.dispose()
+
+
+def test_knowledge_rules_and_reasoning_api_live_postgres(
+    live_postgres_settings: Settings,
+) -> None:
+    """End-to-end live PostgreSQL HTTP test for Phase 4.1c rule CRUD, reasoning & concurrency."""
+    import httpx
+
+    from nexa_ai.main import create_app
+
+    tag = secrets.token_hex(4)
+    pw = "Phase41c-PG-Strong-2026!"
+    email_a = f"api_pg_a_{tag}@example.com"
+    email_b = f"api_pg_b_{tag}@example.com"
+
+    pg_settings = live_postgres_settings.model_copy(
+        update={
+            "rate_limit_knowledge_mutation_requests": 100,
+            "rate_limit_knowledge_query_requests": 100,
+        }
+    )
+
+    created_uids: list[uuid.UUID] = []
+
+    async def _run() -> None:
+        app = create_app(settings=pg_settings)
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(
+                transport=transport,
+                base_url="http://testserver",
+                timeout=30.0,
+            ) as client:
+                reg_a = await client.post(
+                    "/api/v1/auth/register",
+                    json={"email": email_a, "display_name": "PG A", "password": pw},
+                )
+                assert reg_a.status_code == 201, reg_a.text
+                reg_b = await client.post(
+                    "/api/v1/auth/register",
+                    json={"email": email_b, "display_name": "PG B", "password": pw},
+                )
+                assert reg_b.status_code == 201, reg_b.text
+
+                log_a = (
+                    await client.post(
+                        "/api/v1/auth/login",
+                        json={"email": email_a, "password": pw},
+                    )
+                ).json()
+                log_b = (
+                    await client.post(
+                        "/api/v1/auth/login",
+                        json={"email": email_b, "password": pw},
+                    )
+                ).json()
+                tok_a = str(log_a["access_token"])
+                tok_b = str(log_b["access_token"])
+                uid_a = uuid.UUID(str(log_a["user"]["id"]))
+                created_uids.append(uid_a)
+                uid_b = uuid.UUID(str(log_b["user"]["id"]))
+                created_uids.append(uid_b)
+                hdr_a = {"Authorization": f"Bearer {tok_a}"}
+                hdr_b = {"Authorization": f"Bearer {tok_b}"}
+
+                src_a = (
+                    await client.post(
+                        "/api/v1/knowledge/sources",
+                        headers=hdr_a,
+                        json={"source_type": "manual", "title": f"PG API Src {tag}"},
+                    )
+                ).json()
+                ent_a = (
+                    await client.post(
+                        "/api/v1/knowledge/entities",
+                        headers=hdr_a,
+                        json={
+                            "slug": f"pg-api-svc-{tag}",
+                            "name": "PG API Svc",
+                            "entity_type": "service",
+                        },
+                    )
+                ).json()
+                rel_in = (
+                    await client.post(
+                        "/api/v1/knowledge/relations",
+                        headers=hdr_a,
+                        json={"slug": f"pg-api-in-{tag}", "name": "PG In"},
+                    )
+                ).json()
+                rel_out = (
+                    await client.post(
+                        "/api/v1/knowledge/relations",
+                        headers=hdr_a,
+                        json={"slug": f"pg-api-out-{tag}", "name": "PG Out"},
+                    )
+                ).json()
+                await client.post(
+                    "/api/v1/knowledge/facts",
+                    headers=hdr_a,
+                    json={
+                        "subject_entity_id": ent_a["id"],
+                        "relation_id": rel_in["id"],
+                        "object_value": "critical",
+                        "object_datatype": "string",
+                        "evidence": [{"source_id": src_a["id"], "locator": "pg-api-1"}],
+                    },
+                )
+                rule_resp = await client.post(
+                    "/api/v1/knowledge/rules",
+                    headers=hdr_a,
+                    json={
+                        "slug": f"pg-api-rule-{tag}",
+                        "name": "PG API Rule",
+                        "condition": {
+                            "node_type": "fact_pattern",
+                            "subject": {"kind": "var", "name": "?x"},
+                            "relation_slug": rel_in["slug"],
+                            "object": {
+                                "kind": "literal",
+                                "value": "critical",
+                                "datatype": "string",
+                            },
+                        },
+                        "conclusions": [
+                            {
+                                "conclusion_type": "assert_fact",
+                                "subject": {"kind": "var", "name": "?x"},
+                                "relation_slug": rel_out["slug"],
+                                "object": {
+                                    "kind": "literal",
+                                    "value": "true",
+                                    "datatype": "boolean",
+                                },
+                            }
+                        ],
+                    },
+                )
+                assert rule_resp.status_code == 201, rule_resp.text
+                rule_id = rule_resp.json()["id"]
+
+                # User B gets 404 anti-enumeration on User A's rule.
+                assert (
+                    await client.get(f"/api/v1/knowledge/rules/{rule_id}", headers=hdr_b)
+                ).status_code == 404
+
+                # Backward chaining proves derived fact via HTTP.
+                bc = await client.post(
+                    "/api/v1/knowledge/reasoning/backward",
+                    headers=hdr_a,
+                    json={
+                        "subject_entity_id": ent_a["id"],
+                        "relation_id": rel_out["id"],
+                        "object_value": "true",
+                        "object_datatype": "boolean",
+                    },
+                )
+                assert bc.status_code == 200, bc.text
+                assert bc.json()["proved"] is True
+
+                # Concurrent HTTP persist_derived=True calls deduplicate cleanly on PostgreSQL.
+                r1, r2 = await asyncio.gather(
+                    client.post(
+                        "/api/v1/knowledge/reasoning/forward",
+                        headers=hdr_a,
+                        json={"persist_derived": True, "rule_ids": [rule_id]},
+                    ),
+                    client.post(
+                        "/api/v1/knowledge/reasoning/forward",
+                        headers=hdr_a,
+                        json={"persist_derived": True, "rule_ids": [rule_id]},
+                    ),
+                )
+                assert r1.status_code == 200 and r2.status_code == 200
+
+                facts_out = (
+                    await client.get(
+                        "/api/v1/knowledge/facts",
+                        headers=hdr_a,
+                        params={"subject_entity_id": ent_a["id"], "relation_id": rel_out["id"]},
+                    )
+                ).json()
+                assert facts_out["total"] == 1
+
+    try:
+        asyncio.run(_run())
+    finally:
+        uids = list(created_uids)
+        if uids:
+            cleanup_mgr = create_database_manager(live_postgres_settings)
+            try:
+                with cleanup_mgr.get_engine().begin() as conn:
+                    conn.execute(
+                        text(
+                            "DELETE FROM knowledge_fact_evidence WHERE fact_id IN "
+                            "(SELECT id FROM knowledge_facts WHERE owner_id = ANY(:uids))"
+                        ),
+                        {"uids": uids},
+                    )
+                    conn.execute(
+                        text("DELETE FROM knowledge_facts WHERE owner_id = ANY(:uids)"),
+                        {"uids": uids},
+                    )
+                    conn.execute(
+                        text("DELETE FROM knowledge_rules WHERE owner_id = ANY(:uids)"),
+                        {"uids": uids},
+                    )
+                    conn.execute(
+                        text("DELETE FROM knowledge_sources WHERE owner_id = ANY(:uids)"),
+                        {"uids": uids},
+                    )
+                    conn.execute(
+                        text("DELETE FROM knowledge_relations WHERE owner_id = ANY(:uids)"),
+                        {"uids": uids},
+                    )
+                    conn.execute(
+                        text("DELETE FROM knowledge_entities WHERE owner_id = ANY(:uids)"),
+                        {"uids": uids},
+                    )
+                    conn.execute(
+                        text("DELETE FROM users WHERE id = ANY(:uids)"),
+                        {"uids": uids},
+                    )
+            finally:
+                cleanup_mgr.dispose()
+
+
+def test_knowledge_grounded_agent_turn_live_postgres(
+    live_postgres_settings: Settings,
+) -> None:
+    """End-to-end live PostgreSQL test for Phase 4.2a knowledge-grounded agent turns."""
+    import httpx
+
+    from nexa_ai.inference.contracts import (
+        InferenceRequest,
+        InferenceResponse,
+        InferenceStreamDelta,
+    )
+    from nexa_ai.inference.providers.mock import MockInferenceProvider
+    from nexa_ai.main import create_app
+
+    class _RecordingPGProvider(MockInferenceProvider):
+        def __init__(self) -> None:
+            super().__init__(default_model="nexa-mock-v1")
+            self.recorded: list[InferenceRequest] = []
+
+        async def generate(self, request: InferenceRequest) -> InferenceResponse:
+            self.recorded.append(request)
+            return await super().generate(request)
+
+        async def stream(self, request: InferenceRequest) -> Any:
+            self.recorded.append(request)
+            delta: InferenceStreamDelta
+            async for delta in super().stream(request):
+                yield delta
+
+    tag = secrets.token_hex(4)
+    pw = "Phase42a-PG-Strong-2026!"
+    email_a = f"ground_pg_a_{tag}@example.com"
+    email_b = f"ground_pg_b_{tag}@example.com"
+    pg_settings = live_postgres_settings.model_copy(
+        update={
+            "inference_provider": "mock",
+            "inference_default_model": "nexa-mock-v1",
+            "knowledge_grounding_enabled": True,
+            "rate_limit_turns_requests": 100,
+            "rate_limit_knowledge_mutation_requests": 100,
+            "rate_limit_knowledge_query_requests": 100,
+        }
+    )
+
+    created_uids: list[uuid.UUID] = []
+
+    async def _run() -> None:
+        app = create_app(settings=pg_settings)
+        recorder = _RecordingPGProvider()
+        async with app.router.lifespan_context(app):
+            app.state.inference_provider = recorder
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(
+                transport=transport,
+                base_url="http://testserver",
+                timeout=30.0,
+            ) as client:
+                for email, name in ((email_a, "PG Ground A"), (email_b, "PG Ground B")):
+                    reg = await client.post(
+                        "/api/v1/auth/register",
+                        json={"email": email, "display_name": name, "password": pw},
+                    )
+                    assert reg.status_code == 201, reg.text
+
+                log_a = (
+                    await client.post(
+                        "/api/v1/auth/login",
+                        json={"email": email_a, "password": pw},
+                    )
+                ).json()
+                log_b = (
+                    await client.post(
+                        "/api/v1/auth/login",
+                        json={"email": email_b, "password": pw},
+                    )
+                ).json()
+                uid_a = uuid.UUID(str(log_a["user"]["id"]))
+                uid_b = uuid.UUID(str(log_b["user"]["id"]))
+                created_uids.extend([uid_a, uid_b])
+                hdr_a = {"Authorization": f"Bearer {log_a['access_token']}"}
+                hdr_b = {"Authorization": f"Bearer {log_b['access_token']}"}
+
+                src_a = (
+                    await client.post(
+                        "/api/v1/knowledge/sources",
+                        headers=hdr_a,
+                        json={"source_type": "manual", "title": f"PG Ground Src {tag}"},
+                    )
+                ).json()
+                ent_a = (
+                    await client.post(
+                        "/api/v1/knowledge/entities",
+                        headers=hdr_a,
+                        json={
+                            "slug": f"pg-ground-svc-{tag}",
+                            "name": "PG Ground Service",
+                            "entity_type": "service",
+                        },
+                    )
+                ).json()
+                rel_in = (
+                    await client.post(
+                        "/api/v1/knowledge/relations",
+                        headers=hdr_a,
+                        json={"slug": f"pg-ground-risk-{tag}", "name": "PG Ground Risk"},
+                    )
+                ).json()
+                rel_out = (
+                    await client.post(
+                        "/api/v1/knowledge/relations",
+                        headers=hdr_a,
+                        json={"slug": f"pg-ground-alert-{tag}", "name": "PG Ground Alert"},
+                    )
+                ).json()
+                fact_a = (
+                    await client.post(
+                        "/api/v1/knowledge/facts",
+                        headers=hdr_a,
+                        json={
+                            "subject_entity_id": ent_a["id"],
+                            "relation_id": rel_in["id"],
+                            "object_value": "severe",
+                            "object_datatype": "string",
+                            "verification_status": "verified",
+                            "evidence": [{"source_id": src_a["id"], "locator": "pg-g-1"}],
+                        },
+                    )
+                ).json()
+                rule_a = await client.post(
+                    "/api/v1/knowledge/rules",
+                    headers=hdr_a,
+                    json={
+                        "slug": f"pg-ground-rule-{tag}",
+                        "name": "PG Ground Rule",
+                        "condition": {
+                            "node_type": "fact_pattern",
+                            "subject": {"kind": "var", "name": "?x"},
+                            "relation_slug": rel_in["slug"],
+                            "object": {
+                                "kind": "literal",
+                                "value": "severe",
+                                "datatype": "string",
+                            },
+                        },
+                        "conclusions": [
+                            {
+                                "conclusion_type": "assert_fact",
+                                "subject": {"kind": "var", "name": "?x"},
+                                "relation_slug": rel_out["slug"],
+                                "object": {
+                                    "kind": "literal",
+                                    "value": "true",
+                                    "datatype": "boolean",
+                                },
+                            }
+                        ],
+                    },
+                )
+                assert rule_a.status_code == 201, rule_a.text
+
+                agent_a = (
+                    await client.post(
+                        "/api/v1/agents",
+                        headers=hdr_a,
+                        json={
+                            "slug": f"pg-grounded-agent-{tag}",
+                            "name": "PG Grounded Agent",
+                            "metadata": {"knowledge": {"enabled": True}},
+                        },
+                    )
+                ).json()
+                conv_a = (
+                    await client.post(
+                        "/api/v1/conversations",
+                        headers=hdr_a,
+                        json={"title": "PG Grounded Conv", "agent_id": agent_a["id"]},
+                    )
+                ).json()
+
+                # Non-streaming grounded turn on live PostgreSQL.
+                t1 = await client.post(
+                    f"/api/v1/conversations/{conv_a['id']}/turns",
+                    headers=hdr_a,
+                    json={"content": f"Check risk for pg-ground-svc-{tag}"},
+                )
+                assert t1.status_code == 201, t1.text
+                kg1 = t1.json()["assistant_message"]["metadata"]["knowledge_grounding"]
+                assert kg1["enabled"] is True
+                assert kg1["status"] == "grounded"
+                assert kg1["counts"]["verified_facts"] == 1
+                assert kg1["counts"]["derived_facts"] == 1
+                assert fact_a["id"] in kg1["fact_ids"]
+                assert f"pg-ground-rule-{tag}@v1" in kg1["rule_refs"]
+                assert "DERIVED (not verified)" in (
+                    recorder.recorded[-1].config.system_instruction or ""
+                )
+
+                # Streaming grounded turn on live PostgreSQL.
+                t2 = await client.post(
+                    f"/api/v1/conversations/{conv_a['id']}/turns/stream",
+                    headers=hdr_a,
+                    json={"content": f"Stream status for pg-ground-svc-{tag}"},
+                )
+                assert t2.status_code == 200, t2.text
+                assert "event: turn.started" in t2.text
+                assert "event: turn.completed" in t2.text
+
+                # Strictly read-only: still only 1 persisted fact.
+                facts_a = (await client.get("/api/v1/knowledge/facts", headers=hdr_a)).json()
+                assert facts_a["total"] == 1
+
+                # User B's grounded agent receives ZERO of User A's private knowledge.
+                agent_b = (
+                    await client.post(
+                        "/api/v1/agents",
+                        headers=hdr_b,
+                        json={
+                            "slug": f"pg-grounded-b-{tag}",
+                            "name": "PG Grounded B",
+                            "metadata": {"knowledge": {"enabled": True}},
+                        },
+                    )
+                ).json()
+                conv_b = (
+                    await client.post(
+                        "/api/v1/conversations",
+                        headers=hdr_b,
+                        json={"title": "PG B Conv", "agent_id": agent_b["id"]},
+                    )
+                ).json()
+                tb = await client.post(
+                    f"/api/v1/conversations/{conv_b['id']}/turns",
+                    headers=hdr_b,
+                    json={"content": f"Check pg-ground-svc-{tag}"},
+                )
+                assert tb.status_code == 201, tb.text
+                kgb = tb.json()["assistant_message"]["metadata"]["knowledge_grounding"]
+                assert kgb["counts"]["verified_facts"] == 0
+                assert kgb["counts"]["derived_facts"] == 0
+                assert f"pg-ground-svc-{tag}" not in (
+                    recorder.recorded[-1].config.system_instruction or ""
+                )
+
+    try:
+        asyncio.run(_run())
+    finally:
+        uids = list(created_uids)
+        if uids:
+            cleanup_mgr = create_database_manager(live_postgres_settings)
+            try:
+                with cleanup_mgr.get_engine().begin() as conn:
+                    conn.execute(
+                        text(
+                            "DELETE FROM messages WHERE conversation_id IN "
+                            "(SELECT id FROM conversations WHERE owner_id = ANY(:uids))"
+                        ),
+                        {"uids": uids},
+                    )
+                    conn.execute(
+                        text("DELETE FROM conversations WHERE owner_id = ANY(:uids)"),
+                        {"uids": uids},
+                    )
+                    conn.execute(
+                        text("DELETE FROM agents WHERE owner_id = ANY(:uids)"),
+                        {"uids": uids},
+                    )
+                    conn.execute(
+                        text(
+                            "DELETE FROM knowledge_fact_evidence WHERE fact_id IN "
+                            "(SELECT id FROM knowledge_facts WHERE owner_id = ANY(:uids))"
+                        ),
+                        {"uids": uids},
+                    )
+                    conn.execute(
+                        text("DELETE FROM knowledge_facts WHERE owner_id = ANY(:uids)"),
+                        {"uids": uids},
+                    )
+                    conn.execute(
+                        text("DELETE FROM knowledge_rules WHERE owner_id = ANY(:uids)"),
+                        {"uids": uids},
+                    )
+                    conn.execute(
+                        text("DELETE FROM knowledge_sources WHERE owner_id = ANY(:uids)"),
+                        {"uids": uids},
+                    )
+                    conn.execute(
+                        text("DELETE FROM knowledge_relations WHERE owner_id = ANY(:uids)"),
+                        {"uids": uids},
+                    )
+                    conn.execute(
+                        text("DELETE FROM knowledge_entities WHERE owner_id = ANY(:uids)"),
+                        {"uids": uids},
+                    )
+                    conn.execute(
+                        text("DELETE FROM users WHERE id = ANY(:uids)"),
+                        {"uids": uids},
+                    )
+            finally:
+                cleanup_mgr.dispose()
+
+
+def test_tool_execution_engine_postgres_knowledge_tools_and_isolation(
+    live_postgres_settings: Settings,
+) -> None:
+    """Verify all 5 knowledge tools via ToolExecutionEngine against live PostgreSQL."""
+    from nexa_ai.execution import (
+        ToolExecutionRequest,
+        create_knowledge_tool_execution_engine,
+    )
+    from nexa_ai.tools import ToolAuthorizationContext
+
+    tag = uuid.uuid4().hex[:8]
+    db_mgr = create_database_manager(live_postgres_settings)
+    uow_factory = lambda: create_unit_of_work(db_mgr)  # noqa: E731
+    created_uids: list[uuid.UUID] = []
+
+    try:
+        uid_a = uuid.uuid4()
+        uid_b = uuid.uuid4()
+        created_uids.extend([uid_a, uid_b])
+        with create_unit_of_work(db_mgr) as uow:
+            uow.session.add_all(
+                [
+                    User(
+                        id=uid_a,
+                        email=f"tool-a-{tag}@example.com",
+                        display_name="Tool User A",
+                        role="user",
+                        status="active",
+                    ),
+                    User(
+                        id=uid_b,
+                        email=f"tool-b-{tag}@example.com",
+                        display_name="Tool User B",
+                        role="user",
+                        status="active",
+                    ),
+                ]
+            )
+            uow.commit()
+
+        knowledge_svc = KnowledgeService(uow_factory)
+        graph_svc = KnowledgeGraphService(uow_factory)
+        rule_svc = KnowledgeRuleService(uow_factory)
+        inference_svc = KnowledgeInferenceService(uow_factory)
+
+        ent_a1 = knowledge_svc.create_entity(
+            slug=f"pg-tool-svc-{tag}",
+            name=f"PG Tool Service {tag}",
+            entity_type="service",
+            scope="user",
+            actor_user_id=uid_a,
+        )
+        ent_a2 = knowledge_svc.create_entity(
+            slug=f"pg-tool-team-{tag}",
+            name=f"PG Tool Team {tag}",
+            entity_type="organization",
+            scope="user",
+            actor_user_id=uid_a,
+        )
+        rel_dep = knowledge_svc.create_relation(
+            slug=f"pg-tool-dep-{tag}",
+            name="PG Tool Depends On",
+            scope="user",
+            actor_user_id=uid_a,
+        )
+        knowledge_svc.create_relation(
+            slug=f"pg-tool-crit-{tag}",
+            name="PG Tool Critical",
+            scope="user",
+            actor_user_id=uid_a,
+        )
+        src_a = knowledge_svc.create_source(
+            source_type="manual",
+            title=f"PG Tool Spec {tag}",
+            scope="user",
+            actor_user_id=uid_a,
+        )
+        fact_a = knowledge_svc.create_fact(
+            subject_entity_id=ent_a1.id,
+            relation_id=rel_dep.id,
+            object_entity_id=ent_a2.id,
+            evidence=[EvidenceInput(source_id=src_a.id, excerpt="Service depends on team.")],
+            scope="user",
+            actor_user_id=uid_a,
+        )
+        rule_svc.create_rule(
+            slug=f"pg-tool-rule-{tag}",
+            name="PG Tool Rule",
+            description="Derives critical relation from dependency.",
+            condition={
+                "node_type": "fact_pattern",
+                "subject": {"kind": "var", "name": "?s"},
+                "relation_slug": f"pg-tool-dep-{tag}",
+                "object": {"kind": "var", "name": "?t"},
+            },
+            conclusions=[
+                {
+                    "conclusion_type": "assert_fact",
+                    "subject": {"kind": "var", "name": "?s"},
+                    "relation_slug": f"pg-tool-crit-{tag}",
+                    "object": {"kind": "var", "name": "?t"},
+                }
+            ],
+            scope="user",
+            actor_user_id=uid_a,
+        )
+
+        engine = create_knowledge_tool_execution_engine(
+            knowledge_service=knowledge_svc,
+            graph_service=graph_svc,
+            inference_service=inference_svc,
+            semantic_search_service=None,
+        )
+        ctx_a = ToolAuthorizationContext.standard_user(uid_a)
+        ctx_b = ToolAuthorizationContext.standard_user(uid_b)
+
+        async def _verify() -> None:
+            # User A sees own entity; User B does not.
+            s_a = await engine.execute(
+                ToolExecutionRequest(
+                    tool_name="knowledge.search_entities",
+                    arguments={"query": f"pg-tool-svc-{tag}"},
+                ),
+                context=ctx_a,
+            )
+            assert s_a.result.ok is True
+            assert s_a.result.data is not None
+            assert s_a.result.data["total"] == 1
+
+            s_b = await engine.execute(
+                ToolExecutionRequest(
+                    tool_name="knowledge.search_entities",
+                    arguments={"query": f"pg-tool-svc-{tag}"},
+                ),
+                context=ctx_b,
+            )
+            assert s_b.result.ok is True
+            assert s_b.result.data is not None
+            assert s_b.result.data["total"] == 0
+
+            # Graph traversal & cross-user anti-enumeration
+            g_a = await engine.execute(
+                ToolExecutionRequest(
+                    tool_name="knowledge.query_graph",
+                    arguments={"root_entity_id": str(ent_a1.id), "max_depth": 2},
+                ),
+                context=ctx_a,
+            )
+            assert g_a.result.ok is True
+            assert g_a.result.data is not None
+            assert g_a.result.data["node_count"] == 2
+            assert g_a.result.data["edge_count"] == 1
+
+            g_b = await engine.execute(
+                ToolExecutionRequest(
+                    tool_name="knowledge.query_graph",
+                    arguments={"root_entity_id": str(ent_a1.id)},
+                ),
+                context=ctx_b,
+            )
+            assert g_b.result.ok is False
+            assert g_b.result.error_code == "tool_record_not_found"
+
+            # Lookup fact for User A vs User B
+            l_a = await engine.execute(
+                ToolExecutionRequest(
+                    tool_name="knowledge.lookup_record",
+                    arguments={"record_type": "fact", "record_id": str(fact_a.id)},
+                ),
+                context=ctx_a,
+            )
+            assert l_a.result.ok is True
+            l_b = await engine.execute(
+                ToolExecutionRequest(
+                    tool_name="knowledge.lookup_record",
+                    arguments={"record_type": "fact", "record_id": str(fact_a.id)},
+                ),
+                context=ctx_b,
+            )
+            assert l_b.result.ok is False
+            assert l_b.result.error_code == "tool_record_not_found"
+
+            # Deterministic read-only inference (no persisted facts)
+            before_count = knowledge_svc.list_facts(actor_user_id=uid_a).total
+            inf_a = await engine.execute(
+                ToolExecutionRequest(
+                    tool_name="knowledge.run_inference",
+                    arguments={"include_system": False},
+                ),
+                context=ctx_a,
+            )
+            assert inf_a.result.ok is True
+            assert inf_a.result.data is not None
+            assert inf_a.result.data["complete"] is True
+            assert inf_a.result.data["derived_fact_count"] == 1
+            assert knowledge_svc.list_facts(actor_user_id=uid_a).total == before_count
+
+            # Document retrieval degrades gracefully when Qdrant is not configured
+            doc_a = await engine.execute(
+                ToolExecutionRequest(
+                    tool_name="knowledge.retrieve_documents",
+                    arguments={"query": "service dependency"},
+                ),
+                context=ctx_a,
+            )
+            assert doc_a.result.ok is True
+            assert doc_a.result.data is not None
+            assert doc_a.result.data["semantic_available"] is False
+            assert doc_a.result.data["degraded_reason"] == "not_configured"
+
+        asyncio.run(_verify())
+    finally:
+        if created_uids:
+            with db_mgr.get_engine().begin() as conn:
+                conn.execute(
+                    text(
+                        "DELETE FROM knowledge_fact_evidence WHERE fact_id IN "
+                        "(SELECT id FROM knowledge_facts WHERE owner_id = ANY(:uids))"
+                    ),
+                    {"uids": created_uids},
+                )
+                conn.execute(
+                    text("DELETE FROM knowledge_facts WHERE owner_id = ANY(:uids)"),
+                    {"uids": created_uids},
+                )
+                conn.execute(
+                    text("DELETE FROM knowledge_rules WHERE owner_id = ANY(:uids)"),
+                    {"uids": created_uids},
+                )
+                conn.execute(
+                    text("DELETE FROM knowledge_sources WHERE owner_id = ANY(:uids)"),
+                    {"uids": created_uids},
+                )
+                conn.execute(
+                    text("DELETE FROM knowledge_relations WHERE owner_id = ANY(:uids)"),
+                    {"uids": created_uids},
+                )
+                conn.execute(
+                    text("DELETE FROM knowledge_entities WHERE owner_id = ANY(:uids)"),
+                    {"uids": created_uids},
+                )
+                conn.execute(
+                    text("DELETE FROM users WHERE id = ANY(:uids)"),
+                    {"uids": created_uids},
+                )
+        db_mgr.dispose()

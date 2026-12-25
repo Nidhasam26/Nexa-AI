@@ -13,6 +13,9 @@ export default defineConfig({
   use: {
     baseURL,
     trace: "on-first-retry",
+    ...(process.env.PLAYWRIGHT_IGNORE_HTTPS_ERRORS === "1"
+      ? { ignoreHTTPSErrors: true }
+      : {}),
   },
   projects: [
     {

@@ -749,3 +749,157 @@ class KnowledgeSemanticOutbox(EntityBase):
         DateTime(timezone=True),
         nullable=True,
     )
+
+
+class KnowledgeRule(EntityBase):
+    """Persistent declarative rule AST with ownership, priority, and optional provenance."""
+
+    __tablename__ = "knowledge_rules"
+    __table_args__ = (
+        CheckConstraint("length(trim(slug)) > 0", name="slug_non_empty"),
+        CheckConstraint("length(slug) <= 80", name="slug_max_length"),
+        CheckConstraint("slug = lower(slug)", name="slug_lowercase"),
+        CheckConstraint(
+            "slug = trim(slug) AND slug NOT LIKE '% %' AND slug NOT LIKE '-%' "
+            "AND slug NOT LIKE '%-' AND slug NOT LIKE '%--%'",
+            name="slug_format_portable",
+        ),
+        CheckConstraint(
+            "length(trim(name)) > 0 AND name = trim(name)",
+            name="name_non_empty",
+        ),
+        CheckConstraint("length(name) <= 160", name="name_max_length"),
+        CheckConstraint("length(description) <= 1000", name="description_length"),
+        CheckConstraint("scope IN ('system', 'user')", name="scope_valid"),
+        CheckConstraint("status IN ('active', 'archived', 'deleted')", name="status_valid"),
+        CheckConstraint(
+            "(scope = 'system' AND owner_id IS NULL) OR (scope = 'user' AND owner_id IS NOT NULL)",
+            name="scope_owner_consistent",
+        ),
+        CheckConstraint(
+            "(status = 'deleted' AND deleted_at IS NOT NULL) "
+            "OR (status != 'deleted' AND deleted_at IS NULL)",
+            name="deleted_at_consistent",
+        ),
+        CheckConstraint(
+            "NOT is_enabled OR status = 'active'",
+            name="enabled_requires_active",
+        ),
+        CheckConstraint(
+            "priority >= -1000 AND priority <= 1000",
+            name="priority_range",
+        ),
+        CheckConstraint(
+            "specificity >= 0 AND specificity <= 10000",
+            name="specificity_range",
+        ),
+        CheckConstraint("ast_schema_version >= 1", name="ast_schema_version_positive"),
+        CheckConstraint(
+            "length(source_locator) <= 200 AND (source_id IS NOT NULL OR source_locator = '')",
+            name="source_locator_consistent",
+        ),
+        CheckConstraint("version >= 1", name="version_positive"),
+        Index(None, "scope", "status", "is_enabled"),
+        Index(None, "owner_id", "status", "is_enabled"),
+        Index(None, "priority", "specificity"),
+        Index(None, "source_id"),
+        Index(
+            "uq_knowledge_rules_system_slug",
+            "slug",
+            unique=True,
+            postgresql_where=text("scope = 'system' AND status != 'deleted'"),
+            sqlite_where=text("scope = 'system' AND status != 'deleted'"),
+        ),
+        Index(
+            "uq_knowledge_rules_owner_slug",
+            "owner_id",
+            "slug",
+            unique=True,
+            postgresql_where=text("scope = 'user' AND status != 'deleted'"),
+            sqlite_where=text("scope = 'user' AND status != 'deleted'"),
+        ),
+    )
+
+    slug: Mapped[str] = mapped_column(String(80), nullable=False)
+    name: Mapped[str] = mapped_column(String(160), nullable=False)
+    description: Mapped[str] = mapped_column(
+        String(1000),
+        nullable=False,
+        default="",
+        server_default="",
+    )
+    scope: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default="user",
+        server_default="user",
+    )
+    owner_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("users.id", ondelete="RESTRICT"),
+        nullable=True,
+    )
+    status: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default="active",
+        server_default="active",
+    )
+    is_enabled: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=True,
+        server_default=text("true"),
+    )
+    priority: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default="0",
+    )
+    specificity: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default="0",
+    )
+    ast_schema_version: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=1,
+        server_default="1",
+    )
+    condition_ast: Mapped[dict[str, Any]] = mapped_column(
+        _METADATA_JSON_TYPE,
+        nullable=False,
+    )
+    conclusions_ast: Mapped[list[dict[str, Any]]] = mapped_column(
+        _METADATA_JSON_TYPE,
+        nullable=False,
+    )
+    source_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("knowledge_sources.id", ondelete="RESTRICT"),
+        nullable=True,
+    )
+    source_locator: Mapped[str] = mapped_column(
+        String(200),
+        nullable=False,
+        default="",
+        server_default="",
+    )
+    version: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=1,
+        server_default="1",
+    )
+    metadata_json: Mapped[dict[str, Any]] = mapped_column(
+        "metadata",
+        _METADATA_JSON_TYPE,
+        nullable=False,
+        default=dict,
+        server_default=text("'{}'"),
+    )
+    deleted_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )

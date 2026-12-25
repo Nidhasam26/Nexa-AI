@@ -138,7 +138,7 @@ export function AgentSelector({
         className={
           compact
             ? "max-w-[190px] truncate rounded-lg border border-slate-700/80 bg-slate-900 px-2.5 py-1 text-xs font-medium text-slate-200 transition hover:border-slate-600 focus:border-sky-500 focus:outline-none disabled:cursor-not-allowed disabled:opacity-55 sm:max-w-[230px]"
-            : "w-full rounded-xl border border-slate-700/80 bg-slate-900 px-3 py-2 text-sm font-medium text-slate-100 transition hover:border-slate-600 focus:border-sky-500 focus:outline-none disabled:cursor-not-allowed disabled:opacity-55"
+            : "min-w-0 flex-1 rounded-xl border border-slate-700/80 bg-slate-900 px-3 py-2 text-sm font-medium text-slate-100 transition hover:border-slate-600 focus:border-sky-500 focus:outline-none disabled:cursor-not-allowed disabled:opacity-55"
         }
       >
         {unavailableLabel && selectedAgentId && (

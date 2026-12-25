@@ -17,7 +17,7 @@ import time
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy.exc import SQLAlchemyError
 
 from nexa_ai import __version__
@@ -137,6 +137,14 @@ class KnowledgeOutboxDiagnostics(BaseModel):
     detail: str | None = None
 
 
+class DiagnosticAlert(BaseModel):
+    """Sanitized operational alert condition derived from aggregate diagnostics."""
+
+    code: str
+    severity: Literal["warning", "critical"]
+    summary: str
+
+
 class AdminDiagnosticsReport(BaseModel):
     """Admin-only runtime diagnostics payload exposed at GET /api/v1/system/diagnostics."""
 
@@ -155,6 +163,7 @@ class AdminDiagnosticsReport(BaseModel):
     inference: InferenceDiagnostics
     semantic_outbox: KnowledgeOutboxDiagnostics
     metrics: OperationalMetricsSnapshot
+    alerts: list[DiagnosticAlert] = Field(default_factory=list)
 
 
 class AdminDiagnosticsService:
@@ -370,6 +379,72 @@ class AdminDiagnosticsService:
                     detail=type(exc).__name__,
                 )
 
+        metrics_snap = self._metrics.snapshot()
+        alerts: list[DiagnosticAlert] = []
+        if db_health.state == "unhealthy":
+            alerts.append(
+                DiagnosticAlert(
+                    code="database_unhealthy",
+                    severity="critical",
+                    summary="PostgreSQL connectivity health check failed or timed out.",
+                )
+            )
+        if self._lifecycle.state in {"failed", "stopped", "stopping"}:
+            alerts.append(
+                DiagnosticAlert(
+                    code="lifecycle_degraded",
+                    severity="critical",
+                    summary=f"Application lifecycle state is '{self._lifecycle.state}'.",
+                )
+            )
+        if bg_diag.failed_count > 0:
+            alerts.append(
+                DiagnosticAlert(
+                    code="background_task_failures",
+                    severity="warning",
+                    summary=f"{bg_diag.failed_count} background task failure(s) recorded.",
+                )
+            )
+        if semantic_outbox_diag.dead_letter > 0:
+            alerts.append(
+                DiagnosticAlert(
+                    code="semantic_outbox_dead_letter",
+                    severity="warning",
+                    summary=(
+                        f"{semantic_outbox_diag.dead_letter} semantic indexing job(s) "
+                        "in dead_letter state."
+                    ),
+                )
+            )
+        if rl_diag.enabled and (
+            (rl_diag.max_keys > 0 and rl_diag.tracked_keys >= int(rl_diag.max_keys * 0.85))
+            or (
+                rl_diag.max_total_entries > 0
+                and rl_diag.total_entries >= int(rl_diag.max_total_entries * 0.85)
+            )
+        ):
+            alerts.append(
+                DiagnosticAlert(
+                    code="rate_limiter_pressure",
+                    severity="warning",
+                    summary="In-memory rate limiter is above 85% tracked capacity.",
+                )
+            )
+        if (
+            metrics_snap.http_latency_p95_ms is not None
+            and metrics_snap.http_latency_p95_ms >= 2000.0
+        ):
+            alerts.append(
+                DiagnosticAlert(
+                    code="http_latency_p95_high",
+                    severity="warning",
+                    summary=(
+                        f"HTTP p95 latency ({metrics_snap.http_latency_p95_ms:.1f} ms) "
+                        "exceeds 2000 ms threshold."
+                    ),
+                )
+            )
+
         overall_status: Literal["ok", "degraded"] = (
             "degraded"
             if (
@@ -395,7 +470,8 @@ class AdminDiagnosticsService:
             sessions=sessions_diag,
             inference=inference_diag,
             semantic_outbox=semantic_outbox_diag,
-            metrics=self._metrics.snapshot(),
+            metrics=metrics_snap,
+            alerts=alerts,
         )
 
 
@@ -406,6 +482,7 @@ __all__ = [
     "BackgroundTaskDiagnostics",
     "DatabaseDiagnostics",
     "DatabasePoolDiagnostics",
+    "DiagnosticAlert",
     "InferenceDiagnostics",
     "KnowledgeOutboxDiagnostics",
     "RateLimiterDiagnostics",

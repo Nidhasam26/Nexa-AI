@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import secrets
 import uuid
@@ -1118,3 +1119,133 @@ async def test_knowledge_admin_private_isolation_evidence_temporal_and_semantic_
         assert [h["source"]["id"] for h in sem_user_only.json()["hits"]] == [
             doc_a_active["source"]["id"]
         ]
+
+
+async def test_json_bundle_datatype_validation_atomicity_and_student_domain_bundle(
+    tmp_path: Path,
+) -> None:
+    async with _open_test_app(tmp_path, db_name="datatype_acq.db") as (_app, client):
+        tok, _uid = await _register_and_login(
+            client,
+            email="acq-dtype@example.com",
+            display_name="Datatype User",
+        )
+
+        # Preserve pre-existing document across failed acquisition attempts.
+        base_doc = await client.post(
+            "/api/v1/knowledge/acquire/document",
+            headers=_auth(tok),
+            json={
+                "title": "Existing Baseline Doc",
+                "format": "plain_text",
+                "content": "Preserved baseline policy document.",
+            },
+        )
+        assert base_doc.status_code == 201
+
+        for bad_dtype in ("entity_ref", "integer", "percent"):
+            safe_slug = bad_dtype.replace("_", "-")
+            bad_bundle = {
+                "title": f"Bad Bundle {bad_dtype}",
+                "raw_json": json.dumps(
+                    {
+                        "entities": [
+                            {
+                                "slug": f"orphan-{safe_slug}",
+                                "name": "Orphan",
+                                "entity_type": "student",
+                            }
+                        ],
+                        "relations": [{"slug": f"rel-{safe_slug}", "name": "Rel"}],
+                        "facts": [
+                            {
+                                "subject_slug": f"orphan-{safe_slug}",
+                                "relation_slug": f"rel-{safe_slug}",
+                                "object_value": "68",
+                                "object_datatype": bad_dtype,
+                            }
+                        ],
+                    }
+                ),
+            }
+            bad_resp = await client.post(
+                "/api/v1/knowledge/acquire/json-bundle",
+                headers=_auth(tok),
+                json=bad_bundle,
+            )
+            assert bad_resp.status_code == 422
+            assert bad_resp.json()["error"]["message"] == "Unsupported object_datatype."
+
+        # Confirm zero partial entities/sources persisted and baseline document remains intact.
+        sources_resp = await client.get("/api/v1/knowledge/sources", headers=_auth(tok))
+        assert sources_resp.status_code == 200
+        assert [s["title"] for s in sources_resp.json()["items"]] == ["Existing Baseline Doc"]
+        ents_resp = await client.get("/api/v1/knowledge/entities", headers=_auth(tok))
+        assert ents_resp.status_code == 200
+        assert ents_resp.json()["total"] == 0
+
+        # Valid Student / Section Q / Dr. Velk / Attendance JSON bundle succeeds cleanly.
+        valid_bundle = {
+            "title": "Section Q Attendance Policy",
+            "raw_json": json.dumps(
+                {
+                    "entities": [
+                        {"slug": "student", "name": "Student", "entity_type": "student"},
+                        {"slug": "section-q", "name": "Section Q", "entity_type": "section"},
+                        {"slug": "dr-velk", "name": "Dr. Velk", "entity_type": "faculty"},
+                    ],
+                    "relations": [
+                        {"slug": "attendance", "name": "Attendance", "is_functional": True},
+                        {"slug": "belongs-to", "name": "Belongs To"},
+                        {"slug": "mentored-by", "name": "Mentored By"},
+                        {
+                            "slug": "min-attendance-requirement",
+                            "name": "Minimum Attendance Requirement",
+                            "is_functional": True,
+                        },
+                    ],
+                    "facts": [
+                        {
+                            "subject_slug": "student",
+                            "relation_slug": "attendance",
+                            "object_value": "68",
+                            "object_datatype": "number",
+                            "verification_status": "verified",
+                            "excerpt": "Student attendance: 68",
+                        },
+                        {
+                            "subject_slug": "student",
+                            "relation_slug": "belongs-to",
+                            "object_slug": "section-q",
+                            "verification_status": "verified",
+                            "excerpt": "Student belongs to Section Q",
+                        },
+                        {
+                            "subject_slug": "section-q",
+                            "relation_slug": "mentored-by",
+                            "object_slug": "dr-velk",
+                            "verification_status": "verified",
+                            "excerpt": "Section Q mentored by Dr. Velk",
+                        },
+                        {
+                            "subject_slug": "section-q",
+                            "relation_slug": "min-attendance-requirement",
+                            "object_value": "75",
+                            "object_datatype": "number",
+                            "verification_status": "verified",
+                            "excerpt": "Minimum attendance requirement: 75",
+                        },
+                    ],
+                }
+            ),
+        }
+        ok_resp = await client.post(
+            "/api/v1/knowledge/acquire/json-bundle",
+            headers=_auth(tok),
+            json=valid_bundle,
+        )
+        assert ok_resp.status_code == 201
+        body = ok_resp.json()
+        assert body["entities_created"] == 3
+        assert body["relations_created"] == 4
+        assert body["facts_created"] == 4

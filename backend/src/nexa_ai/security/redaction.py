@@ -42,9 +42,9 @@ _BARE_JWT_RE = re.compile(
 _COOKIE_HEADER_RE = re.compile(r"(?i)\b((?:Set-)?Cookie)(\s*:\s*)([^\r\n]+)")
 # Redacts inline key=value or key: value secret assignments in messages/query strings/tracebacks
 _INLINE_SECRET_RE = re.compile(
-    r"(?i)\b(password|passwd|secret|secret_key|api_key|api-key|x-goog-api-key|apikey"
-    r"|token|access_token|refresh_token|csrf_token|x-csrf-token"
-    r"|nexa_refresh_token|nexa_csrf_token)"
+    r"(?i)\b(authorization|password|passwd|secret|secret_key|api_key|api-key|x-goog-api-key|"
+    r"x-subscription-token|apikey|token|access_token|refresh_token|csrf_token|"
+    r"x-csrf-token|nexa_refresh_token|nexa_csrf_token)"
     r"(\s*[=:]\s*)([^\s&'\",;)}\]]+)"
 )
 

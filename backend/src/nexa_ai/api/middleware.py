@@ -41,7 +41,7 @@ class RequestContextMiddleware:
         self,
         app: ASGIApp,
         *,
-        on_request_complete: Callable[[str, str, int], None] | None = None,
+        on_request_complete: Callable[[str, str, int, float], None] | None = None,
     ) -> None:
         self.app = app
         self._on_request_complete = on_request_complete
@@ -89,5 +89,5 @@ class RequestContextMiddleware:
             )
             if self._on_request_complete is not None:
                 with contextlib.suppress(Exception):
-                    self._on_request_complete(method, route_template, status_code)
+                    self._on_request_complete(method, route_template, status_code, duration_ms)
             request_id_var.reset(token)

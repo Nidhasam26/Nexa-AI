@@ -1,15 +1,8 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import {
-  resolveDefaultAgentId,
-  resolveNewConversationAgentId,
-  resolvePreservedConversationSelection,
-  shouldAwaitAgentLoadOnSubmit,
-  shouldCommitAsyncLoad,
-} from "@/components/agents/AgentSelector";
-import { PrivateAgentManager } from "@/components/agents/PrivateAgentManager";
 import { AuthForm } from "@/components/auth/AuthForm";
+import { AgentContextDrawer } from "@/components/chat/AgentContextDrawer";
 import { ConversationHeader } from "@/components/chat/ConversationHeader";
 import { ConversationSidebar } from "@/components/chat/ConversationSidebar";
 import { extractAssistantMetadata } from "@/components/chat/MessageBubble";
@@ -20,7 +13,6 @@ import {
   type TurnErrorBanner,
 } from "@/components/chat/MessageList";
 import { useAuth } from "@/context/AuthProvider";
-import { listAgents } from "@/lib/agentApi";
 import { ApiHttpError } from "@/lib/api";
 import {
   archiveConversation,
@@ -31,11 +23,9 @@ import {
   listConversationMessages,
   listConversations,
   unarchiveConversation,
-  updateConversationAgent,
   updateConversationTitle,
 } from "@/lib/chatApi";
 import { streamConversationTurn } from "@/lib/sseClient";
-import type { AgentResponse } from "@/types/agent";
 import type {
   Conversation,
   ListableConversationStatus,
@@ -44,8 +34,6 @@ import type {
 } from "@/types/chat";
 
 const CONVERSATION_PAGE_SIZE = 30;
-const AGENT_PAGE_SIZE = 100;
-const AGENT_MAX_PAGES = 10;
 const MESSAGE_PAGE_SIZE = 100;
 const DEFAULT_TITLE = "New conversation";
 
@@ -72,6 +60,20 @@ function findLatestProviderModel(
   return null;
 }
 
+function resolvePreservedConversationSelection(
+  items: Conversation[],
+  currentSelectedId: string | null,
+  preserveNullSelection: boolean
+): string | null {
+  if (currentSelectedId && items.some((c) => c.id === currentSelectedId)) {
+    return currentSelectedId;
+  }
+  if (preserveNullSelection && currentSelectedId === null) {
+    return null;
+  }
+  return items[0]?.id ?? null;
+}
+
 export function ChatWorkspace() {
   const { status: authStatus, user } = useAuth();
 
@@ -87,6 +89,7 @@ export function ChatWorkspace() {
     null
   );
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
+  const [desktopSidebarCollapsed, setDesktopSidebarCollapsed] = useState(false);
 
   // Selected conversation & messages
   const [selectedConversationId, setSelectedConversationId] = useState<
@@ -118,33 +121,45 @@ export function ChatWorkspace() {
     null
   );
   const [unarchiving, setUnarchiving] = useState(false);
-
-  // Agent selection & private agent management state
-  const [agents, setAgents] = useState<AgentResponse[]>([]);
-  const [agentsLoading, setAgentsLoading] = useState(false);
-  const [agentsError, setAgentsError] = useState<string | null>(null);
-  const [draftAgentId, setDraftAgentId] = useState<string | null>(null);
-  const [updatingAgent, setUpdatingAgent] = useState(false);
-  const [agentManagerOpen, setAgentManagerOpen] = useState(false);
-  const hasUserSelectedDraftAgentRef = useRef(false);
-  const draftAgentIdRef = useRef<string | null>(null);
-  const agentsLoadedRef = useRef(false);
-  const agentLoadSeqRef = useRef(0);
-  const agentLoadAbortRef = useRef<AbortController | null>(null);
-  const activeAgentLoadPromiseRef = useRef<Promise<AgentResponse[] | null> | null>(
-    null
-  );
+  const [contextPanelOpen, setContextPanelOpen] = useState(false);
+  const [attachmentResetSeq, setAttachmentResetSeq] = useState(0);
 
   // Refs for cancellation & async safety
   const selectedConversationIdRef = useRef<string | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
   const streamingConvIdRef = useRef<string | null>(null);
+  const submitLockRef = useRef(false);
   const stopFallbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
     null
   );
   const messageLoadSeqRef = useRef(0);
+  const conversationLoadSeqRef = useRef(0);
+  const pendingAttachedSourceIdsRef = useRef<string[]>([]);
+
+  const resetPendingAttachments = useCallback(() => {
+    pendingAttachedSourceIdsRef.current = [];
+    setAttachmentResetSeq((seq) => seq + 1);
+  }, []);
+
+  const userExplicitlyClearedRef = useRef(false);
+  const deepLinkConvIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (typeof window === "undefined") {
+      return;
+    }
+    const convParam = new URLSearchParams(window.location.search).get(
+      "conversation"
+    );
+    if (convParam && convParam.trim().length > 0) {
+      deepLinkConvIdRef.current = convParam.trim();
+    }
+  }, []);
 
   const selectConversationId = useCallback((nextId: string | null) => {
+    if (nextId !== null) {
+      userExplicitlyClearedRef.current = false;
+    }
     selectedConversationIdRef.current = nextId;
     setSelectedConversationId(nextId);
   }, []);
@@ -182,6 +197,7 @@ export function ChatWorkspace() {
           () => undefined
         );
       }
+      submitLockRef.current = false;
       setStreamingConversationId(null);
       setStreamingDraft(null);
       setIsSubmitting(false);
@@ -189,123 +205,33 @@ export function ChatWorkspace() {
     [clearStopFallbackTimer]
   );
 
-  // Cleanup active stream and in-flight agent load on unmount
+  // Cleanup active stream on unmount
   useEffect(() => {
     return () => {
       abortActiveStreamImmediately(true);
-      agentLoadSeqRef.current += 1;
-      agentLoadAbortRef.current?.abort();
-      agentLoadAbortRef.current = null;
-      activeAgentLoadPromiseRef.current = null;
     };
   }, [abortActiveStreamImmediately]);
 
   // Reset workspace state cleanly on logout or user switch
   useEffect(() => {
-    agentLoadSeqRef.current += 1;
-    agentLoadAbortRef.current?.abort();
-    agentLoadAbortRef.current = null;
-    activeAgentLoadPromiseRef.current = null;
-    agentsLoadedRef.current = false;
-    hasUserSelectedDraftAgentRef.current = false;
-
-    if (authStatus !== "authenticated") {
-      selectConversationId(null);
-      abortActiveStreamImmediately(false);
-      setConversations([]);
-      setMessages([]);
-      setOptimisticMessageId(null);
-      setLiveProviderModel(null);
-      setCancelledNotice(null);
-      setTurnError(null);
-      setMutationError(null);
-      setComposerText("");
-      setAgents([]);
-      setAgentsLoading(false);
-      setAgentsError(null);
-      setDraftAgentId(null);
-      draftAgentIdRef.current = null;
-      setUpdatingAgent(false);
-      setAgentManagerOpen(false);
-    } else {
-      setAgents([]);
-      setAgentsError(null);
-      setDraftAgentId(null);
-      draftAgentIdRef.current = null;
-    }
+    userExplicitlyClearedRef.current = false;
+    selectConversationId(null);
+    abortActiveStreamImmediately(false);
+    setConversations([]);
+    setMessages([]);
+    setOptimisticMessageId(null);
+    setLiveProviderModel(null);
+    setCancelledNotice(null);
+    setTurnError(null);
+    setMutationError(null);
+    setComposerText("");
+    setLastSubmittedPrompt(null);
+    setStatusFilter("active");
+    setUnarchiving(false);
+    setContextPanelOpen(false);
+    pendingAttachedSourceIdsRef.current = [];
+    setAttachmentResetSeq((seq) => seq + 1);
   }, [authStatus, user?.id, abortActiveStreamImmediately, selectConversationId]);
-
-  const loadActiveAgents = useCallback(async (): Promise<AgentResponse[] | null> => {
-    const seq = ++agentLoadSeqRef.current;
-    agentLoadAbortRef.current?.abort();
-    const controller = new AbortController();
-    agentLoadAbortRef.current = controller;
-
-    setAgentsLoading(true);
-    setAgentsError(null);
-
-    const run = (async (): Promise<AgentResponse[] | null> => {
-      try {
-        const collected: AgentResponse[] = [];
-        let offset = 0;
-        for (let pageIndex = 0; pageIndex < AGENT_MAX_PAGES; pageIndex += 1) {
-          const page = await listAgents(
-            {
-              status: "active",
-              limit: AGENT_PAGE_SIZE,
-              offset,
-            },
-            controller.signal
-          );
-          if (!shouldCommitAsyncLoad(seq, agentLoadSeqRef.current, controller.signal.aborted)) {
-            return null;
-          }
-          collected.push(...page.items);
-          if (!page.has_more || page.items.length === 0) {
-            break;
-          }
-          offset += page.items.length;
-        }
-        if (!shouldCommitAsyncLoad(seq, agentLoadSeqRef.current, controller.signal.aborted)) {
-          return null;
-        }
-        agentsLoadedRef.current = true;
-        setAgents(collected);
-        setDraftAgentId((prev) => {
-          const nextId =
-            hasUserSelectedDraftAgentRef.current &&
-            (prev === null || collected.some((agent) => agent.id === prev))
-              ? prev
-              : resolveDefaultAgentId(collected);
-          if (nextId !== prev) {
-            hasUserSelectedDraftAgentRef.current = false;
-          }
-          draftAgentIdRef.current = nextId;
-          return nextId;
-        });
-        return collected;
-      } catch (error) {
-        if (!shouldCommitAsyncLoad(seq, agentLoadSeqRef.current, controller.signal.aborted)) {
-          return null;
-        }
-        agentsLoadedRef.current = true;
-        const message =
-          error instanceof ApiHttpError
-            ? error.message
-            : "Unable to load available agents.";
-        setAgentsError(message);
-        return null;
-      } finally {
-        if (seq === agentLoadSeqRef.current) {
-          setAgentsLoading(false);
-          activeAgentLoadPromiseRef.current = null;
-        }
-      }
-    })();
-
-    activeAgentLoadPromiseRef.current = run;
-    return run;
-  }, []);
 
   const loadMessagesForConversation = useCallback(
     async (
@@ -383,6 +309,7 @@ export function ChatWorkspace() {
       append = false,
       preserveNullSelection = false
     ) => {
+      const convLoadSeq = ++conversationLoadSeqRef.current;
       if (append) {
         setConversationsLoadingMore(true);
       } else {
@@ -397,50 +324,77 @@ export function ChatWorkspace() {
           limit: CONVERSATION_PAGE_SIZE,
           offset,
         });
+        if (convLoadSeq !== conversationLoadSeqRef.current) {
+          return;
+        }
         setConversations((prev) =>
           append ? [...prev, ...page.items] : page.items
         );
         setConversationsHasMore(page.has_more);
 
         if (!append) {
+          let itemsForSelection = page.items;
+          const requestedDeepLink = deepLinkConvIdRef.current;
+          if (requestedDeepLink) {
+            deepLinkConvIdRef.current = null;
+            if (itemsForSelection.some((c) => c.id === requestedDeepLink)) {
+              selectConversationId(requestedDeepLink);
+              return;
+            }
+            try {
+              const linked = await getConversation(requestedDeepLink);
+              if (convLoadSeq !== conversationLoadSeqRef.current) {
+                return;
+              }
+              if (linked.status === filter) {
+                itemsForSelection = [linked, ...itemsForSelection];
+                setConversations(itemsForSelection);
+                selectConversationId(linked.id);
+                return;
+              }
+              if (linked.status === "archived" && filter !== "archived") {
+                deepLinkConvIdRef.current = linked.id;
+                setStatusFilter("archived");
+                return;
+              }
+            } catch {
+              // Ignore inaccessible or invalid deep-linked conversation ID.
+            }
+          }
           const nextId = resolvePreservedConversationSelection(
-            page.items,
+            itemsForSelection,
             selectedConversationIdRef.current,
-            preserveNullSelection
+            preserveNullSelection || userExplicitlyClearedRef.current
           );
           selectConversationId(nextId);
         }
       } catch (error) {
+        if (convLoadSeq !== conversationLoadSeqRef.current) {
+          return;
+        }
         const message =
           error instanceof ApiHttpError
             ? error.message
             : "Unable to load conversations.";
         setConversationsError(message);
       } finally {
-        setConversationsLoading(false);
-        setConversationsLoadingMore(false);
+        if (convLoadSeq === conversationLoadSeqRef.current) {
+          setConversationsLoading(false);
+          setConversationsLoadingMore(false);
+        }
       }
     },
     [conversations.length, selectConversationId]
   );
 
-  // Initial conversation & agent load when authenticated or filter changes
   useEffect(() => {
     if (authStatus !== "authenticated") {
       return;
     }
     void loadConversations(statusFilter, false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [authStatus, statusFilter]);
+  }, [authStatus, user?.id, statusFilter]);
 
-  useEffect(() => {
-    if (authStatus !== "authenticated") {
-      return;
-    }
-    void loadActiveAgents();
-  }, [authStatus, user?.id, loadActiveAgents]);
-
-  // Load messages whenever selectedConversationId changes (unless we just created it for an active stream)
   const skipNextMessageLoadForIdRef = useRef<string | null>(null);
   useEffect(() => {
     if (authStatus !== "authenticated") {
@@ -471,6 +425,8 @@ export function ChatWorkspace() {
       abortActiveStreamImmediately(true);
     }
     setMutationError(null);
+    setLastSubmittedPrompt(null);
+    resetPendingAttachments();
     setStatusFilter(nextFilter);
   };
 
@@ -485,9 +441,13 @@ export function ChatWorkspace() {
     setTurnError(null);
     setCancelledNotice(null);
     setMutationError(null);
+    setLastSubmittedPrompt(null);
+    pendingAttachedSourceIdsRef.current = [];
+    setAttachmentResetSeq((seq) => seq + 1);
   };
 
   const handleNewChat = () => {
+    userExplicitlyClearedRef.current = true;
     selectConversationId(null);
     if (streamingConvIdRef.current) {
       abortActiveStreamImmediately(true);
@@ -501,11 +461,10 @@ export function ChatWorkspace() {
     setTurnError(null);
     setCancelledNotice(null);
     setMutationError(null);
+    setLastSubmittedPrompt(null);
     setComposerText("");
-    hasUserSelectedDraftAgentRef.current = false;
-    const defaultId = resolveDefaultAgentId(agents);
-    draftAgentIdRef.current = defaultId;
-    setDraftAgentId(defaultId);
+    pendingAttachedSourceIdsRef.current = [];
+    setAttachmentResetSeq((seq) => seq + 1);
   };
 
   const formatMutationError = (error: unknown, fallback: string): string => {
@@ -554,6 +513,7 @@ export function ChatWorkspace() {
       setConversations(remaining);
       if (selectedConversationIdRef.current === conversationId) {
         selectConversationId(remaining[0]?.id ?? null);
+        resetPendingAttachments();
       }
       return true;
     } catch (error) {
@@ -614,6 +574,7 @@ export function ChatWorkspace() {
       setConversations(remaining);
       if (selectedConversationIdRef.current === conversationId) {
         selectConversationId(remaining[0]?.id ?? null);
+        resetPendingAttachments();
       }
       return true;
     } catch (error) {
@@ -627,71 +588,19 @@ export function ChatWorkspace() {
     }
   };
 
-  const handleChangeConversationAgent = useCallback(
-    async (
-      conversationId: string,
-      nextAgentId: string | null
-    ): Promise<boolean> => {
-      if (streamingConvIdRef.current !== null || isSubmitting) {
-        setMutationError(
-          "Cannot change agent while a turn is active for this conversation."
-        );
-        return false;
-      }
-      setMutationError(null);
-      setUpdatingAgent(true);
-      try {
-        const updated = await updateConversationAgent(conversationId, {
-          agent_id: nextAgentId,
-        });
-        setConversations((prev) =>
-          prev.map((item) => (item.id === updated.id ? updated : item))
-        );
-        return true;
-      } catch (error) {
-        setMutationError(
-          formatMutationError(
-            error,
-            "Unable to update conversation agent. Please try again."
-          )
-        );
-        if (
-          error instanceof ApiHttpError &&
-          (error.status === 404 || error.status === 409)
-        ) {
-          void loadActiveAgents();
-          void getConversation(conversationId)
-            .then((fresh) => {
-              setConversations((prev) =>
-                prev.map((item) => (item.id === fresh.id ? fresh : item))
-              );
-            })
-            .catch(() => undefined);
-        }
-        return false;
-      } finally {
-        setUpdatingAgent(false);
-      }
-    },
-    [isSubmitting, loadActiveAgents]
-  );
-
-  const handleAgentsChanged = useCallback(async () => {
-    await loadActiveAgents();
-    await loadConversations(statusFilter, false, true);
-  }, [loadActiveAgents, loadConversations, statusFilter]);
-
-  const handleCloseAgentManager = useCallback(() => {
-    setAgentManagerOpen(false);
-  }, []);
-
   const sendPrompt = useCallback(
     async (rawPrompt: string) => {
       const trimmed = rawPrompt.trim();
-      if (!trimmed || isSubmitting || streamingConvIdRef.current !== null) {
+      if (
+        !trimmed ||
+        submitLockRef.current ||
+        isSubmitting ||
+        streamingConvIdRef.current !== null
+      ) {
         return;
       }
 
+      submitLockRef.current = true;
       setIsSubmitting(true);
       setTurnError(null);
       setCancelledNotice(null);
@@ -702,27 +611,10 @@ export function ChatWorkspace() {
 
       try {
         if (!targetConversation) {
-          let effectiveAgentId = draftAgentIdRef.current;
-          if (
-            shouldAwaitAgentLoadOnSubmit({
-              hasUserSelected: hasUserSelectedDraftAgentRef.current,
-              agentsLoaded: agentsLoadedRef.current,
-              hasInFlightLoad: activeAgentLoadPromiseRef.current !== null,
-            })
-          ) {
-            const pendingLoad =
-              activeAgentLoadPromiseRef.current ?? loadActiveAgents();
-            const resolvedAgents = await pendingLoad;
-            effectiveAgentId = resolveNewConversationAgentId({
-              draftAgentId: draftAgentIdRef.current,
-              hasUserSelected: hasUserSelectedDraftAgentRef.current,
-              resolvedAgents,
-            });
-          }
           const derivedTitle = deriveTitleFromPrompt(rawPrompt);
           targetConversation = await createConversation({
             title: derivedTitle,
-            agent_id: effectiveAgentId,
+            metadata: { unified_assistant: true },
           });
           skipNextMessageLoadForIdRef.current = targetConversation.id;
           setConversations((prev) => [targetConversation!, ...prev]);
@@ -734,24 +626,16 @@ export function ChatWorkspace() {
           shouldAutoTitle = true;
         }
       } catch (error) {
+        submitLockRef.current = false;
         setIsSubmitting(false);
         const msg =
           error instanceof ApiHttpError
             ? error.message
             : "Could not create a new conversation.";
-        if (
-          error instanceof ApiHttpError &&
-          (error.status === 404 || error.code === "agent_unavailable")
-        ) {
-          void loadActiveAgents();
-        }
         setTurnError({
           message: msg,
           code: error instanceof ApiHttpError ? error.code : undefined,
-          retryable: !(
-            error instanceof ApiHttpError &&
-            (error.status === 404 || error.code === "agent_unavailable")
-          ),
+          retryable: true,
           requestId:
             error instanceof ApiHttpError ? error.requestId : undefined,
           userMessagePreserved: false,
@@ -764,6 +648,11 @@ export function ChatWorkspace() {
         selectedConversationIdRef.current === conversationId;
       const optimisticId = `optimistic-${Date.now()}`;
       const nowIso = new Date().toISOString();
+      const attachedSourceIds = pendingAttachedSourceIdsRef.current.slice(0, 3);
+      const userTurnMetadata: Record<string, unknown> =
+        attachedSourceIds.length > 0
+          ? { attached_source_ids: attachedSourceIds }
+          : {};
       const optimisticUserMessage: Message = {
         id: optimisticId,
         conversation_id: conversationId,
@@ -774,11 +663,13 @@ export function ChatWorkspace() {
           messages.length > 0
             ? messages[messages.length - 1].sequence_number + 1
             : 1,
-        metadata: {},
+        metadata: userTurnMetadata,
         created_at: nowIso,
         updated_at: nowIso,
       };
 
+      pendingAttachedSourceIdsRef.current = [];
+      setAttachmentResetSeq((seq) => seq + 1);
       setComposerText("");
       setMessages((prev) => [...prev, optimisticUserMessage]);
       setOptimisticMessageId(optimisticId);
@@ -787,6 +678,7 @@ export function ChatWorkspace() {
       setStreamingDraft({
         text: "",
         stopping: false,
+        phase: "connecting",
         providerModel: activeProviderModel,
       });
 
@@ -798,7 +690,10 @@ export function ChatWorkspace() {
       try {
         const result = await streamConversationTurn({
           conversationId,
-          payload: { content: rawPrompt },
+          payload:
+            attachedSourceIds.length > 0
+              ? { content: rawPrompt, metadata: userTurnMetadata }
+              : { content: rawPrompt },
           signal: controller.signal,
           onEvent: (event) => {
             if (
@@ -818,8 +713,17 @@ export function ChatWorkspace() {
                 setLiveProviderModel(nextMeta);
                 setStreamingDraft((prev) =>
                   prev
-                    ? { ...prev, providerModel: nextMeta }
-                    : { text: "", stopping: false, providerModel: nextMeta }
+                    ? {
+                        ...prev,
+                        phase: prev.text ? "generating" : "orchestrating",
+                        providerModel: nextMeta,
+                      }
+                    : {
+                        text: "",
+                        stopping: false,
+                        phase: "orchestrating",
+                        providerModel: nextMeta,
+                      }
                 );
                 setMessages((prev) =>
                   prev.map((m) =>
@@ -867,10 +771,15 @@ export function ChatWorkspace() {
                 if (event.delta) {
                   setStreamingDraft((prev) =>
                     prev
-                      ? { ...prev, text: prev.text + event.delta }
+                      ? {
+                          ...prev,
+                          phase: "generating",
+                          text: prev.text + event.delta,
+                        }
                       : {
                           text: event.delta,
                           stopping: false,
+                          phase: "generating",
                           providerModel: activeProviderModel,
                         }
                   );
@@ -941,7 +850,6 @@ export function ChatWorkspace() {
           },
         });
 
-        // Stream closed cleanly without a terminal event (unexpected upstream drop).
         if (
           result.terminalEvent === null &&
           !controller.signal.aborted &&
@@ -961,7 +869,6 @@ export function ChatWorkspace() {
           });
         }
       } catch (error) {
-        // Ignore stale stream errors/aborts if the user has already switched away.
         if (!isCurrentConversation()) {
           return;
         }
@@ -987,18 +894,19 @@ export function ChatWorkspace() {
         } else if (error instanceof ApiHttpError) {
           setStreamingDraft(null);
           if (!persistedUserMessageReceived) {
-            // Pre-stream rejection (401/404/409/422/503): Tx A did NOT persist user message.
             setMessages((prev) => prev.filter((m) => m.id !== optimisticId));
             setOptimisticMessageId(null);
             setComposerText(rawPrompt);
+            if (attachedSourceIds.length > 0) {
+              pendingAttachedSourceIdsRef.current = attachedSourceIds;
+            }
           }
           const friendlyMessage =
             error.status === 503 &&
             error.message.toLowerCase().includes("not configured")
-              ? "AI inference provider is not configured on the backend (NEXA_INFERENCE_PROVIDER=none)."
+              ? "AI inference provider is not configured on the server. Please contact an administrator."
               : error.message;
-          if (error.status === 404 || error.code === "agent_unavailable") {
-            void loadActiveAgents();
+          if (error.status === 404 || error.status === 409) {
             void getConversation(conversationId)
               .then((fresh) => {
                 setConversations((prev) =>
@@ -1020,6 +928,9 @@ export function ChatWorkspace() {
             setMessages((prev) => prev.filter((m) => m.id !== optimisticId));
             setOptimisticMessageId(null);
             setComposerText(rawPrompt);
+            if (attachedSourceIds.length > 0) {
+              pendingAttachedSourceIdsRef.current = attachedSourceIds;
+            }
           }
           setTurnError({
             message:
@@ -1040,9 +951,11 @@ export function ChatWorkspace() {
           setStreamingConversationId(null);
         }
         if (isActiveController || isCurrentConversation()) {
+          submitLockRef.current = false;
           setStreamingDraft(null);
           setIsSubmitting(false);
         }
+        submitLockRef.current = false;
       }
     },
     [
@@ -1052,7 +965,6 @@ export function ChatWorkspace() {
       user?.id,
       activeProviderModel,
       clearStopFallbackTimer,
-      loadActiveAgents,
       loadMessagesForConversation,
       selectConversationId,
     ]
@@ -1064,10 +976,9 @@ export function ChatWorkspace() {
       return;
     }
 
-    setStreamingDraft((prev) => (prev ? { ...prev, stopping: true } : prev));
-
-    // Request authoritative backend cancellation first so either `turn.cancelled`
-    // or an already-persisting `turn.completed` arrives cleanly without split-brain.
+    setStreamingDraft((prev) =>
+      prev ? { ...prev, stopping: true, phase: "stopping" } : prev
+    );
     void cancelConversationTurn(activeId).catch(() => undefined);
 
     clearStopFallbackTimer();
@@ -1081,7 +992,7 @@ export function ChatWorkspace() {
   if (authStatus === "loading") {
     return (
       <div className="flex flex-1 flex-col items-center justify-center gap-3 px-6 text-sm text-slate-400">
-        <span className="h-6 w-6 animate-spin rounded-full border-2 border-slate-700 border-t-sky-400" />
+        <span className="h-6 w-6 animate-spin rounded-full border-2 border-slate-700 border-t-cyan-400" />
         <span>Restoring your session...</span>
       </div>
     );
@@ -1095,8 +1006,7 @@ export function ChatWorkspace() {
             Conversational Workspace
           </h1>
           <p className="mt-1.5 text-sm text-slate-400">
-            Sign in or create an account to access your private streaming AI
-            workspace.
+            Sign in or create an account to chat with Nexa-AI.
           </p>
         </div>
         <AuthForm />
@@ -1104,9 +1014,14 @@ export function ChatWorkspace() {
     );
   }
 
+  const isUnifiedMode =
+    !selectedConversation ||
+    selectedConversation.metadata?.unified_assistant === true;
+
   return (
     <div className="flex h-full min-h-0 flex-1 overflow-hidden">
       <ConversationSidebar
+        user={user}
         conversations={conversations}
         selectedConversationId={selectedConversationId}
         streamingConversationId={streamingConversationId}
@@ -1116,6 +1031,10 @@ export function ChatWorkspace() {
         hasMore={conversationsHasMore}
         error={conversationsError}
         mobileOpen={mobileSidebarOpen}
+        desktopCollapsed={desktopSidebarCollapsed}
+        onToggleDesktopCollapse={() =>
+          setDesktopSidebarCollapsed((prev) => !prev)
+        }
         onCloseMobile={() => setMobileSidebarOpen(false)}
         onChangeFilter={handleFilterChange}
         onNewChat={handleNewChat}
@@ -1126,25 +1045,23 @@ export function ChatWorkspace() {
         onDeleteConversation={handleDeleteConversation}
         onLoadMore={() => void loadConversations(statusFilter, true)}
         onRetryLoad={() => void loadConversations(statusFilter, false)}
-        onOpenAgentManager={() => setAgentManagerOpen(true)}
       />
 
       <section
         aria-label="Active conversation"
-        className="flex min-w-0 flex-1 flex-col bg-slate-950"
+        className="flex min-w-0 flex-1 flex-col bg-[#060a16]"
       >
         <ConversationHeader
           conversation={selectedConversation}
           providerModel={activeProviderModel}
           isStreaming={streamingConversationId !== null}
-          agents={agents}
-          agentsLoading={agentsLoading}
-          agentsError={agentsError}
-          updatingAgent={updatingAgent}
+          unifiedMode={isUnifiedMode}
+          contextPanelOpen={contextPanelOpen}
+          desktopSidebarCollapsed={desktopSidebarCollapsed}
+          onExpandDesktopSidebar={() => setDesktopSidebarCollapsed(false)}
+          onToggleContextPanel={() => setContextPanelOpen((prev) => !prev)}
           onOpenMobileSidebar={() => setMobileSidebarOpen(true)}
           onRename={handleRenameConversation}
-          onChangeAgent={handleChangeConversationAgent}
-          onRetryLoadAgents={() => void loadActiveAgents()}
         />
 
         {mutationError && (
@@ -1185,6 +1102,11 @@ export function ChatWorkspace() {
               ? () => void sendPrompt(lastSubmittedPrompt)
               : undefined
           }
+          onRegeneratePrompt={(prompt) => {
+            if (!isSubmitting && streamingConversationId === null) {
+              void sendPrompt(prompt);
+            }
+          }}
           onRefreshMessages={() => {
             if (selectedConversationId) {
               void loadMessagesForConversation(selectedConversationId, true);
@@ -1195,17 +1117,9 @@ export function ChatWorkspace() {
               void sendPrompt(prompt);
             }
           }}
-          agents={agents}
-          agentsLoading={agentsLoading}
-          agentsError={agentsError}
-          selectedAgentId={draftAgentId}
-          agentSelectorDisabled={isSubmitting}
-          onSelectAgent={(nextId) => {
-            hasUserSelectedDraftAgentRef.current = true;
-            draftAgentIdRef.current = nextId;
-            setDraftAgentId(nextId);
-          }}
-          onRetryLoadAgents={() => void loadActiveAgents()}
+          isArchived={selectedConversation?.status === "archived"}
+          groundingEnabled={isUnifiedMode}
+          toolsEnabled={isUnifiedMode}
         />
 
         <MessageComposer
@@ -1218,6 +1132,19 @@ export function ChatWorkspace() {
           isSubmitting={isSubmitting}
           isArchived={selectedConversation?.status === "archived"}
           unarchiving={unarchiving}
+          unifiedMode={isUnifiedMode}
+          legacyAgentName={selectedConversation?.agent?.name ?? null}
+          attachmentResetSeq={attachmentResetSeq}
+          onAttachedSource={(source) => {
+            const next = [
+              source.id,
+              ...pendingAttachedSourceIdsRef.current.filter((id) => id !== source.id),
+            ].slice(0, 3);
+            pendingAttachedSourceIdsRef.current = next;
+          }}
+          onClearAttachedSources={() => {
+            pendingAttachedSourceIdsRef.current = [];
+          }}
           onUnarchive={() => {
             if (selectedConversation) {
               void handleUnarchiveConversation(selectedConversation.id);
@@ -1226,10 +1153,13 @@ export function ChatWorkspace() {
         />
       </section>
 
-      <PrivateAgentManager
-        open={agentManagerOpen}
-        onClose={handleCloseAgentManager}
-        onAgentsChanged={handleAgentsChanged}
+      <AgentContextDrawer
+        open={contextPanelOpen}
+        userId={user?.id ?? null}
+        unifiedMode={isUnifiedMode}
+        legacyAgentSummary={selectedConversation?.agent ?? null}
+        messages={messages}
+        onClose={() => setContextPanelOpen(false)}
       />
     </div>
   );
