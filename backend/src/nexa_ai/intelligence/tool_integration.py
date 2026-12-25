@@ -25,6 +25,8 @@ from dataclasses import dataclass
 from typing import Any, Final
 
 from nexa_ai.agents.contracts import AgentExecutionSnapshot
+from nexa_ai.core.text import extract_perception_terms
+from nexa_ai.core.text import sanitize_prompt_text as _sanitize_text
 from nexa_ai.execution import (
     ToolExecutionEngine,
     ToolExecutionOutcome,
@@ -32,7 +34,6 @@ from nexa_ai.execution import (
     ToolExecutionRequest,
 )
 from nexa_ai.inference.contracts import GenerationConfig
-from nexa_ai.intelligence.grounding import _sanitize_text, extract_perception_terms
 from nexa_ai.tools import ToolAuthorizationContext, ToolValidationError
 
 MAX_TURN_TOOL_CALLS: Final[int] = 3

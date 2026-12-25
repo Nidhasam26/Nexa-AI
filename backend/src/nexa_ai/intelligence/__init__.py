@@ -1,5 +1,6 @@
 """Intelligence orchestration module coordinating conversational AI turns."""
 
+from nexa_ai.core.text import extract_perception_terms
 from nexa_ai.intelligence.cognitive import (
     CapabilityId,
     CognitiveExecutionPlan,
@@ -20,7 +21,6 @@ from nexa_ai.intelligence.grounding import (
     KnowledgeGroundingResult,
     KnowledgeGroundingService,
     apply_grounding_to_generation_config,
-    extract_perception_terms,
     resolve_grounding_policy,
 )
 from nexa_ai.intelligence.orchestration import (

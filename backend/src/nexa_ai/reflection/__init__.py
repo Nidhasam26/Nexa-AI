@@ -6,6 +6,7 @@ from nexa_ai.reflection.verification import (
     VerificationSeverity,
     VerificationStatus,
     build_self_correction_request,
+    qualify_turn_response,
     verify_turn_response,
 )
 
@@ -18,5 +19,6 @@ __all__ = [
     "VerificationSeverity",
     "VerificationStatus",
     "build_self_correction_request",
+    "qualify_turn_response",
     "verify_turn_response",
 ]

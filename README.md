@@ -66,7 +66,7 @@ User Prompt (/chat)
   └──► Assistant Message Persistence (grounding + tool_executions metadata) ──► KnowledgeEvidencePanel UI
 ```
 
-See [docs/architecture/knowledge-and-reasoning.md](docs/architecture/knowledge-and-reasoning.md) for the detailed component architecture and [docs/architecture/overview.md](docs/architecture/overview.md) for the modular monolith boundaries. Note: `/api/v1/system/modules` reports `core`, `api`, `monitoring`, `security`, `communication`, `inference`, `intelligence`, `agents`, `tools`, and `execution` as `active`, while `knowledge` keeps `MODULE_STATUS = "scaffolded"` in `core/registry.py` alongside its active integrated implementation.
+See [docs/architecture/knowledge-and-reasoning.md](docs/architecture/knowledge-and-reasoning.md) for the detailed component architecture and [docs/architecture/overview.md](docs/architecture/overview.md) for the modular monolith boundaries. `/api/v1/system/modules` reports all **14 active implemented modules** (`api`, `core`, `security`, `monitoring`, `agents`, `communication`, `inference`, `intelligence`, `knowledge`, `memory`, `reflection`, `research`, `tools`, and `execution`).
 
 ---
 
@@ -84,8 +84,7 @@ NEXA-AI/
 │   │   ├── tools/          # Typed tool contracts, registry & authorization policies
 │   │   ├── execution/      # Sandboxed tool execution engine & read-only knowledge handlers
 │   │   ├── intelligence/   # TurnOrchestrator, KnowledgeGroundingService, tool_integration
-│   │   ├── inference/      # Provider protocol, MockInferenceProvider, GeminiInferenceProvider
-│   │   ├── planning/       # Cognitive task decomposition & capability planning
+│   │   ├── inference/      # Provider protocol, MockInferenceProvider, GeminiInferenceProvider (or none)
 │   │   ├── memory/         # Owner-isolated persistent memory items & consent proposals
 │   │   ├── reflection/     # Draft verification, epistemic checks & conflict disclosure
 │   │   ├── research/       # Controlled research citations & scheme safety
@@ -100,7 +99,8 @@ NEXA-AI/
 │   └── tests/              # unit/ (Node test runner) and e2e/ (Playwright)
 ├── infrastructure/
 │   ├── docker/             # Non-root, read-only production Dockerfiles (backend, frontend, qdrant)
-│   └── nginx/              # Reference HTTPS reverse proxy config (nexa-ai.conf)
+│   ├── nginx/              # Reference HTTPS reverse proxy config (nexa-ai.conf)
+│   └── scripts/            # Encrypted PostgreSQL & Qdrant backup/restore scripts (.sh & .ps1)
 ├── docs/
 │   ├── RELEASE-HANDOVER.md # Consolidated architecture, deployment handover & verification baseline
 │   ├── user-guide.md       # End-to-end UI usage guide
@@ -168,9 +168,9 @@ Open `http://127.0.0.1:3000`. *(Note: `frontend/next.config.ts` uses `output: "s
 ### Known Limitations & Design Boundaries
 
 - **Optional Qdrant Vector Search:** Qdrant (`NEXA_QDRANT_URL`) is strictly optional. Without Qdrant, `KnowledgeGroundingService` uses PostgreSQL entity/graph lookup plus lexical document-segment search (`search_visible_segments`) and honestly reports `semantic_available=false` (`not_configured`).
-- **LLM Independence vs. Chat Synthesis:** Deterministic forward/backward rule reasoning (`/api/v1/knowledge/reasoning/*`) and `KnowledgeGroundingService` operate with zero LLM dependency (`NEXA_INFERENCE_PROVIDER=none`), whereas `/chat` turn prose requires `mock` (offline demo) or `gemini` with a valid key (otherwise turns return HTTP `503`).
+- **LLM Independence vs. Chat Synthesis:** Deterministic forward/backward rule reasoning (`/api/v1/knowledge/reasoning/*`), `KnowledgeGroundingService`, and knowledge-backed/tool turns operate without any external LLM (`NEXA_INFERENCE_PROVIDER=none`), returning structured facts, proof traces, conflicts, or honest `insufficient_knowledge` notices; open-ended conversational turns without matching knowledge/tools require `mock` or `gemini` (otherwise returning HTTP `503`).
 - **Read-Only Chat Tool Boundary:** Chat turns execute only read-only `knowledge.*` lookups/inference under `standard_user` authorization and force `persist_derived=false`; chat never silently writes or mutates KB records.
-- **Registry Status Labels:** `/api/v1/system/modules` preserves `core/registry.py` labels (`knowledge` listed as `scaffolded` while `tools`, `execution`, and `agents` are `active`) even though integrated knowledge capabilities are active and covered by tests.
+- **Registry Status Labels:** `/api/v1/system/modules` reports all **14 active implemented modules** with `0` empty placeholder packages.
 
 ---
 

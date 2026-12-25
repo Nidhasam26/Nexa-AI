@@ -21,6 +21,7 @@ from datetime import UTC, datetime
 from typing import Any, Final, Literal
 
 from nexa_ai.agents.contracts import AgentExecutionSnapshot
+from nexa_ai.core.text import extract_perception_terms
 from nexa_ai.inference.contracts import GenerationConfig
 from nexa_ai.intelligence.cognitive import (
     CognitiveTaskDomain,
@@ -28,7 +29,6 @@ from nexa_ai.intelligence.cognitive import (
     analyze_turn_cognition,
     has_computational_signal,
 )
-from nexa_ai.intelligence.grounding import extract_perception_terms
 
 TurnIntentKind = Literal[
     "clarification",

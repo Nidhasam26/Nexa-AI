@@ -221,7 +221,7 @@ export function ConversationSidebar({
 
   const sidebarBody = (
     <div className="nexa-rail flex h-full w-full flex-col overflow-hidden">
-      <div className="flex items-center justify-between gap-2 border-b border-slate-400/[0.14] px-3.5 pt-3 pb-2.5">
+      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-slate-800 px-4 pt-3 pb-2.5">
         <NexaLogo size="sm" showTag={false} />
         <div className="flex items-center gap-1.5">
           {onToggleDesktopCollapse && (
@@ -267,7 +267,7 @@ export function ConversationSidebar({
         </div>
       </div>
 
-      <div className="px-3.5 pt-3">
+      <div className="px-4 pt-3">
         <button
           type="button"
           onClick={() => {
@@ -288,7 +288,7 @@ export function ConversationSidebar({
         </button>
       </div>
 
-      <div className="space-y-2 px-3.5 pt-3 pb-2">
+      <div className="space-y-2 px-4 pt-3 pb-2">
         <div className="relative">
           <input
             type="search"
@@ -506,8 +506,8 @@ export function ConversationSidebar({
                             <div
                               className={
                                 isSelected
-                                  ? "flex items-center gap-1 opacity-100"
-                                  : "flex items-center gap-1 opacity-0 transition group-focus-within:opacity-100 group-hover:opacity-100"
+                                  ? "flex shrink-0 items-center gap-1 opacity-100"
+                                  : "flex shrink-0 items-center gap-1 opacity-100 transition lg:opacity-0 lg:group-focus-within:opacity-100 lg:group-hover:opacity-100"
                               }
                             >
                               <button
@@ -576,11 +576,11 @@ export function ConversationSidebar({
         )}
       </div>
 
-      <div className="shrink-0 border-t border-slate-400/[0.14] px-3.5 py-3">
-        <div className="flex items-center justify-between gap-2 font-mono text-[10px] uppercase tracking-[0.12em] text-slate-400">
+      <div className="shrink-0 border-t border-slate-800 px-4 py-3">
+        <div className="flex items-center justify-between gap-2 text-[11px] font-medium tracking-wide text-slate-400">
           <span className="inline-flex min-w-0 items-center gap-2 truncate">
-            <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-cyan-400/80" />
-            <span className="truncate">NEXA-AI · Unified Assistant</span>
+            <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-cyan-400" />
+            <span className="truncate">NEXA-AI · Ready</span>
           </span>
         </div>
       </div>

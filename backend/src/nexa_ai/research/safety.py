@@ -12,7 +12,7 @@ from typing import Final
 from urllib.parse import urlparse
 
 from nexa_ai.core.exceptions import ValidationError
-from nexa_ai.intelligence.grounding import _sanitize_text
+from nexa_ai.core.text import sanitize_prompt_text as _sanitize_text
 
 MAX_URL_LENGTH: Final[int] = 1024
 MAX_REDIRECTS: Final[int] = 2

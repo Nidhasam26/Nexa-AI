@@ -39,6 +39,7 @@ from nexa_ai.core.exceptions import (
     ServiceUnavailableError,
 )
 from nexa_ai.core.logging import request_id_var
+from nexa_ai.core.text import sanitize_prompt_text as _sanitize_text
 from nexa_ai.core.unit_of_work import create_unit_of_work
 from nexa_ai.execution import ToolExecutionEngine
 from nexa_ai.inference import (
@@ -61,7 +62,6 @@ from nexa_ai.intelligence.cognitive import (
 from nexa_ai.intelligence.grounding import (
     KnowledgeGroundingResult,
     KnowledgeGroundingService,
-    _sanitize_text,
     apply_grounding_to_generation_config,
     build_degraded_grounding_context_block,
 )
@@ -74,6 +74,7 @@ from nexa_ai.intelligence.tool_integration import (
     TurnToolExecutionSummary,
     apply_tool_observations_to_generation_config,
     execute_controlled_turn_tools,
+    resolve_agent_tool_policy,
 )
 from nexa_ai.memory import (
     MemoryProposal,
@@ -85,6 +86,7 @@ from nexa_ai.memory import (
 from nexa_ai.reflection import (
     TurnVerificationResult,
     build_self_correction_request,
+    qualify_turn_response,
     verify_turn_response,
 )
 from nexa_ai.research import (
@@ -526,9 +528,10 @@ class PreparedStreamTurn:
     owner_id: uuid.UUID
     user_message: Message
     inference_request: InferenceRequest
-    provider: StreamingInferenceProvider
+    provider: StreamingInferenceProvider | None
     request_id: str | None
     started_at: float
+    offline_mode: bool = False
     agent_snapshot: AgentExecutionSnapshot | None = None
     intent_route: TurnIntentRoute | None = None
     cognitive_plan: CognitiveExecutionPlan | None = None
@@ -611,7 +614,7 @@ class TurnOrchestrator:
         self,
         *,
         conversation_service: ConversationService,
-        inference_provider: InferenceProvider,
+        inference_provider: InferenceProvider | None = None,
         active_turn_guard: ActiveTurnGuard | None = None,
         max_history_messages: int = 50,
         max_output_tokens: int | None = None,
@@ -627,6 +630,7 @@ class TurnOrchestrator:
         research_service: ResearchIntelligenceService | None = None,
         enable_self_correction: bool = True,
         allow_mock_self_correction: bool = False,
+        max_loop_steps: int = 2,
         provider_cancel_grace_seconds: float = 2.0,
         on_turn_outcome: (
             Callable[[Literal["turn", "stream"], Literal["completed", "failed", "cancelled"]], None]
@@ -663,11 +667,14 @@ class TurnOrchestrator:
         )
         # Construct an isolated policy settings instance without reading .env or os.environ
         # so legacy TurnOrchestrator callers never inherit live secrets or unrelated env errors.
+        provider_default_model = (
+            inference_provider.default_model if inference_provider is not None else None
+        )
         self._agent_policy_resolver = agent_policy_resolver or AgentPolicyResolver(
             Settings.model_construct(
                 env="testing",
                 inference_provider="mock",
-                inference_default_model=inference_provider.default_model,
+                inference_default_model=provider_default_model,
                 inference_allowed_models="",
                 inference_max_output_tokens=self._max_output_tokens,
                 inference_system_prompt=self._default_system_prompt,
@@ -681,6 +688,7 @@ class TurnOrchestrator:
         self._research_service = research_service
         self._enable_self_correction = enable_self_correction
         self._allow_mock_self_correction = allow_mock_self_correction
+        self._max_loop_steps = max(1, min(3, int(max_loop_steps)))
 
     def _record_outcome(
         self,
@@ -709,8 +717,13 @@ class TurnOrchestrator:
         )
 
         # Always enforce the server-configured default model (no client overrides).
+        default_model = (
+            self._inference_provider.default_model
+            if self._inference_provider is not None
+            else "nexa-deterministic-engine"
+        )
         return GenerationConfig(
-            model=self._inference_provider.default_model,
+            model=default_model,
             temperature=norm_temp,
             max_output_tokens=effective_max_tokens,
             top_p=norm_top_p,
@@ -726,6 +739,80 @@ class TurnOrchestrator:
         if isinstance(value, list):
             return sum(TurnOrchestrator._count_metadata_keys(item) for item in value)
         return 0
+
+    @staticmethod
+    def _build_execution_trace(
+        *,
+        intent_route: TurnIntentRoute | None,
+        grounding_result: KnowledgeGroundingResult | None,
+        tool_summary: TurnToolExecutionSummary | None,
+        verification_result: TurnVerificationResult | None,
+        synthesis_status: str,
+        loop_steps: int = 1,
+    ) -> list[dict[str, str]]:
+        """Build an explicit ordered knowledge-first execution trace for observability."""
+        trace: list[dict[str, str]] = [
+            {
+                "stage": "intent_router",
+                "status": "completed" if intent_route is not None else "skipped",
+            }
+        ]
+        if grounding_result is not None and grounding_result.enabled:
+            kb_status = (
+                "degraded"
+                if grounding_result.status == "degraded"
+                else (
+                    "empty"
+                    if grounding_result.epistemic_status == "insufficient_knowledge"
+                    else "completed"
+                )
+            )
+            graph_status = "truncated" if grounding_result.graph_truncated else "completed"
+            rule_status = (
+                "truncated"
+                if grounding_result.reasoning_truncated
+                else (
+                    "completed"
+                    if grounding_result.termination_reason != "skipped"
+                    else "skipped"
+                )
+            )
+            evidence_status = (
+                "empty"
+                if grounding_result.epistemic_status == "insufficient_knowledge"
+                else "completed"
+            )
+        else:
+            kb_status = "skipped"
+            graph_status = "skipped"
+            rule_status = "skipped"
+            evidence_status = "skipped"
+
+        trace.append({"stage": "kb_retriever", "status": kb_status})
+        trace.append({"stage": "graph_retriever", "status": graph_status})
+        trace.append({"stage": "rule_engine", "status": rule_status})
+        trace.append({"stage": "evidence_builder", "status": evidence_status})
+        if tool_summary is not None and tool_summary.enabled:
+            trace.append(
+                {
+                    "stage": "tool_executor",
+                    "status": "completed" if tool_summary.outcomes else "skipped",
+                }
+            )
+        if loop_steps > 1:
+            trace.append({"stage": "bounded_loop_refinement", "status": f"steps={loop_steps}"})
+        trace.append(
+            {
+                "stage": "reflection_verifier",
+                "status": (
+                    verification_result.status
+                    if verification_result is not None
+                    else "skipped"
+                ),
+            }
+        )
+        trace.append({"stage": "llm_synthesizer", "status": synthesis_status})
+        return trace
 
     @staticmethod
     def _build_assistant_metadata(
@@ -746,6 +833,7 @@ class TurnOrchestrator:
         memory_proposal: MemoryProposal | None = None,
         research_result: ResearchResult | None = None,
         verification_result: TurnVerificationResult | None = None,
+        synthesis_status: str = "completed",
     ) -> dict[str, Any]:
         assistant_metadata: dict[str, Any] = {
             "provider": provider,
@@ -773,7 +861,16 @@ class TurnOrchestrator:
             grounding_meta = grounding_result.to_message_metadata()
             if grounding_meta is not None:
                 assistant_metadata["knowledge_grounding"] = grounding_meta
-        max_keys_budget = 76
+        max_keys_budget = 132
+        execution_trace = TurnOrchestrator._build_execution_trace(
+            intent_route=intent_route,
+            grounding_result=grounding_result,
+            tool_summary=tool_summary,
+            verification_result=verification_result,
+            synthesis_status=synthesis_status,
+            loop_steps=(cognitive_plan.loop_steps if cognitive_plan is not None else 1),
+        )
+        assistant_metadata["execution_trace"] = execution_trace
         if tool_summary is not None and tool_summary.enabled and tool_summary.metadata_records:
             current_keys = TurnOrchestrator._count_metadata_keys(assistant_metadata) + 1
             remaining_budget = max(0, max_keys_budget - current_keys)
@@ -894,6 +991,9 @@ class TurnOrchestrator:
                     continue
             if "intent_route" in assistant_metadata:
                 assistant_metadata.pop("intent_route", None)
+                continue
+            if "execution_trace" in assistant_metadata:
+                assistant_metadata.pop("execution_trace", None)
                 continue
             break
         return assistant_metadata
@@ -1204,7 +1304,11 @@ class TurnOrchestrator:
         spec = AgentSpec.from_orm_model(agent)
         snapshot = self._agent_policy_resolver.resolve_execution_snapshot(
             spec,
-            provider_default_model=self._inference_provider.default_model,
+            provider_default_model=(
+                self._inference_provider.default_model
+                if self._inference_provider is not None
+                else None
+            ),
             temperature_override=temperature,
             max_output_tokens_override=max_output_tokens,
             top_p_override=top_p,
@@ -1330,6 +1434,343 @@ class TurnOrchestrator:
             note="conflicts_surfaced" if has_conflicts else ("degraded" if is_degraded else "ok"),
         )
 
+    async def _preflight_offline_turn(
+        self,
+        *,
+        conversation_id: uuid.UUID,
+        owner_id: uuid.UUID,
+        validated_content: str,
+        temperature: float | None,
+        max_output_tokens: int | None,
+        top_p: float | None,
+    ) -> bool:
+        """Validate read-only whether offline deterministic mode can handle the turn without LLM."""
+
+        def _inspect_tx() -> bool:
+            with create_unit_of_work(self._conversation_service.db_manager) as uow:
+                conversation, history = (
+                    self._conversation_service.inspect_active_conversation_in_session(
+                        uow.session,
+                        conversation_id=conversation_id,
+                        owner_id=owner_id,
+                        history_limit=self._max_history_messages,
+                    )
+                )
+                gen_config, agent_snapshot = self._resolve_agent_execution_in_tx(
+                    uow.session,
+                    conversation=conversation,
+                    owner_id=owner_id,
+                    temperature=temperature,
+                    max_output_tokens=max_output_tokens,
+                    top_p=top_p,
+                )
+                conv_meta = getattr(conversation, "metadata_json", None)
+                is_unified_assistant = bool(
+                    conversation.agent_id is None
+                    and isinstance(conv_meta, Mapping)
+                    and conv_meta.get("unified_assistant") is True
+                )
+                recent_user_messages = tuple(
+                    m.content for m in history if m.role == "user"
+                )[-2:]
+                if is_unified_assistant:
+                    return True
+                grounding_enabled = bool(
+                    self._grounding_service is not None
+                    and self._grounding_service.resolve_policy(agent_snapshot).enabled
+                )
+                tools_enabled = bool(
+                    self._tool_execution_engine is not None
+                    and resolve_agent_tool_policy(agent_snapshot).enabled
+                )
+                del gen_config, recent_user_messages
+                return grounding_enabled or tools_enabled
+
+        return await asyncio.to_thread(_inspect_tx)
+
+    @staticmethod
+    def _expand_refinement_terms(
+        *,
+        user_message: str,
+        recent_user_messages: tuple[str, ...],
+        tool_summary: TurnToolExecutionSummary | None,
+    ) -> tuple[str, ...]:
+        """Derive bounded secondary lookup terms for refinement pass 2."""
+        import re as _re
+
+        expanded: list[str] = []
+        seen: set[str] = set()
+        for tok in _re.findall(r"[A-Za-z0-9_-]{3,40}", user_message):
+            for part in _re.split(r"[-_]", tok):
+                clean = part.strip()
+                if len(clean) >= 3 and clean.lower() not in seen:
+                    seen.add(clean.lower())
+                    expanded.append(clean)
+        del recent_user_messages
+        if tool_summary is not None and tool_summary.outcomes:
+            for outcome in tool_summary.outcomes:
+                data = outcome.result.data
+                if isinstance(data, Mapping):
+                    for key in ("query", "slug", "entity_slug"):
+                        val = data.get(key)
+                        if isinstance(val, str) and len(val.strip()) >= 3:
+                            clean = val.strip()
+                            if clean.lower() not in seen:
+                                seen.add(clean.lower())
+                                expanded.append(clean)
+        return tuple(expanded[:8])
+
+    async def _execute_bounded_intelligence_loop(
+        self,
+        *,
+        owner_id: uuid.UUID,
+        user_message_content: str,
+        agent_snapshot: AgentExecutionSnapshot | None,
+        recent_user_messages: tuple[str, ...],
+        priority_source_ids: tuple[uuid.UUID, ...],
+        intent_route: TurnIntentRoute | None,
+        cognitive_plan: CognitiveExecutionPlan | None,
+        handle: ActiveTurnHandle,
+        request_id: str | None = None,
+        is_disconnected: DisconnectChecker | None = None,
+        deadline: float | None = None,
+    ) -> tuple[
+        KnowledgeGroundingResult | None,
+        TurnToolExecutionSummary | None,
+        ResearchResult | None,
+    ]:
+        """Execute bounded PLAN -> ACT -> OBSERVE -> VERIFY loop (capped by ``_max_loop_steps``)."""
+        if cognitive_plan is not None:
+            cognitive_plan.mark_phase("EXECUTE", status="running")
+
+        grounding_result = await self._run_knowledge_grounding(
+            owner_id=owner_id,
+            user_message_content=user_message_content,
+            agent_snapshot=agent_snapshot,
+            recent_user_messages=recent_user_messages,
+            priority_source_ids=priority_source_ids,
+            handle=handle,
+            is_disconnected=is_disconnected,
+            deadline=deadline,
+        )
+        tool_summary = await self._run_controlled_tools(
+            owner_id=owner_id,
+            user_message_content=user_message_content,
+            agent_snapshot=agent_snapshot,
+            recent_user_messages=recent_user_messages,
+            handle=handle,
+            request_id=request_id,
+            is_disconnected=is_disconnected,
+            deadline=deadline,
+        )
+        research_result = await self._run_research(
+            user_message_content=user_message_content,
+            intent_route=intent_route,
+            handle=handle,
+            is_disconnected=is_disconnected,
+            deadline=deadline,
+        )
+
+        # Step 2 (optional bounded refinement): if retrieval came back empty/insufficient,
+        # decompose compound tokens/identifiers once without retrying side-effect tools.
+        has_time_budget = deadline is None or (deadline - time.monotonic()) > 0.35
+        if (
+            self._max_loop_steps > 1
+            and has_time_budget
+            and not handle.is_cancelled
+            and self._grounding_service is not None
+            and grounding_result is not None
+            and grounding_result.enabled
+            and grounding_result.epistemic_status == "insufficient_knowledge"
+            and grounding_result.status == "empty"
+        ):
+            extra_terms = self._expand_refinement_terms(
+                user_message=user_message_content,
+                recent_user_messages=recent_user_messages,
+                tool_summary=tool_summary,
+            )
+            if extra_terms:
+                if cognitive_plan is not None:
+                    cognitive_plan.loop_steps = 2
+                try:
+                    refined_coro = self._grounding_service.ground_turn(
+                        owner_id=owner_id,
+                        user_message=user_message_content,
+                        agent_snapshot=agent_snapshot,
+                        recent_user_messages=recent_user_messages,
+                        priority_source_ids=priority_source_ids,
+                        extra_terms=extra_terms,
+                        cancel_check=lambda: handle.is_cancelled,
+                        cancel_event=handle.cancel_event,
+                    )
+                    refined_result = await self._await_with_disconnect_watcher(
+                        refined_coro,
+                        handle=handle,
+                        is_disconnected=is_disconnected,
+                        deadline=deadline,
+                    )
+                    if refined_result.epistemic_status != "insufficient_knowledge":
+                        grounding_result = refined_result
+                except TimeoutError:
+                    pass
+
+        return grounding_result, tool_summary, research_result
+
+    @staticmethod
+    def _synthesize_offline_response(
+        *,
+        user_message: str,
+        intent_route: TurnIntentRoute | None,
+        grounding_result: KnowledgeGroundingResult | None,
+        tool_summary: TurnToolExecutionSummary | None,
+        entities_map: Mapping[uuid.UUID, Any] | None = None,
+    ) -> str:
+        """Synthesize a deterministic, citation-grounded reply when no LLM provider is active."""
+        del entities_map
+        if intent_route is not None and intent_route.intent == "general_chat":
+            return (
+                "Hello! I am NEXA-AI operating in deterministic offline intelligence mode. "
+                "Ask me to inspect stored knowledge facts, traverse relationships, "
+                "evaluate declarative rules, or verify mathematical calculations."
+            )
+        if intent_route is not None and intent_route.intent == "clarification":
+            return (
+                "Could you clarify the specific entity, document, or rule you want me to evaluate "
+                "from the Knowledge Base?"
+            )
+
+        sections: list[str] = []
+
+        if tool_summary is not None and tool_summary.enabled and tool_summary.outcomes:
+            tool_lines: list[str] = []
+            for outcome in tool_summary.outcomes:
+                rec = outcome.record
+                if rec.tool_name == "math.evaluate_expression" and outcome.result.ok:
+                    data = outcome.result.data or {}
+                    expr = data.get("expression", "")
+                    formatted = data.get("formatted", "")
+                    tool_lines.append(f"- Calculation `{expr}` = {formatted}")
+                elif outcome.result.ok and outcome.result.data is not None:
+                    tool_lines.append(f"- Tool `{rec.tool_name}` completed.")
+                else:
+                    tool_lines.append(f"- Tool `{rec.tool_name}` ended with status `{rec.status}`.")
+            if tool_lines:
+                sections.append("Controlled Tool Results:\n" + "\n".join(tool_lines))
+
+        if grounding_result is not None and grounding_result.enabled:
+            sections.append(
+                "Deterministic Knowledge Report "
+                f"(epistemic_status={grounding_result.epistemic_status}):"
+            )
+            if grounding_result.conflicts:
+                conflict_lines = [
+                    f"- Conflict detected: {line}"
+                    for line in (
+                        grounding_result.conflict_summaries
+                        or ("unresolved knowledge conflict present",)
+                    )
+                ]
+                sections.append("Unresolved Conflicts:\n" + "\n".join(conflict_lines))
+
+            if grounding_result.verified_facts:
+                sections.append(
+                    f"Stored Facts ({len(grounding_result.verified_facts)} verified): "
+                    + (
+                        f"verified fact IDs: {', '.join(grounding_result.fact_ids[:5])}"
+                        if grounding_result.fact_ids
+                        else "matching verified knowledge records found."
+                    )
+                )
+            elif grounding_result.unverified_facts:
+                sections.append(
+                    f"Stored Facts ({len(grounding_result.unverified_facts)} unverified/disputed — "
+                    "not yet verified)."
+                )
+
+            if grounding_result.derived_facts:
+                derived_lines = [
+                    f"- {summary}"
+                    for summary in (
+                        grounding_result.derived_summaries
+                        or tuple(
+                            f"{df.object_value or df.object_entity_id} "
+                            f"({df.derived_by_rule_slug}@v{df.derived_by_rule_version})"
+                            for df in grounding_result.derived_facts
+                        )
+                    )
+                ]
+                sections.append(
+                    "Inferred Conclusions (rule-derived, distinct from stored facts):\n"
+                    + "\n".join(derived_lines)
+                )
+
+            if grounding_result.flag_summaries:
+                sections.append(
+                    "Rule Flags:\n"
+                    + "\n".join(f"- {flag}" for flag in grounding_result.flag_summaries)
+                )
+
+            if grounding_result.semantic_hits or grounding_result.document_hits:
+                excerpts: list[str] = []
+                for hit in grounding_result.semantic_hits[:3]:
+                    excerpts.append(
+                        f"- Document '{hit.source.title}' (source_id={hit.source.id}): "
+                        f"{hit.segment.content[:220]}"
+                    )
+                for dhit in grounding_result.document_hits[:3]:
+                    excerpts.append(
+                        f"- Document '{dhit.source.title}' ({dhit.locator}): "
+                        f"{dhit.content[:220]}"
+                    )
+                if excerpts:
+                    sections.append("Supporting Document Excerpts:\n" + "\n".join(excerpts))
+
+            if grounding_result.epistemic_status == "insufficient_knowledge" and not (
+                grounding_result.verified_facts
+                or grounding_result.unverified_facts
+                or grounding_result.derived_facts
+                or grounding_result.semantic_hits
+                or grounding_result.document_hits
+            ):
+                sections.append(
+                    "No matching verified facts, derived rule conclusions, or supporting document "
+                    f"excerpts were found in your Knowledge Base for: \"{user_message[:140]}\"."
+                )
+
+        if not sections:
+            return (
+                "No LLM provider is configured and no matching knowledge base records were "
+                "applicable to this prompt."
+            )
+        return "\n\n".join(sections)
+
+    @staticmethod
+    def _build_deterministic_evidence_details(
+        *,
+        grounding_result: KnowledgeGroundingResult | None,
+        intent_route: TurnIntentRoute | None,
+        tool_summary: TurnToolExecutionSummary | None,
+        loop_steps: int = 1,
+    ) -> dict[str, Any] | None:
+        if grounding_result is None or not grounding_result.enabled:
+            return None
+        return {
+            "epistemic_status": grounding_result.epistemic_status,
+            "grounding_status": grounding_result.status,
+            "verified_facts_count": len(grounding_result.verified_facts),
+            "derived_facts_count": len(grounding_result.derived_facts),
+            "derived_summaries": list(grounding_result.derived_summaries[:5]),
+            "conflict_summaries": list(grounding_result.conflict_summaries[:5]),
+            "execution_trace": TurnOrchestrator._build_execution_trace(
+                intent_route=intent_route,
+                grounding_result=grounding_result,
+                tool_summary=tool_summary,
+                verification_result=None,
+                synthesis_status="failed",
+                loop_steps=loop_steps,
+            ),
+        }
+
     async def _prepare_turn_tx_a(
         self,
         *,
@@ -1454,10 +1895,22 @@ class TurnOrchestrator:
         validated_content = validate_message_content(content)
         validated_metadata = validate_metadata(metadata)
 
+        if self._inference_provider is None:
+            can_run_offline = await self._preflight_offline_turn(
+                conversation_id=conversation_id,
+                owner_id=owner_id,
+                validated_content=validated_content,
+                temperature=temperature,
+                max_output_tokens=max_output_tokens,
+                top_p=top_p,
+            )
+            if not can_run_offline:
+                raise ServiceUnavailableError("AI inference provider is not configured.")
+
         handle = self._active_turn_guard.acquire(owner_id, conversation_id)
         outcome_recorded = False
-        gen_task: asyncio.Task[Any] | None = None
-        gen_task_cleanup_attempted = False
+        active_provider_task: asyncio.Task[Any] | None = None
+        provider_task_cleanup_attempted = False
 
         def _record_turn_outcome(outcome: Literal["completed", "failed", "cancelled"]) -> None:
             nonlocal outcome_recorded
@@ -1481,17 +1934,17 @@ class TurnOrchestrator:
                     )
 
         async def _cancel_and_settle_gen_task() -> None:
-            nonlocal gen_task_cleanup_attempted
-            if gen_task_cleanup_attempted or gen_task is None:
+            nonlocal provider_task_cleanup_attempted
+            if provider_task_cleanup_attempted or active_provider_task is None:
                 return
-            gen_task_cleanup_attempted = True
-            if gen_task.done():
-                _consume_abandoned_gen_task(gen_task)
+            provider_task_cleanup_attempted = True
+            if active_provider_task.done():
+                _consume_abandoned_gen_task(active_provider_task)
                 return
-            gen_task.cancel()
-            gen_task.add_done_callback(_consume_abandoned_gen_task)
+            active_provider_task.cancel()
+            active_provider_task.add_done_callback(_consume_abandoned_gen_task)
             _done, pending = await asyncio.wait(
-                (gen_task,),
+                (active_provider_task,),
                 timeout=self._provider_cancel_grace_seconds,
             )
             if pending:
@@ -1561,28 +2014,18 @@ class TurnOrchestrator:
                 gen_config=gen_config,
                 agent_snapshot=agent_snapshot,
             )
-            if cognitive_plan is not None:
-                cognitive_plan.mark_phase("EXECUTE", status="running")
-            grounding_result = await self._run_knowledge_grounding(
-                owner_id=owner_id,
-                user_message_content=validated_content,
-                agent_snapshot=agent_snapshot,
-                recent_user_messages=recent_user_messages,
-                priority_source_ids=priority_source_ids,
-                handle=handle,
-            )
-            tool_summary = await self._run_controlled_tools(
-                owner_id=owner_id,
-                user_message_content=validated_content,
-                agent_snapshot=agent_snapshot,
-                recent_user_messages=recent_user_messages,
-                handle=handle,
-                request_id=request_id_var.get(),
-            )
-            research_result = await self._run_research(
-                user_message_content=validated_content,
-                intent_route=intent_route,
-                handle=handle,
+            grounding_result, tool_summary, research_result = (
+                await self._execute_bounded_intelligence_loop(
+                    owner_id=owner_id,
+                    user_message_content=validated_content,
+                    agent_snapshot=agent_snapshot,
+                    recent_user_messages=recent_user_messages,
+                    priority_source_ids=priority_source_ids,
+                    intent_route=intent_route,
+                    cognitive_plan=cognitive_plan,
+                    handle=handle,
+                    request_id=request_id_var.get(),
+                )
             )
 
             if handle.is_cancelled:
@@ -1655,17 +2098,65 @@ class TurnOrchestrator:
             )
 
             try:
-                # Phase 2 (External Inference — ZERO database connections held).
-                gen_task = asyncio.create_task(
-                    self._inference_provider.generate(inference_request),
-                    name=f"nexa-turn:{handle.turn_id.hex[:8]}",
+                turn_understanding = (
+                    intent_route.cognitive if intent_route is not None else None
                 )
-                handle.attach_provider_task(gen_task)
-                cancel_wait_task: asyncio.Task[bool] = asyncio.create_task(
-                    handle.cancel_event.wait(),
-                    name=f"nexa-turn-cancel:{handle.turn_id.hex[:8]}",
-                )
-                try:
+                synthesis_status = "completed"
+                if self._inference_provider is None:
+                    synthesis_status = "offline_deterministic"
+                    offline_started = time.perf_counter()
+                    offline_text = self._synthesize_offline_response(
+                        user_message=validated_content,
+                        intent_route=intent_route,
+                        grounding_result=grounding_result,
+                        tool_summary=tool_summary,
+                    )
+                    verification_result = verify_turn_response(
+                        offline_text,
+                        understanding=turn_understanding,
+                        grounding_result=grounding_result,
+                        tool_summary=tool_summary,
+                        research_result=research_result,
+                    )
+                    if not verification_result.passed:
+                        offline_text, suffix = qualify_turn_response(
+                            offline_text,
+                            verification_result,
+                            grounding_result=grounding_result,
+                        )
+                        if suffix is not None:
+                            verification_result = verify_turn_response(
+                                offline_text,
+                                understanding=turn_understanding,
+                                grounding_result=grounding_result,
+                                tool_summary=tool_summary,
+                                research_result=research_result,
+                                attempts=1,
+                                corrected=True,
+                            )
+                    from nexa_ai.inference import InferenceResponse
+
+                    response = InferenceResponse(
+                        content=offline_text,
+                        provider="deterministic",
+                        model="nexa-deterministic-engine",
+                        finish_reason="stop",
+                        usage=None,
+                        latency_ms=round((time.perf_counter() - offline_started) * 1000.0, 2),
+                    )
+                else:
+                    # Phase 2 (External Inference — ZERO database connections held).
+                    gen_task = asyncio.create_task(
+                        self._inference_provider.generate(inference_request),
+                        name=f"nexa-turn:{handle.turn_id.hex[:8]}",
+                    )
+                    active_provider_task = gen_task
+                    provider_task_cleanup_attempted = False
+                    handle.attach_provider_task(gen_task)
+                    cancel_wait_task: asyncio.Task[bool] = asyncio.create_task(
+                        handle.cancel_event.wait(),
+                        name=f"nexa-turn-cancel:{handle.turn_id.hex[:8]}",
+                    )
                     try:
                         done, _pending = await asyncio.wait(
                             (gen_task, cancel_wait_task),
@@ -1698,7 +2189,7 @@ class TurnOrchestrator:
                             },
                         )
 
-                    gen_task_cleanup_attempted = True
+                    provider_task_cleanup_attempted = True
                     response = gen_task.result()
                     if not response.content or not response.content.strip():
                         raise InferenceResponseError(
@@ -1711,9 +2202,6 @@ class TurnOrchestrator:
                             reason="output_too_large",
                         )
 
-                    turn_understanding = (
-                        intent_route.cognitive if intent_route is not None else None
-                    )
                     verification_result = verify_turn_response(
                         response.content,
                         understanding=turn_understanding,
@@ -1740,6 +2228,8 @@ class TurnOrchestrator:
                             self._inference_provider.generate(correction_req),
                             name=f"nexa-turn-correct:{handle.turn_id.hex[:8]}",
                         )
+                        active_provider_task = retry_task
+                        provider_task_cleanup_attempted = False
                         handle.attach_provider_task(retry_task)
                         retry_cancel_task = asyncio.create_task(
                             handle.cancel_event.wait(),
@@ -1756,8 +2246,7 @@ class TurnOrchestrator:
                             with contextlib.suppress(asyncio.CancelledError):
                                 await retry_cancel_task
                         if retry_task not in retry_done or handle.is_cancelled:
-                            if not retry_task.done():
-                                retry_task.cancel()
+                            await _cancel_and_settle_gen_task()
                             _record_turn_outcome("cancelled")
                             raise ServiceUnavailableError(
                                 "AI turn was cancelled before completion.",
@@ -1766,6 +2255,7 @@ class TurnOrchestrator:
                                     "reason": handle.cancel_reason or "server_shutdown",
                                 },
                             )
+                        provider_task_cleanup_attempted = True
                         try:
                             corrected_resp = retry_task.result()
                             if (
@@ -1784,148 +2274,185 @@ class TurnOrchestrator:
                                     corrected=True,
                                 )
                         except InferenceError:
-                            # Keep initial draft with honest verification warnings on retry error.
+                            # Keep initial draft with honest warnings on retry error.
                             pass
-                except asyncio.CancelledError:
-                    current_task = asyncio.current_task()
-                    outer_cancelled = (
-                        current_task is not None and current_task.cancelling() > 0
-                    ) or not handle.is_cancelled
-                    _record_turn_outcome("cancelled")
-                    await _cancel_and_settle_gen_task()
-                    if outer_cancelled:
-                        raise
-                    cancel_reason = handle.cancel_reason or "server_shutdown"
-                    logger.info(
-                        "Non-streaming turn cancelled during inference; draft discarded",
-                        extra={
-                            "turn_id": str(handle.turn_id),
-                            "conversation_id": str(conversation_id),
-                            "user_message_id": str(user_message.id),
-                            "reason": cancel_reason,
-                        },
-                    )
-                    raise ServiceUnavailableError(
-                        "AI turn was cancelled before completion.",
-                        details={
-                            "user_message_id": str(user_message.id),
-                            "reason": cancel_reason,
-                        },
-                    ) from None
-                except InferenceError as exc:
-                    _record_turn_outcome("failed")
-                    exc.details["user_message_id"] = str(user_message.id)
-                    logger.warning(
-                        "Inference failed after user message persisted; user message preserved",
-                        extra={
-                            "conversation_id": str(conversation_id),
-                            "user_message_id": str(user_message.id),
-                            "provider": exc.provider,
-                            "error_code": exc.error_code,
-                            "retryable": exc.retryable,
-                        },
-                    )
-                    raise
 
-                # Phase 3 (Short DB Tx B): Atomic persistence barrier — if cancellation
-                # won before this point, discard the draft and skip assistant persistence.
-                if not handle.try_begin_persisting():
-                    cancel_reason = handle.cancel_reason or "server_shutdown"
-                    _record_turn_outcome("cancelled")
-                    logger.info(
-                        "Non-streaming turn cancelled before assistant persistence; "
-                        "draft discarded",
-                        extra={
-                            "turn_id": str(handle.turn_id),
-                            "conversation_id": str(conversation_id),
-                            "user_message_id": str(user_message.id),
-                            "reason": cancel_reason,
-                        },
-                    )
-                    raise ServiceUnavailableError(
-                        "AI turn was cancelled before completion.",
-                        details={
-                            "user_message_id": str(user_message.id),
-                            "reason": cancel_reason,
-                        },
-                    )
-
-                if cognitive_plan is not None:
-                    cognitive_plan.record_verification(
-                        passed=verification_result.passed,
-                        note=verification_result.status,
-                    )
-                    cognitive_plan.mark_phase("RESPOND", status="completed")
-                assistant_metadata = self._build_assistant_metadata(
-                    provider=response.provider,
-                    model=response.model,
-                    user_message_id=user_message.id,
-                    finish_reason=response.finish_reason,
-                    latency_ms=response.latency_ms,
-                    usage=response.usage,
-                    agent_snapshot=agent_snapshot,
-                    intent_route=intent_route,
-                    cognitive_plan=cognitive_plan,
-                    grounding_result=grounding_result,
-                    tool_summary=tool_summary,
-                    memory_retrieval=memory_retrieval,
-                    memory_proposal=memory_proposal,
-                    research_result=research_result,
-                    verification_result=verification_result,
-                )
-
-                assistant_message = await self._conversation_service.append_generated_message(
-                    conversation_id=conversation_id,
-                    owner_id=owner_id,
-                    role="assistant",
-                    content=response.content,
-                    metadata=assistant_metadata,
-                )
-
-                turn_log_extra: dict[str, Any] = {
-                    "conversation_id": str(conversation_id),
-                    "user_message_id": str(user_message.id),
-                    "assistant_message_id": str(assistant_message.id),
-                    "provider": response.provider,
-                    "model": response.model,
-                    "finish_reason": response.finish_reason,
-                    "latency_ms": response.latency_ms,
-                }
-                if agent_snapshot is not None and intent_route is None:
-                    turn_log_extra["agent_id"] = str(agent_snapshot.agent_id)
-                    turn_log_extra["agent_version"] = agent_snapshot.agent_version
-                if intent_route is not None:
-                    turn_log_extra["intent"] = intent_route.intent
-
-                logger.info("Conversation turn completed", extra=turn_log_extra)
-
-                _record_turn_outcome("completed")
-                return TurnResult(
-                    conversation_id=conversation_id,
-                    user_message=user_message,
-                    assistant_message=assistant_message,
-                    provider=response.provider,
-                    model=response.model,
-                    finish_reason=response.finish_reason,
-                    usage=response.usage,
-                    latency_ms=response.latency_ms,
-                    agent_id=(
-                        agent_snapshot.agent_id
-                        if agent_snapshot is not None and intent_route is None
-                        else None
-                    ),
-                    agent_version=(
-                        agent_snapshot.agent_version
-                        if agent_snapshot is not None and intent_route is None
-                        else None
-                    ),
-                )
+                    if not verification_result.passed:
+                        qualified_text, suffix = qualify_turn_response(
+                            response.content,
+                            verification_result,
+                            grounding_result=grounding_result,
+                        )
+                        if (
+                            suffix is not None
+                            and len(qualified_text) <= MAX_MESSAGE_CONTENT_LENGTH
+                        ):
+                            response = type(response)(
+                                content=qualified_text,
+                                provider=response.provider,
+                                model=response.model,
+                                finish_reason=response.finish_reason,
+                                usage=response.usage,
+                                latency_ms=response.latency_ms,
+                            )
+                            verification_result = verify_turn_response(
+                                response.content,
+                                understanding=turn_understanding,
+                                grounding_result=grounding_result,
+                                tool_summary=tool_summary,
+                                research_result=research_result,
+                                attempts=verification_result.attempts,
+                                corrected=True,
+                            )
             except asyncio.CancelledError:
+                current_task = asyncio.current_task()
+                outer_cancelled = (
+                    current_task is not None and current_task.cancelling() > 0
+                ) or not handle.is_cancelled
                 _record_turn_outcome("cancelled")
-                raise
-            except Exception:
+                await _cancel_and_settle_gen_task()
+                if outer_cancelled:
+                    raise
+                cancel_reason = handle.cancel_reason or "server_shutdown"
+                logger.info(
+                    "Non-streaming turn cancelled during inference; draft discarded",
+                    extra={
+                        "turn_id": str(handle.turn_id),
+                        "conversation_id": str(conversation_id),
+                        "user_message_id": str(user_message.id),
+                        "reason": cancel_reason,
+                    },
+                )
+                raise ServiceUnavailableError(
+                    "AI turn was cancelled before completion.",
+                    details={
+                        "user_message_id": str(user_message.id),
+                        "reason": cancel_reason,
+                    },
+                ) from None
+            except InferenceError as exc:
                 _record_turn_outcome("failed")
+                exc.details["user_message_id"] = str(user_message.id)
+                det_ctx = self._build_deterministic_evidence_details(
+                    grounding_result=grounding_result,
+                    intent_route=intent_route,
+                    tool_summary=tool_summary,
+                    loop_steps=(cognitive_plan.loop_steps if cognitive_plan is not None else 1),
+                )
+                if det_ctx is not None:
+                    exc.details["deterministic_evidence"] = det_ctx
+                logger.warning(
+                    "Inference failed after user message persisted; user message preserved",
+                    extra={
+                        "conversation_id": str(conversation_id),
+                        "user_message_id": str(user_message.id),
+                        "provider": exc.provider,
+                        "error_code": exc.error_code,
+                        "retryable": exc.retryable,
+                    },
+                )
                 raise
+
+            # Phase 3 (Short DB Tx B): Atomic persistence barrier — if cancellation
+            # won before this point, discard the draft and skip assistant persistence.
+            if not handle.try_begin_persisting():
+                cancel_reason = handle.cancel_reason or "server_shutdown"
+                _record_turn_outcome("cancelled")
+                logger.info(
+                    "Non-streaming turn cancelled before assistant persistence; "
+                    "draft discarded",
+                    extra={
+                        "turn_id": str(handle.turn_id),
+                        "conversation_id": str(conversation_id),
+                        "user_message_id": str(user_message.id),
+                        "reason": cancel_reason,
+                    },
+                )
+                raise ServiceUnavailableError(
+                    "AI turn was cancelled before completion.",
+                    details={
+                        "user_message_id": str(user_message.id),
+                        "reason": cancel_reason,
+                    },
+                )
+
+            if cognitive_plan is not None:
+                cognitive_plan.record_verification(
+                    passed=verification_result.passed,
+                    note=verification_result.status,
+                )
+                cognitive_plan.mark_phase("RESPOND", status="completed")
+            assistant_metadata = self._build_assistant_metadata(
+                provider=response.provider,
+                model=response.model,
+                user_message_id=user_message.id,
+                finish_reason=response.finish_reason,
+                latency_ms=response.latency_ms,
+                usage=response.usage,
+                agent_snapshot=agent_snapshot,
+                intent_route=intent_route,
+                cognitive_plan=cognitive_plan,
+                grounding_result=grounding_result,
+                tool_summary=tool_summary,
+                memory_retrieval=memory_retrieval,
+                memory_proposal=memory_proposal,
+                research_result=research_result,
+                verification_result=verification_result,
+                synthesis_status=synthesis_status,
+            )
+
+            assistant_message = await self._conversation_service.append_generated_message(
+                conversation_id=conversation_id,
+                owner_id=owner_id,
+                role="assistant",
+                content=response.content,
+                metadata=assistant_metadata,
+            )
+
+            turn_log_extra: dict[str, Any] = {
+                "conversation_id": str(conversation_id),
+                "user_message_id": str(user_message.id),
+                "assistant_message_id": str(assistant_message.id),
+                "provider": response.provider,
+                "model": response.model,
+                "finish_reason": response.finish_reason,
+                "latency_ms": response.latency_ms,
+            }
+            if agent_snapshot is not None and intent_route is None:
+                turn_log_extra["agent_id"] = str(agent_snapshot.agent_id)
+                turn_log_extra["agent_version"] = agent_snapshot.agent_version
+            if intent_route is not None:
+                turn_log_extra["intent"] = intent_route.intent
+
+            logger.info("Conversation turn completed", extra=turn_log_extra)
+
+            _record_turn_outcome("completed")
+            return TurnResult(
+                conversation_id=conversation_id,
+                user_message=user_message,
+                assistant_message=assistant_message,
+                provider=response.provider,
+                model=response.model,
+                finish_reason=response.finish_reason,
+                usage=response.usage,
+                latency_ms=response.latency_ms,
+                agent_id=(
+                    agent_snapshot.agent_id
+                    if agent_snapshot is not None and intent_route is None
+                    else None
+                ),
+                agent_version=(
+                    agent_snapshot.agent_version
+                    if agent_snapshot is not None and intent_route is None
+                    else None
+                ),
+            )
+        except asyncio.CancelledError:
+            _record_turn_outcome("cancelled")
+            raise
+        except Exception:
+            _record_turn_outcome("failed")
+            raise
         finally:
             try:
                 await _cancel_and_settle_gen_task()
@@ -1953,11 +2480,6 @@ class TurnOrchestrator:
         ownership (404), archived/concurrent conflict (409), and pre-stream DB
         errors (503) return standard HTTP JSON error responses.
         """
-        if not isinstance(self._inference_provider, StreamingInferenceProvider):
-            raise ServiceUnavailableError(
-                "Configured AI inference provider does not support streaming."
-            )
-
         self._build_generation_config(
             temperature=temperature,
             max_output_tokens=max_output_tokens,
@@ -1965,6 +2487,24 @@ class TurnOrchestrator:
         )
         validated_content = validate_message_content(content)
         validated_metadata = validate_metadata(metadata)
+
+        offline_mode = False
+        if self._inference_provider is None:
+            can_run_offline = await self._preflight_offline_turn(
+                conversation_id=conversation_id,
+                owner_id=owner_id,
+                validated_content=validated_content,
+                temperature=temperature,
+                max_output_tokens=max_output_tokens,
+                top_p=top_p,
+            )
+            if not can_run_offline:
+                raise ServiceUnavailableError("AI inference provider is not configured.")
+            offline_mode = True
+        elif not isinstance(self._inference_provider, StreamingInferenceProvider):
+            raise ServiceUnavailableError(
+                "Configured AI inference provider does not support streaming."
+            )
 
         handle = self._active_turn_guard.acquire(owner_id, conversation_id)
         try:
@@ -2033,9 +2573,18 @@ class TurnOrchestrator:
                 owner_id=owner_id,
                 user_message=user_message,
                 inference_request=inference_request,
-                provider=self._inference_provider,
+                provider=(
+                    None
+                    if offline_mode
+                    else (
+                        self._inference_provider
+                        if isinstance(self._inference_provider, StreamingInferenceProvider)
+                        else None
+                    )
+                ),
                 request_id=req_id,
                 started_at=time.perf_counter(),
+                offline_mode=offline_mode,
                 agent_snapshot=agent_snapshot,
                 intent_route=intent_route,
                 cognitive_plan=cognitive_plan,
@@ -2064,7 +2613,16 @@ class TurnOrchestrator:
         """Stream deltas with zero DB connections held, then persist via Transaction B."""
         handle = prepared.handle
         provider = prepared.provider
-        model = prepared.inference_request.config.model or provider.default_model
+        provider_name = (
+            provider.provider_name
+            if (provider is not None and not prepared.offline_mode)
+            else "deterministic"
+        )
+        model = (
+            "nexa-deterministic-engine"
+            if (prepared.offline_mode or provider is None)
+            else (prepared.inference_request.config.model or provider.default_model)
+        )
         queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue(maxsize=4)
         producer_task: asyncio.Task[None] | None = None
 
@@ -2079,6 +2637,7 @@ class TurnOrchestrator:
         effective_request = prepared.inference_request
 
         async def _produce() -> None:
+            assert provider is not None
             try:
                 async for delta in provider.stream(effective_request):
                     await queue.put(("delta", delta))
@@ -2116,41 +2675,27 @@ class TurnOrchestrator:
                 turn_id=handle.turn_id,
                 conversation_id=prepared.conversation_id,
                 user_message=prepared.user_message,
-                provider=provider.provider_name,
+                provider=provider_name,
                 model=model,
                 request_id=prepared.request_id,
             )
 
             deadline = time.monotonic() + self._stream_max_duration_seconds
 
-            if prepared.cognitive_plan is not None:
-                prepared.cognitive_plan.mark_phase("EXECUTE", status="running")
-            grounding_result = await self._run_knowledge_grounding(
-                owner_id=prepared.owner_id,
-                user_message_content=prepared.user_message.content,
-                agent_snapshot=prepared.agent_snapshot,
-                recent_user_messages=prepared.recent_user_messages,
-                priority_source_ids=prepared.priority_source_ids,
-                handle=handle,
-                is_disconnected=is_disconnected,
-                deadline=deadline,
-            )
-            tool_summary = await self._run_controlled_tools(
-                owner_id=prepared.owner_id,
-                user_message_content=prepared.user_message.content,
-                agent_snapshot=prepared.agent_snapshot,
-                recent_user_messages=prepared.recent_user_messages,
-                handle=handle,
-                request_id=prepared.request_id,
-                is_disconnected=is_disconnected,
-                deadline=deadline,
-            )
-            research_result = await self._run_research(
-                user_message_content=prepared.user_message.content,
-                intent_route=prepared.intent_route,
-                handle=handle,
-                is_disconnected=is_disconnected,
-                deadline=deadline,
+            grounding_result, tool_summary, research_result = (
+                await self._execute_bounded_intelligence_loop(
+                    owner_id=prepared.owner_id,
+                    user_message_content=prepared.user_message.content,
+                    agent_snapshot=prepared.agent_snapshot,
+                    recent_user_messages=prepared.recent_user_messages,
+                    priority_source_ids=prepared.priority_source_ids,
+                    intent_route=prepared.intent_route,
+                    cognitive_plan=prepared.cognitive_plan,
+                    handle=handle,
+                    request_id=prepared.request_id,
+                    is_disconnected=is_disconnected,
+                    deadline=deadline,
+                )
             )
 
             if handle.is_cancelled or await _check_disconnected():
@@ -2176,7 +2721,7 @@ class TurnOrchestrator:
                 return
 
             if deadline - time.monotonic() <= 0.0:
-                timeout_exc = InferenceTimeoutError(provider=provider.provider_name)
+                timeout_exc = InferenceTimeoutError(provider=provider_name)
                 timeout_exc.details["user_message_id"] = str(prepared.user_message.id)
                 logger.warning(
                     "Streaming turn exceeded max duration during grounding; draft discarded",
@@ -2232,185 +2777,72 @@ class TurnOrchestrator:
                     timeout_seconds=prepared.inference_request.timeout_seconds,
                 )
 
-            producer_task = asyncio.create_task(
-                _produce(),
-                name=f"nexa-stream:{handle.turn_id.hex[:8]}",
-            )
-            handle.attach_provider_task(producer_task)
-
             chunks: list[str] = []
             total_chars = 0
             chunk_index = 0
             last_finish_reason: str | None = None
             last_usage: TokenUsage | None = None
 
-            while True:
-                if handle.is_cancelled:
-                    await _stop_producer()
-                    reason = handle.cancel_reason or "user_cancelled"
-                    logger.info(
-                        "Streaming turn cancelled; incomplete draft discarded",
-                        extra={
-                            "turn_id": str(handle.turn_id),
-                            "conversation_id": str(prepared.conversation_id),
-                            "user_message_id": str(prepared.user_message.id),
-                            "reason": reason,
-                            "chunk_count": chunk_index,
-                        },
-                    )
-                    _record_stream_outcome("cancelled")
-                    if reason != "client_disconnected" and not await _check_disconnected():
-                        yield TurnCancelledEvent(
-                            turn_id=handle.turn_id,
-                            conversation_id=prepared.conversation_id,
-                            user_message_id=prepared.user_message.id,
-                            reason=reason,
-                            request_id=prepared.request_id,
-                        )
-                    return
+            if prepared.offline_mode or provider is None:
+                offline_reply = self._synthesize_offline_response(
+                    user_message=prepared.user_message.content,
+                    intent_route=prepared.intent_route,
+                    grounding_result=grounding_result,
+                    tool_summary=tool_summary,
+                )
+                last_finish_reason = "stop"
+                chunks.append(offline_reply)
+                yield MessageDeltaEvent(
+                    turn_id=handle.turn_id,
+                    conversation_id=prepared.conversation_id,
+                    index=chunk_index,
+                    delta=offline_reply,
+                )
+                chunk_index += 1
+            else:
+                producer_task = asyncio.create_task(
+                    _produce(),
+                    name=f"nexa-stream:{handle.turn_id.hex[:8]}",
+                )
+                handle.attach_provider_task(producer_task)
 
-                remaining = deadline - time.monotonic()
-                if remaining <= 0.0:
-                    await _stop_producer()
-                    timeout_exc = InferenceTimeoutError(provider=provider.provider_name)
-                    timeout_exc.details["user_message_id"] = str(prepared.user_message.id)
-                    logger.warning(
-                        "Streaming turn exceeded max duration; draft discarded",
-                        extra={
-                            "turn_id": str(handle.turn_id),
-                            "conversation_id": str(prepared.conversation_id),
-                            "user_message_id": str(prepared.user_message.id),
-                            "provider": provider.provider_name,
-                            "chunk_count": chunk_index,
-                        },
-                    )
-                    _record_stream_outcome("failed")
-                    yield TurnErrorEvent(
-                        turn_id=handle.turn_id,
-                        conversation_id=prepared.conversation_id,
-                        code=timeout_exc.error_code,
-                        message=timeout_exc.message,
-                        retryable=timeout_exc.retryable,
-                        user_message_id=prepared.user_message.id,
-                        details=dict(timeout_exc.details),
-                        request_id=prepared.request_id,
-                    )
-                    return
-
-                wait_slice = min(self._stream_heartbeat_seconds, remaining)
-                get_task: asyncio.Task[tuple[str, Any]] = asyncio.create_task(queue.get())
-                cancel_task: asyncio.Task[bool] = asyncio.create_task(handle.cancel_event.wait())
-                try:
-                    done, pending = await asyncio.wait(
-                        (get_task, cancel_task),
-                        timeout=wait_slice,
-                        return_when=asyncio.FIRST_COMPLETED,
-                    )
-                    for pending_task in pending:
-                        pending_task.cancel()
-                    if pending:
-                        await asyncio.gather(*pending, return_exceptions=True)
-                except BaseException:
-                    for t in (get_task, cancel_task):
-                        if not t.done():
-                            t.cancel()
-                    await asyncio.gather(get_task, cancel_task, return_exceptions=True)
-                    raise
-
-                if cancel_task in done or handle.is_cancelled:
-                    continue
-
-                if get_task not in done:
-                    if await _check_disconnected():
-                        handle.request_cancel("client_disconnected")
-                        continue
-                    yield TurnHeartbeatEvent()
-                    continue
-
-                kind, payload = get_task.result()
-                if kind == "done":
-                    break
-
-                if kind == "inference_error":
-                    await _stop_producer()
-                    inf_exc: InferenceError = payload
-                    inf_exc.details["user_message_id"] = str(prepared.user_message.id)
-                    logger.warning(
-                        "Streaming inference failed; user message preserved, draft discarded",
-                        extra={
-                            "turn_id": str(handle.turn_id),
-                            "conversation_id": str(prepared.conversation_id),
-                            "user_message_id": str(prepared.user_message.id),
-                            "provider": inf_exc.provider,
-                            "error_code": inf_exc.error_code,
-                            "retryable": inf_exc.retryable,
-                            "chunk_count": chunk_index,
-                        },
-                    )
-                    _record_stream_outcome("failed")
-                    yield TurnErrorEvent(
-                        turn_id=handle.turn_id,
-                        conversation_id=prepared.conversation_id,
-                        code=inf_exc.error_code,
-                        message=inf_exc.message,
-                        retryable=inf_exc.retryable,
-                        user_message_id=prepared.user_message.id,
-                        details=dict(inf_exc.details),
-                        request_id=prepared.request_id,
-                    )
-                    return
-
-                if kind == "unexpected_error":
-                    await _stop_producer()
-                    unexpected_exc: Exception = payload
-                    logger.error(
-                        "Unexpected error during streaming inference; draft discarded",
-                        extra={
-                            "turn_id": str(handle.turn_id),
-                            "conversation_id": str(prepared.conversation_id),
-                            "user_message_id": str(prepared.user_message.id),
-                            "provider": provider.provider_name,
-                            "error_type": type(unexpected_exc).__name__,
-                        },
-                    )
-                    _record_stream_outcome("failed")
-                    yield TurnErrorEvent(
-                        turn_id=handle.turn_id,
-                        conversation_id=prepared.conversation_id,
-                        code="inference_error",
-                        message="An unexpected error occurred during AI generation.",
-                        retryable=False,
-                        user_message_id=prepared.user_message.id,
-                        details={
-                            "provider": provider.provider_name,
-                            "retryable": False,
-                            "user_message_id": str(prepared.user_message.id),
-                        },
-                        request_id=prepared.request_id,
-                    )
-                    return
-
-                delta: InferenceStreamDelta = payload
-                if delta.finish_reason is not None:
-                    last_finish_reason = delta.finish_reason
-                if delta.usage is not None:
-                    last_usage = delta.usage
-                if delta.text:
-                    total_chars += len(delta.text)
-                    if total_chars > MAX_MESSAGE_CONTENT_LENGTH:
+                while True:
+                    if handle.is_cancelled:
                         await _stop_producer()
-                        size_exc = InferenceResponseError(
-                            provider=provider.provider_name,
-                            reason="output_too_large",
-                            details={"user_message_id": str(prepared.user_message.id)},
-                        )
-                        logger.warning(
-                            "Streaming output exceeded max message length; draft discarded",
+                        reason = handle.cancel_reason or "user_cancelled"
+                        logger.info(
+                            "Streaming turn cancelled; incomplete draft discarded",
                             extra={
                                 "turn_id": str(handle.turn_id),
                                 "conversation_id": str(prepared.conversation_id),
                                 "user_message_id": str(prepared.user_message.id),
-                                "provider": provider.provider_name,
+                                "reason": reason,
+                                "chunk_count": chunk_index,
+                            },
+                        )
+                        _record_stream_outcome("cancelled")
+                        if reason != "client_disconnected" and not await _check_disconnected():
+                            yield TurnCancelledEvent(
+                                turn_id=handle.turn_id,
+                                conversation_id=prepared.conversation_id,
+                                user_message_id=prepared.user_message.id,
+                                reason=reason,
+                                request_id=prepared.request_id,
+                            )
+                        return
+
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0.0:
+                        await _stop_producer()
+                        timeout_exc = InferenceTimeoutError(provider=provider_name)
+                        timeout_exc.details["user_message_id"] = str(prepared.user_message.id)
+                        logger.warning(
+                            "Streaming turn exceeded max duration; draft discarded",
+                            extra={
+                                "turn_id": str(handle.turn_id),
+                                "conversation_id": str(prepared.conversation_id),
+                                "user_message_id": str(prepared.user_message.id),
+                                "provider": provider_name,
                                 "chunk_count": chunk_index,
                             },
                         )
@@ -2418,23 +2850,167 @@ class TurnOrchestrator:
                         yield TurnErrorEvent(
                             turn_id=handle.turn_id,
                             conversation_id=prepared.conversation_id,
-                            code=size_exc.error_code,
-                            message=size_exc.message,
-                            retryable=False,
+                            code=timeout_exc.error_code,
+                            message=timeout_exc.message,
+                            retryable=timeout_exc.retryable,
                             user_message_id=prepared.user_message.id,
-                            details=dict(size_exc.details),
+                            details=dict(timeout_exc.details),
                             request_id=prepared.request_id,
                         )
                         return
 
-                    chunks.append(delta.text)
-                    yield MessageDeltaEvent(
-                        turn_id=handle.turn_id,
-                        conversation_id=prepared.conversation_id,
-                        index=chunk_index,
-                        delta=delta.text,
+                    wait_slice = min(self._stream_heartbeat_seconds, remaining)
+                    get_task: asyncio.Task[tuple[str, Any]] = asyncio.create_task(queue.get())
+                    cancel_task: asyncio.Task[bool] = asyncio.create_task(
+                        handle.cancel_event.wait()
                     )
-                    chunk_index += 1
+                    try:
+                        done, pending = await asyncio.wait(
+                            (get_task, cancel_task),
+                            timeout=wait_slice,
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                        for pending_task in pending:
+                            pending_task.cancel()
+                        if pending:
+                            await asyncio.gather(*pending, return_exceptions=True)
+                    except BaseException:
+                        for t in (get_task, cancel_task):
+                            if not t.done():
+                                t.cancel()
+                        await asyncio.gather(get_task, cancel_task, return_exceptions=True)
+                        raise
+
+                    if cancel_task in done or handle.is_cancelled:
+                        continue
+
+                    if get_task not in done:
+                        if await _check_disconnected():
+                            handle.request_cancel("client_disconnected")
+                            continue
+                        yield TurnHeartbeatEvent()
+                        continue
+
+                    kind, payload = get_task.result()
+                    if kind == "done":
+                        break
+
+                    if kind == "inference_error":
+                        await _stop_producer()
+                        inf_exc: InferenceError = payload
+                        inf_exc.details["user_message_id"] = str(prepared.user_message.id)
+                        det_ctx = self._build_deterministic_evidence_details(
+                            grounding_result=grounding_result,
+                            intent_route=prepared.intent_route,
+                            tool_summary=tool_summary,
+                            loop_steps=(
+                                prepared.cognitive_plan.loop_steps
+                                if prepared.cognitive_plan is not None
+                                else 1
+                            ),
+                        )
+                        if det_ctx is not None:
+                            inf_exc.details["deterministic_evidence"] = det_ctx
+                        logger.warning(
+                            "Streaming inference failed; user message preserved, draft discarded",
+                            extra={
+                                "turn_id": str(handle.turn_id),
+                                "conversation_id": str(prepared.conversation_id),
+                                "user_message_id": str(prepared.user_message.id),
+                                "provider": inf_exc.provider,
+                                "error_code": inf_exc.error_code,
+                                "retryable": inf_exc.retryable,
+                                "chunk_count": chunk_index,
+                            },
+                        )
+                        _record_stream_outcome("failed")
+                        yield TurnErrorEvent(
+                            turn_id=handle.turn_id,
+                            conversation_id=prepared.conversation_id,
+                            code=inf_exc.error_code,
+                            message=inf_exc.message,
+                            retryable=inf_exc.retryable,
+                            user_message_id=prepared.user_message.id,
+                            details=dict(inf_exc.details),
+                            request_id=prepared.request_id,
+                        )
+                        return
+
+                    if kind == "unexpected_error":
+                        await _stop_producer()
+                        unexpected_exc: Exception = payload
+                        logger.error(
+                            "Unexpected error during streaming inference; draft discarded",
+                            extra={
+                                "turn_id": str(handle.turn_id),
+                                "conversation_id": str(prepared.conversation_id),
+                                "user_message_id": str(prepared.user_message.id),
+                                "provider": provider_name,
+                                "error_type": type(unexpected_exc).__name__,
+                            },
+                        )
+                        _record_stream_outcome("failed")
+                        yield TurnErrorEvent(
+                            turn_id=handle.turn_id,
+                            conversation_id=prepared.conversation_id,
+                            code="inference_error",
+                            message="An unexpected error occurred during AI generation.",
+                            retryable=False,
+                            user_message_id=prepared.user_message.id,
+                            details={
+                                "provider": provider_name,
+                                "retryable": False,
+                                "user_message_id": str(prepared.user_message.id),
+                            },
+                            request_id=prepared.request_id,
+                        )
+                        return
+
+                    delta: InferenceStreamDelta = payload
+                    if delta.finish_reason is not None:
+                        last_finish_reason = delta.finish_reason
+                    if delta.usage is not None:
+                        last_usage = delta.usage
+                    if delta.text:
+                        total_chars += len(delta.text)
+                        if total_chars > MAX_MESSAGE_CONTENT_LENGTH:
+                            await _stop_producer()
+                            size_exc = InferenceResponseError(
+                                provider=provider_name,
+                                reason="output_too_large",
+                                details={"user_message_id": str(prepared.user_message.id)},
+                            )
+                            logger.warning(
+                                "Streaming output exceeded max message length; draft discarded",
+                                extra={
+                                    "turn_id": str(handle.turn_id),
+                                    "conversation_id": str(prepared.conversation_id),
+                                    "user_message_id": str(prepared.user_message.id),
+                                    "provider": provider_name,
+                                    "chunk_count": chunk_index,
+                                },
+                            )
+                            _record_stream_outcome("failed")
+                            yield TurnErrorEvent(
+                                turn_id=handle.turn_id,
+                                conversation_id=prepared.conversation_id,
+                                code=size_exc.error_code,
+                                message=size_exc.message,
+                                retryable=False,
+                                user_message_id=prepared.user_message.id,
+                                details=dict(size_exc.details),
+                                request_id=prepared.request_id,
+                            )
+                            return
+
+                        chunks.append(delta.text)
+                        yield MessageDeltaEvent(
+                            turn_id=handle.turn_id,
+                            conversation_id=prepared.conversation_id,
+                            index=chunk_index,
+                            delta=delta.text,
+                        )
+                        chunk_index += 1
 
             # Cancellation vs completion race check BEFORE entering Transaction B.
             if handle.is_cancelled or await _check_disconnected():
@@ -2456,7 +3032,7 @@ class TurnOrchestrator:
             if not combined_text or not combined_text.strip():
                 _record_stream_outcome("failed")
                 empty_exc = InferenceResponseError(
-                    provider=provider.provider_name,
+                    provider=provider_name,
                     reason="empty_or_blocked_content",
                     details={"user_message_id": str(prepared.user_message.id)},
                 )
@@ -2466,7 +3042,7 @@ class TurnOrchestrator:
                         "turn_id": str(handle.turn_id),
                         "conversation_id": str(prepared.conversation_id),
                         "user_message_id": str(prepared.user_message.id),
-                        "provider": provider.provider_name,
+                        "provider": provider_name,
                     },
                 )
                 yield TurnErrorEvent(
@@ -2506,6 +3082,37 @@ class TurnOrchestrator:
                 tool_summary=tool_summary,
                 research_result=research_result,
             )
+            if not stream_verification.passed:
+                qualified_text, qual_suffix = qualify_turn_response(
+                    combined_text,
+                    stream_verification,
+                    grounding_result=grounding_result,
+                )
+                if (
+                    qual_suffix is not None
+                    and len(qualified_text) <= MAX_MESSAGE_CONTENT_LENGTH
+                ):
+                    combined_text = qualified_text
+                    yield MessageDeltaEvent(
+                        turn_id=handle.turn_id,
+                        conversation_id=prepared.conversation_id,
+                        index=chunk_index,
+                        delta=qual_suffix,
+                    )
+                    chunk_index += 1
+                    stream_verification = verify_turn_response(
+                        combined_text,
+                        understanding=(
+                            prepared.intent_route.cognitive
+                            if prepared.intent_route is not None
+                            else None
+                        ),
+                        grounding_result=grounding_result,
+                        tool_summary=tool_summary,
+                        research_result=research_result,
+                        attempts=1,
+                        corrected=True,
+                    )
             if prepared.cognitive_plan is not None:
                 prepared.cognitive_plan.record_verification(
                     passed=stream_verification.passed,
@@ -2514,7 +3121,7 @@ class TurnOrchestrator:
                 prepared.cognitive_plan.mark_phase("RESPOND", status="completed")
             latency_ms = round((time.perf_counter() - prepared.started_at) * 1000.0, 2)
             assistant_metadata = self._build_assistant_metadata(
-                provider=provider.provider_name,
+                provider=provider_name,
                 model=model,
                 user_message_id=prepared.user_message.id,
                 finish_reason=last_finish_reason,
@@ -2530,6 +3137,9 @@ class TurnOrchestrator:
                 memory_proposal=prepared.memory_proposal,
                 research_result=research_result,
                 verification_result=stream_verification,
+                synthesis_status=(
+                    "offline_deterministic" if prepared.offline_mode else "completed"
+                ),
             )
 
             try:
@@ -2591,7 +3201,7 @@ class TurnOrchestrator:
                 conversation_id=prepared.conversation_id,
                 user_message=prepared.user_message,
                 assistant_message=assistant_message,
-                provider=provider.provider_name,
+                provider=provider_name,
                 model=model,
                 finish_reason=last_finish_reason,
                 usage=last_usage,
@@ -2612,7 +3222,7 @@ class TurnOrchestrator:
                 "conversation_id": str(prepared.conversation_id),
                 "user_message_id": str(prepared.user_message.id),
                 "assistant_message_id": str(assistant_message.id),
-                "provider": provider.provider_name,
+                "provider": provider_name,
                 "model": model,
                 "finish_reason": last_finish_reason,
                 "chunk_count": chunk_index,

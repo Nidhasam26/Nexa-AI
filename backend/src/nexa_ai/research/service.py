@@ -13,8 +13,8 @@ from urllib.parse import urljoin, urlparse, urlunsplit
 import httpx
 
 from nexa_ai.core.exceptions import ValidationError
+from nexa_ai.core.text import sanitize_prompt_text as _sanitize_text
 from nexa_ai.inference.contracts import GenerationConfig
-from nexa_ai.intelligence.grounding import _sanitize_text
 from nexa_ai.research.safety import (
     MAX_FETCH_BYTES,
     MAX_REDIRECTS,

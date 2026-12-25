@@ -16,8 +16,9 @@ from sqlalchemy.orm import Session
 from nexa_ai.communication.repositories import ConversationRepository
 from nexa_ai.core.exceptions import ConflictError, NotFoundError, ValidationError
 from nexa_ai.core.orm import utc_now
+from nexa_ai.core.text import extract_perception_terms
+from nexa_ai.core.text import sanitize_prompt_text as _sanitize_text
 from nexa_ai.core.unit_of_work import UnitOfWork
-from nexa_ai.intelligence.grounding import _sanitize_text, extract_perception_terms
 from nexa_ai.memory.models import (
     MemoryCategory,
     UserMemoryItem,

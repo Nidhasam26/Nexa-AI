@@ -7,12 +7,6 @@ import {
   type StreamingActivityPhase,
   StreamingDraftBubble,
 } from "@/components/chat/MessageBubble";
-import {
-  IconKnowledge,
-  IconRules,
-  IconShieldCheck,
-  IconTool,
-} from "@/components/ui/NexaIcons";
 import type { Message, ProviderModelMeta } from "@/types/chat";
 
 export interface TurnErrorBanner {
@@ -50,6 +44,10 @@ const UNIFIED_STARTER_PROMPTS = [
   {
     category: "Summary",
     prompt: "Summarize important information in my knowledge base.",
+  },
+  {
+    category: "Verification",
+    prompt: "Check for conflicting or unverified facts in my knowledge base.",
   },
 ] as const;
 
@@ -159,73 +157,48 @@ export function MessageList({
           {isEmpty && (
             <div
               data-testid="chat-welcome-screen"
-              className="nexa-fade-in flex flex-col items-center justify-center py-2 text-center sm:py-4"
+              className="nexa-fade-in flex flex-col items-center justify-center py-4 text-center sm:py-6"
             >
-              <div className="relative mb-2 flex items-center justify-center">
-                <div
-                  aria-hidden="true"
-                  className="pointer-events-none absolute h-24 w-24 rounded-full bg-[radial-gradient(circle_at_center,rgba(56,189,248,0.14)_0%,transparent_72%)]"
-                />
+              <div className="mb-3 flex flex-col items-center gap-2">
                 <NexaMascot
                   size="compact"
-                  mood={turnError ? "error" : "welcome"}
-                  floating={!isArchived && !turnError}
-                  className="relative"
+                  mood={turnError ? "error" : "idle"}
+                  floating={false}
                 />
+                <span
+                  data-testid="assistant-ready-status"
+                  className="inline-flex items-center gap-1.5 rounded-md border border-slate-700/80 bg-slate-900/70 px-2.5 py-0.5 text-[11px] font-medium text-cyan-200"
+                >
+                  <span className="h-1.5 w-1.5 rounded-full bg-cyan-400" />
+                  Ready
+                </span>
               </div>
 
-              <p className="font-mono text-[10px] font-semibold uppercase tracking-[0.18em] text-cyan-300/85">
-                NEXA-AI · Unified Assistant
-              </p>
-              <h2 className="mt-1.5 max-w-xl text-xl font-bold tracking-tight text-white sm:text-[26px]">
-                More than answers. Intelligence built on knowledge.
+              <h2 className="max-w-xl text-lg font-semibold tracking-tight text-white sm:text-2xl">
+                Query your knowledge base, rules, or documents.
               </h2>
-              <p className="mt-1.5 max-w-lg text-[13px] leading-relaxed text-slate-400 sm:text-sm">
-                Ask across structured facts, documents, deterministic rules, and
-                verifiable evidence in one continuous conversation.
+              <p className="mt-1.5 max-w-md text-xs leading-relaxed text-slate-400 sm:text-[13px]">
+                Grounded answers with deterministic inference and verifiable sources.
               </p>
-
-              {/* Minimal inline capabilities strip (no pill clutter) */}
-              <div className="mt-3.5 flex max-w-2xl flex-wrap items-center justify-center gap-x-5 gap-y-1.5 text-[11.5px] text-slate-300">
-                <span className="inline-flex items-center gap-1.5">
-                  <IconKnowledge className="h-3.5 w-3.5 text-cyan-300/90" />
-                  <span>Knowledge-grounded answers</span>
-                </span>
-                <span className="inline-flex items-center gap-1.5">
-                  <IconRules className="h-3.5 w-3.5 text-sky-300/90" />
-                  <span>Connected relationships</span>
-                </span>
-                <span className="inline-flex items-center gap-1.5">
-                  <IconShieldCheck className="h-3.5 w-3.5 text-emerald-300/90" />
-                  <span>Deterministic reasoning</span>
-                </span>
-                <span className="inline-flex items-center gap-1.5">
-                  <IconTool className="h-3.5 w-3.5 text-blue-300/90" />
-                  <span>Authorized tools</span>
-                </span>
-              </div>
 
               {isArchived ? (
-                <p className="mt-4 rounded-xl border border-amber-500/30 bg-amber-950/20 px-4 py-2.5 text-xs text-amber-200">
+                <p className="mt-4 rounded-lg border border-amber-500/30 bg-amber-950/20 px-4 py-2.5 text-xs text-amber-200">
                   This conversation is archived. Unarchive it below to send new
                   messages.
                 </p>
               ) : (
-                <div className="mt-5 w-full max-w-3xl text-left">
-                  <h3 className="mb-2.5 text-center font-mono text-[10px] font-semibold uppercase tracking-[0.16em] text-slate-400">
-                    Start a conversation with Nexa-AI
-                  </h3>
-                  <div className="flex flex-wrap justify-center gap-2.5">
+                <div className="mt-6 w-full max-w-3xl text-left">
+                  <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
                     {UNIFIED_STARTER_PROMPTS.map((item, idx) => (
                       <button
                         key={item.prompt}
                         type="button"
                         data-testid={`starter-prompt-${idx}`}
                         onClick={() => onSelectStarterPrompt(item.prompt)}
-                        className="group flex min-h-[76px] w-full flex-col justify-between gap-2 rounded-xl border border-slate-400/[0.12] bg-slate-900/30 px-3.5 py-2.5 text-left transition hover:border-cyan-400/35 hover:bg-slate-900/75 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400/60 sm:w-[calc(50%-0.3125rem)] lg:w-[calc(33.333%-0.42rem)]"
+                        className="group flex min-h-[74px] flex-col justify-between gap-2 rounded-lg border border-slate-800 bg-slate-900/45 px-3.5 py-2.5 text-left transition hover:border-cyan-400/40 hover:bg-slate-900/80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400/60"
                       >
                         <div className="flex items-center justify-between gap-2">
-                          <span className="font-mono text-[10px] font-semibold uppercase tracking-[0.1em] text-cyan-300/85">
+                          <span className="text-[11px] font-semibold tracking-wide text-cyan-300/90">
                             {item.category}
                           </span>
                           <span

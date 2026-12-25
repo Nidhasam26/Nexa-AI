@@ -1244,12 +1244,48 @@ def test_semantic_worker_skip_locked_lease_recovery_and_archive_race_postgres(
             return None
 
     assert live_postgres_settings.database_url is not None
-    manager = create_database_manager(live_postgres_settings)
-    engine = manager.get_engine()
-    session_factory = manager.get_session_factory()
+    from sqlalchemy.engine import make_url
+
+    raw_url = live_postgres_settings.database_url.get_secret_value()
+    iso_schema = f"nexa_sem_iso_{uuid.uuid4().hex[:12]}"
+    admin_manager = create_database_manager(live_postgres_settings)
+    manager: Any = None
     uid = uuid.uuid4()
+    uid_other = uuid.uuid4()
 
     try:
+        with admin_manager.get_engine().begin() as conn:
+            conn.execute(text(f"CREATE SCHEMA {iso_schema}"))
+
+        parsed_url = make_url(raw_url)
+        existing_opts = parsed_url.query.get("options")
+        opt_parts: list[str] = []
+        if isinstance(existing_opts, str):
+            if existing_opts.strip():
+                opt_parts.append(existing_opts.strip())
+        elif isinstance(existing_opts, tuple):
+            opt_parts.extend(p.strip() for p in existing_opts if isinstance(p, str) and p.strip())
+        opt_parts.append(f"-c search_path={iso_schema},public")
+        merged_opts = " ".join(opt_parts)
+
+        iso_url = parsed_url.update_query_dict({"options": merged_opts}).render_as_string(
+            hide_password=False
+        )
+        iso_settings = live_postgres_settings.model_copy(
+            update={"database_url": SecretStr(iso_url)}
+        )
+        manager = create_database_manager(iso_settings)
+        with manager.get_engine().connect() as check_conn:
+            assert check_conn.scalar(text("SELECT current_schema()")) == iso_schema
+
+        command.upgrade(
+            build_alembic_config(
+                database_url=iso_url,
+                version_table_schema=iso_schema,
+            ),
+            "head",
+        )
+        session_factory = manager.get_session_factory()
         with session_factory() as session:
             session.add(
                 User(
@@ -1454,6 +1490,7 @@ def test_semantic_worker_skip_locked_lease_recovery_and_archive_race_postgres(
                 historical_collection_name=policy.collection_name,
                 replacement_collection_name=repl_policy.collection_name,
             )
+
         repl_worker = SemanticIndexWorker(
             uow_factory=lambda: UnitOfWork(session_factory),
             embedding_provider=repl_embedder,
@@ -1462,31 +1499,74 @@ def test_semantic_worker_skip_locked_lease_recovery_and_archive_race_postgres(
             batch_size=10,
         )
         assert asyncio.run(repl_worker.run_once()) == 3
+
+        # Regression: an unrelated user's active segmented document missing completion in
+        # repl_policy must block global historical cleanup even when uid's sources are complete.
+        with session_factory() as session:
+            session.add(
+                User(
+                    id=uid_other,
+                    email=f"sem-other-{uid_other}@example.com",
+                    display_name="Other Semantic User",
+                    role="user",
+                    status="active",
+                )
+            )
+            session.commit()
+        other_acq = KnowledgeAcquisitionService(
+            lambda: UnitOfWork(session_factory),
+            indexing_policy=policy,
+        )
+        other_src = other_acq.ingest_document(
+            DocumentIngestionInput(
+                title="Unindexed Cross-Tenant Doc",
+                source_type="document",
+                content="Another user active document missing replacement indexing.",
+                format="plain_text",
+            ),
+            actor_user_id=uid_other,
+        ).source.id
+        assert asyncio.run(worker.run_once()) == 1  # Indexes other_src into old policy collection.
+        # repl_policy is complete for uid, yet still missing other_src -> must raise ConflictError.
+        with pytest.raises(ConflictError):
+            enqueue_historical_collection_cleanup(
+                uow_factory=lambda: UnitOfWork(session_factory),
+                historical_collection_name=policy.collection_name,
+                replacement_collection_name=repl_policy.collection_name,
+            )
+
+        # Now index other_src into repl_policy; cleanup readiness must pass cleanly.
+        other_repl = enqueue_reindex_from_postgres(
+            uow_factory=lambda: UnitOfWork(session_factory),
+            policy=repl_policy,
+            scope="user",
+            owner_id=uid_other,
+            batch_size=2,
+        )
+        assert other_repl.jobs_enqueued == 1
+        assert asyncio.run(repl_worker.run_once()) == 1
+
         cleanup_summary = enqueue_historical_collection_cleanup(
             uow_factory=lambda: UnitOfWork(session_factory),
             historical_collection_name=policy.collection_name,
             replacement_collection_name=repl_policy.collection_name,
         )
-        assert cleanup_summary.delete_jobs_enqueued == 4
-        assert asyncio.run(worker.run_once()) == 4
+        assert cleanup_summary.delete_jobs_enqueued == 5
+        assert asyncio.run(worker.run_once()) == 5
         assert len(qdrant.collections[policy.collection_name]) == 0
-        assert len(qdrant.collections[repl_policy.collection_name]) == 3
+        assert len(qdrant.collections[repl_policy.collection_name]) == 4
+        assert any(
+            pt.payload.get("source_id") == str(other_src)
+            for pt in qdrant.collections[repl_policy.collection_name].values()
+        )
     finally:
-        with engine.begin() as conn:
-            conn.execute(
-                text("DELETE FROM knowledge_semantic_outbox WHERE owner_id = :uid"),
-                {"uid": uid},
-            )
-            conn.execute(
-                text("DELETE FROM knowledge_document_segments WHERE owner_id = :uid"),
-                {"uid": uid},
-            )
-            conn.execute(
-                text("DELETE FROM knowledge_sources WHERE owner_id = :uid"),
-                {"uid": uid},
-            )
-            conn.execute(text("DELETE FROM users WHERE id = :uid"), {"uid": uid})
-        manager.dispose()
+        if manager is not None:
+            manager.dispose()
+        try:
+            with admin_manager.get_engine().begin() as conn:
+                conn.execute(text(f"DROP SCHEMA IF EXISTS {iso_schema} CASCADE"))
+        finally:
+            admin_manager.dispose()
 
 
 def test_optional_live_qdrant_roundtrip_when_configured() -> None:

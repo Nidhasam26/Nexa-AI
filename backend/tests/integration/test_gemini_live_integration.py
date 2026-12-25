@@ -932,6 +932,8 @@ async def test_live_gemini_e2e_unified_intelligence_scenarios(
                 "cannot confirm",
                 "can't confirm",
                 "not covered",
+                "does not cover",
+                "no verified",
                 "not provided",
                 "missing",
             )

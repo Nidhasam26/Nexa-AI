@@ -177,7 +177,8 @@ body {
   animation: nexa-mascot-float 6s ease-in-out infinite;
 }
 
-.nexa-mascot-breathing-glow {
+.nexa-mascot-breathing-glow,
+.nexa-robot-thinking {
   animation: nexa-active-breath 2.2s ease-in-out infinite;
 }
 
@@ -194,6 +195,7 @@ body {
   .nexa-stream-caret,
   .nexa-mascot-float,
   .nexa-mascot-breathing-glow,
+  .nexa-robot-thinking,
   .animate-pulse,
   .animate-spin {
     animation: none;

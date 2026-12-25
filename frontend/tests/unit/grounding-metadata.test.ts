@@ -5,6 +5,7 @@ import {
   buildAgentMetadataWithKnowledgeGrounding,
   buildGenuineActivitySteps,
   extractCognitivePlan,
+  extractExecutionTrace,
   extractIntentRoute,
   extractKnowledgeGrounding,
   extractMemoryProposal,
@@ -910,5 +911,61 @@ describe("Knowledge grounding metadata extraction & formatting", () => {
     assert.equal(ver.passed, true);
     assert.equal(ver.corrected, true);
     assert.equal(ver.attempts, 2);
+  });
+
+  it("extracts epistemic_status, epistemic_layers, and ordered execution_trace safely", () => {
+    const msg = makeAssistantMessage({
+      knowledge_grounding: {
+        enabled: true,
+        status: "grounded",
+        epistemic_status: "conflict_detected",
+        hybrid_reranked: true,
+        epistemic_layers: {
+          stored_fact: 2,
+          inferred_conclusion: 1,
+          general_llm_context: false,
+        },
+        reasoning_complete: true,
+        reasoning_truncated: false,
+        termination_reason: "fixpoint",
+        graph_truncated: false,
+        semantic_available: true,
+        counts: {
+          verified_facts: 2,
+          unverified_facts: 0,
+          derived_facts: 1,
+          emitted_flags: 0,
+          conflicts: 1,
+          semantic_hits: 1,
+        },
+        fact_ids: [],
+        source_ids: [],
+        rule_refs: [],
+        flag_codes: [],
+      },
+      execution_trace: [
+        { stage: "intent_router", status: "completed" },
+        { stage: "kb_retriever", status: "completed" },
+        { stage: "graph_retriever", status: "completed" },
+        { stage: "rule_engine", status: "completed" },
+        { stage: "evidence_builder", status: "completed" },
+        { stage: "reflection_verifier", status: "verified" },
+        { stage: "llm_synthesizer", status: "offline_deterministic" },
+      ],
+    });
+    const grounding = extractKnowledgeGrounding(msg);
+    assert.ok(grounding);
+    assert.equal(grounding.epistemic_status, "conflict_detected");
+    assert.equal(grounding.hybrid_reranked, true);
+    assert.deepEqual(grounding.epistemic_layers, {
+      stored_fact: 2,
+      inferred_conclusion: 1,
+      general_llm_context: false,
+    });
+
+    const trace = extractExecutionTrace(msg);
+    assert.equal(trace.length, 7);
+    assert.equal(trace[0]?.stage, "intent_router");
+    assert.equal(trace[6]?.status, "offline_deterministic");
   });
 });

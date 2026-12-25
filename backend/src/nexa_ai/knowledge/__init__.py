@@ -1,9 +1,4 @@
-"""Structured knowledge representation, persistence, and provenance module.
-
-Status: Structured PostgreSQL persistence, bounded graph queries, deterministic
-acquisition, optional semantic indexing, and v1 REST API integration.
-Rule-based inference and reasoning are scheduled for subsequent phases.
-"""
+"""Knowledge Intelligence Engine: persistence, acquisition, graph, rules, inference & retrieval."""
 
 from nexa_ai.knowledge.acquisition import (
     ACQUISITION_FORMAT_VALUES,
@@ -200,7 +195,10 @@ from nexa_ai.knowledge.rules import (
 from nexa_ai.knowledge.semantic import (
     DegradedReason,
     HistoricalCleanupSummary,
+    HybridSearchResult,
+    HybridSegmentHit,
     ReindexSummary,
+    SegmentReranker,
     SemanticHit,
     SemanticIndexWorker,
     SemanticSearchResult,
@@ -218,7 +216,7 @@ from nexa_ai.knowledge.services import (
     KnowledgeSourcePage,
 )
 
-MODULE_STATUS = "scaffolded"
+MODULE_STATUS = "active"
 
 __all__ = [
     "ACQUISITION_FORMAT_VALUES",
@@ -317,6 +315,8 @@ __all__ = [
     "GraphSubgraph",
     "GraphTraversalQuery",
     "HistoricalCleanupSummary",
+    "HybridSearchResult",
+    "HybridSegmentHit",
     "InferenceConflict",
     "InferenceLimits",
     "InferenceStats",
@@ -373,6 +373,7 @@ __all__ = [
     "RuleConfidenceMode",
     "RuleFlagSeverity",
     "RuleTerm",
+    "SegmentReranker",
     "SemanticHit",
     "SemanticIndex",
     "SemanticIndexConfigError",

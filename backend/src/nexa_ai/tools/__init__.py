@@ -54,6 +54,14 @@ from nexa_ai.tools.extended_definitions import (
     RESEARCH_INSPECT_URL_TOOL,
     create_all_executable_tool_specs,
 )
+from nexa_ai.tools.mcp import (
+    MCPToolAdapter,
+    MCPToolCallRequest,
+    MCPToolCallResult,
+    MCPToolDescriptor,
+    to_mcp_tool_descriptor,
+    tool_schema_to_json_schema,
+)
 from nexa_ai.tools.policy import (
     ToolAuthorizationContext,
     ToolAuthorizationDecision,
@@ -75,6 +83,10 @@ __all__ = [
     "KNOWLEDGE_RUN_INFERENCE_TOOL",
     "KNOWLEDGE_SEARCH_ENTITIES_TOOL",
     "MATH_EVALUATE_TOOL",
+    "MCPToolAdapter",
+    "MCPToolCallRequest",
+    "MCPToolCallResult",
+    "MCPToolDescriptor",
     "MEMORY_LOOKUP_TOOL",
     "MEMORY_PROPOSE_SAVE_TOOL",
     "RESEARCH_INSPECT_URL_TOOL",
@@ -115,4 +127,6 @@ __all__ = [
     "ToolValueType",
     "create_all_executable_tool_specs",
     "create_default_tool_registry",
+    "to_mcp_tool_descriptor",
+    "tool_schema_to_json_schema",
 ]

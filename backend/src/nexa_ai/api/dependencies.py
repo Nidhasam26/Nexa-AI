@@ -119,6 +119,11 @@ def get_password_service(request: Request) -> PasswordService:
     return service
 
 
+def get_optional_inference_provider(request: Request) -> InferenceProvider | None:
+    """Return the configured ``InferenceProvider`` or ``None`` for offline deterministic mode."""
+    return getattr(request.app.state, "inference_provider", None)
+
+
 def get_inference_provider(request: Request) -> InferenceProvider:
     """Return the configured ``InferenceProvider`` or fail cleanly with HTTP 503."""
     provider: InferenceProvider | None = getattr(request.app.state, "inference_provider", None)
@@ -375,7 +380,9 @@ async def get_research_service(
 def get_turn_orchestrator(
     settings: Settings = Depends(get_settings_dep),  # noqa: B008
     conversation_service: ConversationService = Depends(get_conversation_service),  # noqa: B008
-    inference_provider: InferenceProvider = Depends(get_inference_provider),  # noqa: B008
+    inference_provider: InferenceProvider | None = Depends(  # noqa: B008
+        get_optional_inference_provider
+    ),
     agent_policy_resolver: AgentPolicyResolver = Depends(get_agent_policy_resolver),  # noqa: B008
     active_turn_guard: ActiveTurnGuard = Depends(get_active_turn_guard),  # noqa: B008
     grounding_service: KnowledgeGroundingService = Depends(  # noqa: B008

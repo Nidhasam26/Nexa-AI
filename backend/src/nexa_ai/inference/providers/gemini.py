@@ -1,7 +1,9 @@
 """Isolated async Google Gemini REST adapter built on HTTPX."""
 
+import asyncio
 import json
 import logging
+import random
 import re
 import time
 from collections.abc import AsyncIterator
@@ -29,6 +31,9 @@ logger = logging.getLogger("nexa_ai.inference.gemini")
 DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 _MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_TRANSIENT_RETRYABLE_STATUSES = frozenset({502, 503, 504})
+_MAX_TRANSIENT_RETRIES_CEILING = 2
+_MIN_RETRY_REMAINING_SECONDS = 1.5
 
 
 def _validate_model_name(model: str) -> str:
@@ -93,6 +98,7 @@ class GeminiInferenceProvider:
         default_model: str = DEFAULT_GEMINI_MODEL,
         base_url: str = DEFAULT_GEMINI_BASE_URL,
         timeout_seconds: float = 30.0,
+        max_transient_retries: int = 1,
         http_client: httpx.AsyncClient | None = None,
     ) -> None:
         cleaned_key = api_key.strip()
@@ -103,11 +109,21 @@ class GeminiInferenceProvider:
             raise InferenceConfigurationError("Gemini base URL must start with http:// or https://.")
         if timeout_seconds <= 0.0:
             raise InferenceConfigurationError("Gemini timeout_seconds must be positive.")
+        if (
+            isinstance(max_transient_retries, bool)
+            or not isinstance(max_transient_retries, int)
+            or not (0 <= max_transient_retries <= _MAX_TRANSIENT_RETRIES_CEILING)
+        ):
+            raise InferenceConfigurationError(
+                "Gemini max_transient_retries must be between 0 and "
+                f"{_MAX_TRANSIENT_RETRIES_CEILING}."
+            )
 
         self._api_key = cleaned_key
         self._default_model = _validate_model_name(default_model)
         self._base_url = cleaned_base
         self._timeout_seconds = timeout_seconds
+        self._max_transient_retries = max_transient_retries
         self._owns_client = http_client is None
         self._client = http_client or httpx.AsyncClient(
             timeout=httpx.Timeout(timeout_seconds),
@@ -389,6 +405,58 @@ class GeminiInferenceProvider:
                 reason="upstream_rejected_request",
             )
 
+    def _compute_transient_retry_delay(
+        self,
+        *,
+        attempt: int,
+        deadline: float,
+        status_code: int,
+        model: str,
+    ) -> float | None:
+        """Compute bounded jittered retry delay or return None if budget/ceiling prohibits retry."""
+        if (
+            attempt >= self._max_transient_retries
+            or status_code not in _TRANSIENT_RETRYABLE_STATUSES
+        ):
+            return None
+        remaining = deadline - time.monotonic()
+        if remaining < _MIN_RETRY_REMAINING_SECONDS:
+            return None
+        delay = min(0.35, max(0.05, 0.1 * (attempt + 1) + random.uniform(0.0, 0.08)))
+        if remaining - delay < 1.0:
+            return None
+        logger.warning(
+            "Transient Gemini upstream availability error; retrying within timeout budget",
+            extra={
+                "provider": self.provider_name,
+                "model": model,
+                "upstream_status": status_code,
+                "attempt": attempt + 1,
+                "max_attempts": self._max_transient_retries + 1,
+            },
+        )
+        return delay
+
+    async def _sleep_transient_backoff(
+        self,
+        *,
+        attempt: int,
+        deadline: float,
+        status_code: int,
+        model: str,
+    ) -> bool:
+        """Sleep briefly before one bounded retry if budget and retry limit permit."""
+        delay = self._compute_transient_retry_delay(
+            attempt=attempt,
+            deadline=deadline,
+            status_code=status_code,
+            model=model,
+        )
+        if delay is None:
+            return False
+        await asyncio.sleep(delay)
+        return True
+
     async def generate(self, request: InferenceRequest) -> InferenceResponse:
         """Execute a non-streaming ``generateContent`` call against Google Gemini."""
         model = _validate_model_name(request.config.model or self._default_model)
@@ -399,46 +467,62 @@ class GeminiInferenceProvider:
             "Content-Type": "application/json",
             "Accept": "application/json",
         }
-        timeout = (
-            httpx.Timeout(request.timeout_seconds)
+        total_timeout = (
+            float(request.timeout_seconds)
             if request.timeout_seconds is not None
-            else httpx.Timeout(self._timeout_seconds)
+            else float(self._timeout_seconds)
         )
+        deadline = time.monotonic() + total_timeout
 
+        response: httpx.Response | None = None
         start = time.perf_counter()
-        try:
-            response = await self._client.post(
-                url,
-                json=payload,
-                headers=headers,
-                follow_redirects=False,
-                timeout=timeout,
-            )
-        except httpx.TimeoutException as exc:
-            latency_ms = round((time.perf_counter() - start) * 1000.0, 2)
-            logger.warning(
-                "Gemini inference request timed out",
-                extra={
-                    "provider": self.provider_name,
-                    "model": model,
-                    "latency_ms": latency_ms,
-                    "error_type": type(exc).__name__,
-                },
-            )
-            raise InferenceTimeoutError(provider=self.provider_name) from None
-        except httpx.HTTPError as exc:
-            latency_ms = round((time.perf_counter() - start) * 1000.0, 2)
-            logger.warning(
-                "Gemini inference transport error",
-                extra={
-                    "provider": self.provider_name,
-                    "model": model,
-                    "latency_ms": latency_ms,
-                    "error_type": type(exc).__name__,
-                },
-            )
-            raise InferenceUnavailableError(provider=self.provider_name) from None
+        for attempt in range(self._max_transient_retries + 1):
+            remaining = max(0.1, deadline - time.monotonic())
+            timeout = httpx.Timeout(min(total_timeout, remaining))
+            attempt_start = time.perf_counter()
+            try:
+                response = await self._client.post(
+                    url,
+                    json=payload,
+                    headers=headers,
+                    follow_redirects=False,
+                    timeout=timeout,
+                )
+            except httpx.TimeoutException as exc:
+                latency_ms = round((time.perf_counter() - attempt_start) * 1000.0, 2)
+                logger.warning(
+                    "Gemini inference request timed out",
+                    extra={
+                        "provider": self.provider_name,
+                        "model": model,
+                        "latency_ms": latency_ms,
+                        "error_type": type(exc).__name__,
+                    },
+                )
+                raise InferenceTimeoutError(provider=self.provider_name) from None
+            except httpx.HTTPError as exc:
+                latency_ms = round((time.perf_counter() - attempt_start) * 1000.0, 2)
+                logger.warning(
+                    "Gemini inference transport error",
+                    extra={
+                        "provider": self.provider_name,
+                        "model": model,
+                        "latency_ms": latency_ms,
+                        "error_type": type(exc).__name__,
+                    },
+                )
+                raise InferenceUnavailableError(provider=self.provider_name) from None
 
+            if await self._sleep_transient_backoff(
+                attempt=attempt,
+                deadline=deadline,
+                status_code=response.status_code,
+                model=model,
+            ):
+                continue
+            break
+
+        assert response is not None
         latency_ms = round((time.perf_counter() - start) * 1000.0, 2)
         invalid_key = (
             response.status_code == 400 and _is_gemini_invalid_key_payload(response.content)
@@ -502,14 +586,9 @@ class GeminiInferenceProvider:
             if request.timeout_seconds is not None
             else self._timeout_seconds
         )
-        timeout = httpx.Timeout(
-            connect=min(10.0, idle_timeout),
-            read=idle_timeout,
-            write=min(10.0, idle_timeout),
-            pool=min(10.0, idle_timeout),
-        )
 
         start = time.perf_counter()
+        deadline = time.monotonic() + float(idle_timeout)
         chunk_count = 0
 
         def _decode_event_lines(lines: list[str]) -> InferenceStreamDelta | None:
@@ -526,61 +605,83 @@ class GeminiInferenceProvider:
             return self._parse_stream_chunk(parsed)
 
         try:
-            async with self._client.stream(
-                "POST",
-                url,
-                params={"alt": "sse"},
-                json=payload,
-                headers=headers,
-                follow_redirects=False,
-                timeout=timeout,
-            ) as response:
-                latency_ms = round((time.perf_counter() - start) * 1000.0, 2)
-                invalid_key = False
-                if response.status_code == 400:
-                    err_chunks: list[bytes] = []
-                    total_err_bytes = 0
-                    async for err_chunk in response.aiter_bytes():
-                        if not err_chunk:
-                            continue
-                        rem = 8192 - total_err_bytes
-                        if rem <= 0:
-                            break
-                        err_chunks.append(err_chunk[:rem])
-                        total_err_bytes += min(len(err_chunk), rem)
-                        if total_err_bytes >= 8192:
-                            break
-                    invalid_key = _is_gemini_invalid_key_payload(b"".join(err_chunks))
-                self._raise_for_upstream_status(
-                    status_code=response.status_code,
-                    retry_after_header=response.headers.get("retry-after"),
-                    model=model,
-                    latency_ms=latency_ms,
-                    is_invalid_api_key=invalid_key,
+            for attempt in range(self._max_transient_retries + 1):
+                retry_delay: float | None = None
+                remaining = max(0.1, deadline - time.monotonic())
+                attempt_read_timeout = min(idle_timeout, remaining)
+                attempt_timeout = httpx.Timeout(
+                    connect=min(10.0, attempt_read_timeout),
+                    read=attempt_read_timeout,
+                    write=min(10.0, attempt_read_timeout),
+                    pool=min(10.0, attempt_read_timeout),
                 )
+                async with self._client.stream(
+                    "POST",
+                    url,
+                    params={"alt": "sse"},
+                    json=payload,
+                    headers=headers,
+                    follow_redirects=False,
+                    timeout=attempt_timeout,
+                ) as response:
+                    retry_delay = self._compute_transient_retry_delay(
+                        attempt=attempt,
+                        deadline=deadline,
+                        status_code=response.status_code,
+                        model=model,
+                    )
+                    if retry_delay is None:
+                        latency_ms = round((time.perf_counter() - start) * 1000.0, 2)
+                        invalid_key = False
+                        if response.status_code == 400:
+                            err_chunks: list[bytes] = []
+                            total_err_bytes = 0
+                            async for err_chunk in response.aiter_bytes():
+                                if not err_chunk:
+                                    continue
+                                rem = 8192 - total_err_bytes
+                                if rem <= 0:
+                                    break
+                                err_chunks.append(err_chunk[:rem])
+                                total_err_bytes += min(len(err_chunk), rem)
+                                if total_err_bytes >= 8192:
+                                    break
+                            invalid_key = _is_gemini_invalid_key_payload(b"".join(err_chunks))
+                        self._raise_for_upstream_status(
+                            status_code=response.status_code,
+                            retry_after_header=response.headers.get("retry-after"),
+                            model=model,
+                            latency_ms=latency_ms,
+                            is_invalid_api_key=invalid_key,
+                        )
 
-                data_lines: list[str] = []
-                async for raw_line in response.aiter_lines():
-                    line = raw_line.rstrip("\r")
-                    if not line:
+                        data_lines: list[str] = []
+                        async for raw_line in response.aiter_lines():
+                            line = raw_line.rstrip("\r")
+                            if not line:
+                                if data_lines:
+                                    delta = _decode_event_lines(data_lines)
+                                    data_lines.clear()
+                                    if delta is not None:
+                                        chunk_count += 1
+                                        yield delta
+                                continue
+                            if line.startswith(":"):
+                                continue
+                            if line.startswith("data:"):
+                                data_lines.append(line[5:].lstrip(" "))
+
                         if data_lines:
                             delta = _decode_event_lines(data_lines)
                             data_lines.clear()
                             if delta is not None:
                                 chunk_count += 1
                                 yield delta
-                        continue
-                    if line.startswith(":"):
-                        continue
-                    if line.startswith("data:"):
-                        data_lines.append(line[5:].lstrip(" "))
-
-                if data_lines:
-                    delta = _decode_event_lines(data_lines)
-                    data_lines.clear()
-                    if delta is not None:
-                        chunk_count += 1
-                        yield delta
+                        break
+                if retry_delay is None:
+                    break
+                # Wait outside the stream context so the failed connection returns to pool first.
+                await asyncio.sleep(retry_delay)
         except httpx.TimeoutException as exc:
             latency_ms = round((time.perf_counter() - start) * 1000.0, 2)
             logger.warning(

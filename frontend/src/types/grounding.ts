@@ -1,7 +1,23 @@
 export type GroundingStatus = "disabled" | "grounded" | "empty" | "degraded";
 export type ActiveGroundingStatus = Exclude<GroundingStatus, "disabled">;
+export type EpistemicStatus =
+  | "verified"
+  | "conflict_detected"
+  | "insufficient_knowledge"
+  | "partially_supported";
 export type SemanticDegradedReason = "not_configured" | "unavailable";
 export type GroundingBadgeVariant = "grounded" | "incomplete" | "degraded" | "empty";
+
+export interface EpistemicLayerCounts {
+  stored_fact: number;
+  inferred_conclusion: number;
+  general_llm_context: boolean;
+}
+
+export interface ExecutionTraceStep {
+  stage: string;
+  status: string;
+}
 
 export interface GroundingCounts {
   verified_facts: number;
@@ -52,6 +68,9 @@ export interface GroundingSourceItem {
 export interface KnowledgeGroundingMetadata {
   enabled: true;
   status: ActiveGroundingStatus;
+  epistemic_status?: EpistemicStatus;
+  hybrid_reranked?: boolean;
+  epistemic_layers?: EpistemicLayerCounts;
   reasoning_complete: boolean;
   reasoning_truncated: boolean;
   termination_reason: string;

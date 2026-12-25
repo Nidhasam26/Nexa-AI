@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Any
+from dataclasses import replace
+from typing import Any, Final
 
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel, ConfigDict, Field
@@ -21,6 +22,7 @@ from nexa_ai.execution import ToolExecutionEngine, ToolExecutionRequest
 from nexa_ai.monitoring import publish_audit_event
 from nexa_ai.security import SecurityAuditEvent
 from nexa_ai.tools import (
+    MCPToolAdapter,
     ToolAuthorizationContext,
     ToolExecutionClassification,
     ToolPermission,
@@ -68,32 +70,49 @@ class ToolExecuteApiResponse(BaseModel):
     error_category: str | None = None
 
 
+_APPROVABLE_USER_TOOL_PERMISSIONS: Final[dict[str, tuple[ToolPermission, ...]]] = {
+    "memory.propose_save": (ToolPermission.KNOWLEDGE_WRITE,),
+}
+
+
+def _build_discovery_context(actor: ActorContext) -> ToolAuthorizationContext:
+    """Build consistent read+approval discovery context for an authenticated user."""
+    return replace(
+        ToolAuthorizationContext.standard_user(
+            actor.user_id,
+            extra_permissions=(ToolPermission.KNOWLEDGE_WRITE,),
+        ),
+        allowed_classifications=frozenset(
+            {
+                ToolExecutionClassification.READ_ONLY,
+                ToolExecutionClassification.REQUIRES_APPROVAL,
+            }
+        ),
+    )
+
+
 def _build_user_tool_context(
     actor: ActorContext,
     *,
     approved_tool_name: str | None = None,
 ) -> ToolAuthorizationContext:
-    perms: set[ToolPermission] = {
-        ToolPermission.KNOWLEDGE_READ,
-        ToolPermission.KNOWLEDGE_GRAPH_READ,
-        ToolPermission.KNOWLEDGE_REASON_READ,
-        ToolPermission.KNOWLEDGE_DOCUMENT_READ,
-    }
     classifications: set[ToolExecutionClassification] = {
         ToolExecutionClassification.READ_ONLY,
     }
     approved_names: set[str] = set()
+    extra_permissions: tuple[ToolPermission, ...] = ()
     if approved_tool_name:
         classifications.add(ToolExecutionClassification.REQUIRES_APPROVAL)
         approved_names.add(approved_tool_name)
-        if approved_tool_name == "memory.propose_save":
-            perms.add(ToolPermission.KNOWLEDGE_WRITE)
-    return ToolAuthorizationContext(
-        actor_user_id=actor.user_id,
-        granted_permissions=frozenset(perms),
+        extra_permissions = _APPROVABLE_USER_TOOL_PERMISSIONS.get(approved_tool_name, ())
+    base_ctx = ToolAuthorizationContext.standard_user(
+        actor.user_id,
+        extra_permissions=extra_permissions,
+    )
+    return replace(
+        base_ctx,
         allowed_classifications=frozenset(classifications),
         approved_tool_names=frozenset(approved_names),
-        is_admin=False,
     )
 
 
@@ -108,26 +127,7 @@ async def list_available_tools(
 ) -> ToolListResponse:
     if engine is None:
         return ToolListResponse(tools=[], total=0)
-    ctx = ToolAuthorizationContext(
-        actor_user_id=actor.user_id,
-        granted_permissions=frozenset(
-            {
-                ToolPermission.KNOWLEDGE_READ,
-                ToolPermission.KNOWLEDGE_GRAPH_READ,
-                ToolPermission.KNOWLEDGE_REASON_READ,
-                ToolPermission.KNOWLEDGE_DOCUMENT_READ,
-                ToolPermission.KNOWLEDGE_WRITE,
-            }
-        ),
-        allowed_classifications=frozenset(
-            {
-                ToolExecutionClassification.READ_ONLY,
-                ToolExecutionClassification.REQUIRES_APPROVAL,
-            }
-        ),
-        is_admin=False,
-    )
-    visible = engine.discover_for_agent(ctx)
+    visible = engine.discover_for_agent(_build_discovery_context(actor))
     serialized = [
         ToolDescriptorResponse(
             name=desc.name,
@@ -142,6 +142,20 @@ async def list_available_tools(
         for desc in visible
     ]
     return ToolListResponse(tools=serialized, total=len(serialized))
+
+
+@router.get(
+    "/mcp",
+    summary="List visible tools using MCP-compatible tools/list JSON Schema descriptors",
+)
+async def list_mcp_tools(
+    actor: ActorContext = Depends(get_actor_context),  # noqa: B008
+    engine: ToolExecutionEngine | None = Depends(get_tool_execution_engine),  # noqa: B008
+) -> dict[str, Any]:
+    if engine is None:
+        return {"tools": []}
+    adapter = MCPToolAdapter(registry=engine.registry, execution_engine=engine)
+    return {"tools": adapter.list_tools(context=_build_discovery_context(actor))}
 
 
 @router.post(

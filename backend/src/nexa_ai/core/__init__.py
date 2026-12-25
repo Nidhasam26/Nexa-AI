@@ -38,6 +38,7 @@ from nexa_ai.core.repository import (
     Page,
     PageRequest,
 )
+from nexa_ai.core.text import extract_perception_terms, sanitize_prompt_text
 from nexa_ai.core.unit_of_work import UnitOfWork, create_unit_of_work
 
 MODULE_STATUS = "active"
@@ -73,4 +74,6 @@ __all__ = [
     "PageRequest",
     "UnitOfWork",
     "create_unit_of_work",
+    "extract_perception_terms",
+    "sanitize_prompt_text",
 ]

@@ -138,8 +138,14 @@ class GraphTraversalQuery:
     min_confidence: float | None = None
     as_of: datetime | None = None
     include_literals: bool = True
+    include_system: bool = True
 
     def __post_init__(self) -> None:
+        if not isinstance(self.include_system, bool):
+            raise ValidationError(
+                "include_system must be a boolean.",
+                details={"field": "include_system"},
+            )
         norm_as_of = _validate_traversal_bounds(
             max_depth=self.max_depth,
             max_nodes=self.max_nodes,
@@ -181,8 +187,14 @@ class GraphPathQuery:
     verification_statuses: tuple[VerificationStatus, ...] | None = None
     min_confidence: float | None = None
     as_of: datetime | None = None
+    include_system: bool = True
 
     def __post_init__(self) -> None:
+        if not isinstance(self.include_system, bool):
+            raise ValidationError(
+                "include_system must be a boolean.",
+                details={"field": "include_system"},
+            )
         norm_as_of = _validate_traversal_bounds(
             max_depth=self.max_depth,
             max_nodes=self.max_nodes,
@@ -303,6 +315,7 @@ class KnowledgeGraphService:
             root = entity_repo.get_visible_by_id(
                 query.root_entity_id,
                 actor_user_id=actor_user_id,
+                include_system=query.include_system,
             )
             if root is None or root.status != "active":
                 raise NotFoundError("Knowledge entity not found.")
@@ -330,6 +343,7 @@ class KnowledgeGraphService:
                 raw_batch = fact_repo.list_edges_for_entities(
                     entity_ids=frontier,
                     actor_user_id=actor_user_id,
+                    include_system=query.include_system,
                     direction=query.direction,
                     relation_ids=query.relation_ids,
                     polarity=query.polarity,
@@ -357,6 +371,7 @@ class KnowledgeGraphService:
                 visible_neighbors = entity_repo.get_visible_by_ids(
                     candidate_ids,
                     actor_user_id=actor_user_id,
+                    include_system=query.include_system,
                 )
                 for nid, ent in visible_neighbors.items():
                     if ent.status == "active":
@@ -446,6 +461,7 @@ class KnowledgeGraphService:
             endpoints = entity_repo.get_visible_by_ids(
                 [query.source_entity_id, query.target_entity_id],
                 actor_user_id=actor_user_id,
+                include_system=query.include_system,
             )
             source = endpoints.get(query.source_entity_id)
             target = endpoints.get(query.target_entity_id)
@@ -491,6 +507,7 @@ class KnowledgeGraphService:
                 raw_batch = fact_repo.list_edges_for_entities(
                     entity_ids=frontier,
                     actor_user_id=actor_user_id,
+                    include_system=query.include_system,
                     direction=query.direction,
                     relation_ids=query.relation_ids,
                     polarity=query.polarity,
@@ -519,6 +536,7 @@ class KnowledgeGraphService:
                 visible_neighbors = entity_repo.get_visible_by_ids(
                     candidate_ids,
                     actor_user_id=actor_user_id,
+                    include_system=query.include_system,
                 )
                 for nid, ent in visible_neighbors.items():
                     if ent.status == "active":

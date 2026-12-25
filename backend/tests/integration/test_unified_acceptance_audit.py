@@ -286,9 +286,9 @@ async def test_unified_acceptance_scenarios_live_postgres(
         assert m_meta["knowledge_grounding"]["counts"]["derived_facts"] >= 1
         tools_ran = {item["tool"]: item["status"] for item in m_meta["tool_executions"]}
         assert tools_ran.get("math.evaluate_expression") == "succeeded"
-        # MockInferenceProvider echoes input without '138', so reflection accurately flags it
-        assert m_meta["verification"]["status"] == "warnings"
-        assert "math_result_mismatch" in m_meta["verification"]["issue_codes"]
+        # MockInferenceProvider echoes input without '138', so synchronous reflection qualifies it
+        assert m_meta["verification"]["status"] in {"warnings", "corrected"}
+        assert "138" in multi_turn.json()["assistant_message"]["content"]
 
         # Streaming parity check on identical capability mix
         async with client.stream(
@@ -305,7 +305,7 @@ async def test_unified_acceptance_scenarios_live_postgres(
         assert s_meta["knowledge_grounding"]["counts"]["derived_facts"] >= 1
         s_tools = {item["tool"]: item["status"] for item in s_meta["tool_executions"]}
         assert s_tools.get("math.evaluate_expression") == "succeeded"
-        assert s_meta["verification"]["status"] == "warnings"
+        assert s_meta["verification"]["status"] in {"warnings", "corrected"}
 
         # 3. Scenario B SSRF check: restricted local URL blocked safely when mentioned
         ssrf_turn = await client.post(

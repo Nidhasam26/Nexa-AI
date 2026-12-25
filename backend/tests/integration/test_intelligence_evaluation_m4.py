@@ -827,11 +827,37 @@ def test_milestone4_all_18_intelligence_scenarios_live_postgres(
             assert bw_payload["proof_tree"] is not None
             assert bw_payload["proof_tree"]["kind"] == "rule"
 
-            # Disabled LLM turn honestly reports 503 instead of fabricating a chat reply.
-            no_llm_turn = await client.post(
+            # Unified knowledge turn with inference_provider=None runs deterministically offline.
+            det_turn = await client.post(
                 f"/api/v1/conversations/{conv_id}/turns",
                 headers=hdr_a,
-                json={"content": "Attempt chat without LLM"},
+                json={"content": "What is the sla-uptime of Alpha Gateway?"},
+            )
+            assert det_turn.status_code == 201, det_turn.text
+            assert det_turn.json()["assistant_message"]["metadata"]["provider"] == "deterministic"
+            assert [
+                step["stage"]
+                for step in det_turn.json()["assistant_message"]["metadata"]["execution_trace"]
+            ][:5] == [
+                "intent_router",
+                "kb_retriever",
+                "graph_retriever",
+                "rule_engine",
+                "evidence_builder",
+            ]
+
+            # Plain legacy non-grounded conversation with inference_provider=None returns 503.
+            plain_conv = (
+                await client.post(
+                    "/api/v1/conversations",
+                    headers=hdr_a,
+                    json={"title": "Legacy Open-Ended Chat"},
+                )
+            ).json()["id"]
+            no_llm_turn = await client.post(
+                f"/api/v1/conversations/{plain_conv}/turns",
+                headers=hdr_a,
+                json={"content": "Attempt open-ended chat without LLM"},
             )
             assert no_llm_turn.status_code == 503
 

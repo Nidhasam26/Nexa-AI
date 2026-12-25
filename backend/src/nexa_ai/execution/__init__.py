@@ -1,10 +1,4 @@
-"""Controlled tool execution engine and initial read-only knowledge handlers.
-
-Note:
-    ``MODULE_STATUS`` remains ``"scaffolded"`` to stay aligned with
-    ``nexa_ai.core.registry.ARCHITECTURAL_MODULES`` until full autonomous
-    background task execution and API wiring are finalized in later phases.
-"""
+"""Controlled tool execution engine, human-approval gates, and read-only handlers."""
 
 from nexa_ai.execution.contracts import (
     TOOL_EXECUTION_STATUS_VALUES,

@@ -40,9 +40,9 @@ _INTERNAL_MESSAGE_ROLES: frozenset[str] = frozenset({"assistant", "system", "too
 DEFAULT_CONVERSATION_TITLE = "New conversation"
 MAX_CONVERSATION_TITLE_LENGTH = 200
 MAX_MESSAGE_CONTENT_LENGTH = 32_768
-MAX_METADATA_BYTES = 8_192
+MAX_METADATA_BYTES = 16_384
 MAX_METADATA_DEPTH = 4
-MAX_METADATA_KEYS = 80
+MAX_METADATA_KEYS = 140
 
 
 def normalize_conversation_title(raw_title: str) -> str:
@@ -560,6 +560,39 @@ class ConversationService:
         if conversation.status != "active":
             raise ConflictError("Messages can only be added to active conversations.")
         return conversation
+
+    def inspect_active_conversation_in_session(
+        self,
+        session: Session,
+        *,
+        conversation_id: uuid.UUID,
+        owner_id: uuid.UUID,
+        history_limit: int = 50,
+    ) -> tuple[Conversation, tuple[Message, ...]]:
+        """Read-only validation and history snapshot for an owned active conversation."""
+        self._require_active_owner(session, owner_id)
+        conversation = ConversationRepository(session).get_for_owner(
+            conversation_id,
+            owner_id,
+            for_update=False,
+        )
+        if conversation is None:
+            raise NotFoundError(
+                "Conversation was not found.",
+                details={"entity": "Conversation"},
+            )
+        if conversation.status != "active":
+            raise ConflictError("Messages can only be added to active conversations.")
+        if history_limit < 1:
+            raise ValidationError(
+                "History limit must be at least 1.",
+                details={"field": "history_limit"},
+            )
+        history = MessageRepository(session).list_recent_for_conversation(
+            conversation.id,
+            limit=history_limit,
+        )
+        return conversation, history
 
     def append_user_message_and_load_history_in_session(
         self,

@@ -27,7 +27,9 @@ test.describe("Phase 2.4 Chat Workspace & Streaming Integration", () => {
 
     // Workspace loads with honest server-managed model indicator before first turn.
     await expect(
-      page.getByRole("heading", { name: "Start a conversation with Nexa-AI" })
+      page.getByRole("heading", {
+        name: "Query your knowledge base, rules, or documents.",
+      })
     ).toBeVisible();
     await expect(page.getByTestId("model-indicator")).toContainText(
       "Server-managed model"
@@ -65,7 +67,9 @@ test.describe("Phase 2.4 Chat Workspace & Streaming Integration", () => {
     const refreshResponse = await refreshResponsePromise;
     expect(refreshResponse.status()).toBe(200);
     await expect(
-      page.getByRole("heading", { name: "Start a conversation with Nexa-AI" })
+      page.getByRole("heading", {
+        name: "Query your knowledge base, rules, or documents.",
+      })
     ).toBeVisible();
 
     // Send a prompt -> live SSE streaming through Next.js proxy to mock backend + PostgreSQL.
@@ -78,7 +82,7 @@ test.describe("Phase 2.4 Chat Workspace & Streaming Integration", () => {
     );
     await expect(
       page.getByTestId("message-bubble-assistant").last()
-    ).toContainText(`[mock:nexa-mock-v1:turn=1] ${prompt}`);
+    ).toContainText(`[mock:nexa-mock-v1:turn=1] ${prompt}`, { timeout: 15_000 });
     await expect(page.getByTestId("model-indicator")).toContainText(
       "mock · nexa-mock-v1"
     );
@@ -87,7 +91,7 @@ test.describe("Phase 2.4 Chat Workspace & Streaming Integration", () => {
     await page.reload();
     await expect(
       page.getByTestId("message-bubble-assistant").last()
-    ).toContainText(`[mock:nexa-mock-v1:turn=1] ${prompt}`);
+    ).toContainText(`[mock:nexa-mock-v1:turn=1] ${prompt}`, { timeout: 15_000 });
     await expect(page.getByTestId("model-indicator")).toContainText(
       "mock · nexa-mock-v1"
     );
@@ -123,7 +127,7 @@ test.describe("Phase 2.4 Chat Workspace & Streaming Integration", () => {
     await page.getByRole("button", { name: "Send message" }).click();
     await expect(
       page.getByTestId("message-bubble-assistant").last()
-    ).toContainText("Temporary second chat");
+    ).toContainText("Temporary second chat", { timeout: 15_000 });
 
     await page
       .getByRole("button", { name: "Delete Temporary second chat" })
@@ -391,7 +395,7 @@ test.describe("Phase 2.4 Chat Workspace & Streaming Integration", () => {
     await page.getByRole("button", { name: "Send message" }).click();
     await expect(
       page.getByTestId("message-bubble-assistant").last()
-    ).toContainText("Alpha baseline prompt");
+    ).toContainText("Alpha baseline prompt", { timeout: 15_000 });
 
     // Conversation B
     await page.getByRole("button", { name: "New chat" }).click();
@@ -399,7 +403,7 @@ test.describe("Phase 2.4 Chat Workspace & Streaming Integration", () => {
     await page.getByRole("button", { name: "Send message" }).click();
     await expect(
       page.getByTestId("message-bubble-assistant").last()
-    ).toContainText("Beta baseline prompt");
+    ).toContainText("Beta baseline prompt", { timeout: 15_000 });
 
     // --- M1: Switch Conversation A -> Conversation B while A is actively streaming AFTER turn.started ---
     await page

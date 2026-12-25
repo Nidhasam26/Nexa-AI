@@ -32,7 +32,7 @@ async def test_health_endpoint_returns_honest_component_status(
     assert components["qdrant"]["state"] == "not_configured"
 
 
-async def test_system_modules_endpoint_lists_all_19_modules(
+async def test_system_modules_endpoint_lists_all_14_modules(
     async_client: httpx.AsyncClient,
 ) -> None:
     response = await async_client.get("/api/v1/system/modules")
@@ -41,10 +41,10 @@ async def test_system_modules_endpoint_lists_all_19_modules(
 
     data = response.json()
     assert data["architecture"] == "modular-monolith"
-    assert data["total_modules"] == 19
-    assert data["active_modules"] == 12
-    assert data["scaffolded_modules"] == 7
-    assert len(data["modules"]) == 19
+    assert data["total_modules"] == 14
+    assert data["active_modules"] == 14
+    assert data["scaffolded_modules"] == 0
+    assert len(data["modules"]) == 14
     active_names = {m["name"] for m in data["modules"] if m["status"] == "active"}
     assert active_names == {
         "agents",
@@ -54,9 +54,11 @@ async def test_system_modules_endpoint_lists_all_19_modules(
         "execution",
         "inference",
         "intelligence",
+        "knowledge",
         "memory",
         "monitoring",
         "reflection",
+        "research",
         "security",
         "tools",
     }

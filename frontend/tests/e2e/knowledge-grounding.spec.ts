@@ -17,7 +17,9 @@ async function registerUser(page: Page, prefix: string): Promise<void> {
   await page.getByLabel("Password").fill("Phase42a-Strong-Password-2026!");
   await page.getByRole("button", { name: "Create account" }).click();
   await expect(
-    page.getByRole("heading", { name: "Start a conversation with Nexa-AI" })
+    page.getByRole("heading", {
+      name: "Query your knowledge base, rules, or documents.",
+    })
   ).toBeVisible({ timeout: 15_000 });
 }
 

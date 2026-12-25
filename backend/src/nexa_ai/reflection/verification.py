@@ -24,7 +24,17 @@ _CONFLICT_ACK_RE: Final[re.Pattern[str]] = re.compile(
     re.IGNORECASE,
 )
 _HALLUCINATED_AUTH_RE: Final[re.Pattern[str]] = re.compile(
-    r"\b(verified database fact proves|authoritative rule derived|confirmed in stored knowledge)\b",
+    r"\b("
+    r"verified database fact proves|"
+    r"authoritative rule derived|"
+    r"confirmed in stored knowledge|"
+    r"according to your stored knowledge|"
+    r"verified in the knowledge base"
+    r")\b",
+    re.IGNORECASE,
+)
+_PREMATURE_CERTAINTY_RE: Final[re.Pattern[str]] = re.compile(
+    r"\b(verified fact|authoritatively confirmed|proven in kb|definitely verified)\b",
     re.IGNORECASE,
 )
 _TOOL_SUCCESS_CLAIM_RE: Final[re.Pattern[str]] = re.compile(
@@ -157,6 +167,7 @@ def verify_turn_response(
         and not grounding_result.verified_facts
         and not grounding_result.derived_facts
         and not grounding_result.semantic_hits
+        and not grounding_result.document_hits
         and _HALLUCINATED_AUTH_RE.search(text)
     ):
         issues.append(
@@ -167,6 +178,57 @@ def verify_turn_response(
                 retryable_correction=True,
             )
         )
+
+    # 3b. Unverified-only evidence cannot be presented as verified fact.
+    if (
+        grounding_result is not None
+        and grounding_result.enabled
+        and grounding_result.unverified_facts
+        and not grounding_result.verified_facts
+        and not grounding_result.derived_facts
+        and _PREMATURE_CERTAINTY_RE.search(text)
+        and "unverified" not in text.lower()
+        and "disputed" not in text.lower()
+    ):
+        issues.append(
+            VerificationIssue(
+                code="unverified_stated_as_verified",
+                severity="medium",
+                message="Draft asserts verified certainty while retrieved facts are unverified.",
+                retryable_correction=True,
+            )
+        )
+
+    # 3c. Derived conclusion polarity/outcome contradiction guard (e.g. eligible vs ineligible),
+    # supporting both literal `object_value="ineligible"` and entity_ref-backed conclusions
+    # surfaced in `derived_summaries`.
+    if grounding_result is not None and grounding_result.derived_facts:
+        has_ineligible_conclusion = any(
+            df.polarity == "affirmed"
+            and (df.object_value or "").strip().lower() == "ineligible"
+            for df in grounding_result.derived_facts
+        )
+        if not has_ineligible_conclusion and grounding_result.derived_summaries:
+            has_ineligible_conclusion = any(
+                re.search(r"\bineligible\b", summary, re.IGNORECASE)
+                for summary in grounding_result.derived_summaries
+            )
+        if (
+            has_ineligible_conclusion
+            and re.search(r"\beligible\b", text, re.IGNORECASE)
+            and not re.search(r"\bineligible\b", text, re.IGNORECASE)
+        ):
+            issues.append(
+                VerificationIssue(
+                    code="derived_conclusion_contradiction",
+                    severity="high",
+                    message=(
+                        "Draft says 'eligible' while deterministic rule reasoning "
+                        "derived 'ineligible'."
+                    ),
+                    retryable_correction=True,
+                )
+            )
 
     # 4. Output-format constraint verification (JSON).
     if understanding is not None and any(
@@ -190,14 +252,15 @@ def verify_turn_response(
             )
 
     passed = len(issues) == 0
+    effective_corrected = bool(corrected and passed)
     status: VerificationStatus = (
-        "corrected" if (passed and corrected) else ("verified" if passed else "warnings")
+        "corrected" if effective_corrected else ("verified" if passed else "warnings")
     )
     return TurnVerificationResult(
         status=status,
         passed=passed,
         issues=tuple(issues),
-        corrected=corrected,
+        corrected=effective_corrected,
         attempts=attempts,
     )
 
@@ -244,11 +307,40 @@ def build_self_correction_request(
     )
 
 
+def qualify_turn_response(
+    draft_text: str,
+    verification_result: TurnVerificationResult,
+    *,
+    grounding_result: KnowledgeGroundingResult | None = None,
+) -> tuple[str, str | None]:
+    """Attach a deterministic safety/epistemic qualification notice when reflection fails.
+
+    Returns ``(updated_text, appended_suffix_or_none)`` so both streaming and
+    non-streaming execution can qualify responses synchronously before completion.
+    """
+    if verification_result.passed or not verification_result.issues:
+        return draft_text, None
+
+    notes: list[str] = []
+    for issue in verification_result.issues[:3]:
+        notes.append(f"{issue.code}: {issue.message}")
+    if (
+        grounding_result is not None
+        and grounding_result.conflicts
+        and not any(i.code == "undisclosed_conflict" for i in verification_result.issues)
+    ):
+        notes.append("conflict_detected: Knowledge base contains unresolved conflicts.")
+
+    suffix = "\n\n[Verification Notice: " + " | ".join(notes) + "]"
+    return f"{draft_text}{suffix}", suffix
+
+
 __all__ = [
     "TurnVerificationResult",
     "VerificationIssue",
     "VerificationSeverity",
     "VerificationStatus",
     "build_self_correction_request",
+    "qualify_turn_response",
     "verify_turn_response",
 ]

@@ -215,7 +215,7 @@ def test_discover_models_skips_missing_and_imports_present_modules(
 ) -> None:
     # Phase 3.0a registers ORM models in agents, communication, and security.
     candidates = iter_candidate_model_modules()
-    assert len(candidates) == 19
+    assert len(candidates) == 14
     discovered_default = discover_models()
     assert discovered_default == (
         "nexa_ai.agents.models",

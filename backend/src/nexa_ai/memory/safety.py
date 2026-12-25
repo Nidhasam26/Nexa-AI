@@ -9,7 +9,8 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final
 
 from nexa_ai.core.exceptions import ValidationError
-from nexa_ai.intelligence.grounding import _sanitize_text, extract_perception_terms
+from nexa_ai.core.text import extract_perception_terms
+from nexa_ai.core.text import sanitize_prompt_text as _sanitize_text
 from nexa_ai.memory.models import (
     MEMORY_CATEGORY_VALUES,
     MEMORY_PROVENANCE_VALUES,

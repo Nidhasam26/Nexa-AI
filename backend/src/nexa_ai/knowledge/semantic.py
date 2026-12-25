@@ -11,11 +11,12 @@ import asyncio
 import hashlib
 import logging
 import math
+import re
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import timedelta
-from typing import Any, Final, Literal
+from typing import Any, Final, Literal, Protocol
 
 from sqlalchemy import select
 
@@ -106,6 +107,140 @@ class SemanticSearchResult:
     hits: tuple[SemanticHit, ...]
     semantic_available: bool
     degraded_reason: DegradedReason | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class HybridSegmentHit:
+    """Fused vector + lexical segment search hit with provenance and optional rerank score."""
+
+    segment: KnowledgeDocumentSegmentSpec
+    source: KnowledgeSourceSpec
+    hybrid_score: float
+    vector_score: float | None = None
+    lexical_score: float | None = None
+    exact_identifier_match: bool = False
+    rerank_score: float | None = None
+    match_sources: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class HybridSearchResult:
+    """Result container for hybrid vector + lexical RRF search with graceful fallback."""
+
+    hits: tuple[HybridSegmentHit, ...]
+    semantic_available: bool
+    degraded_reason: DegradedReason | None = None
+    rerank_applied: bool = False
+
+
+class SegmentReranker(Protocol):
+    """Protocol for pluggable lightweight reranking of hybrid candidate segments."""
+
+    def score(self, query: str, hit: HybridSegmentHit) -> float:
+        """Return a normalized relevance score in ``[0.0, 1.0]``."""
+        ...
+
+
+_HYBRID_ID_RE: Final[re.Pattern[str]] = re.compile(
+    r"\b(?:[A-Za-z]+[-_]\d+|[A-Za-z0-9]+_[A-Za-z0-9_]+|[A-Z]{2,}(?:[-_][A-Z0-9]+)+)\b"
+)
+_HYBRID_STOPWORDS: Final[frozenset[str]] = frozenset(
+    {
+        "the",
+        "and",
+        "for",
+        "that",
+        "this",
+        "with",
+        "from",
+        "what",
+        "when",
+        "where",
+        "which",
+        "who",
+        "why",
+        "how",
+        "are",
+        "was",
+        "were",
+        "been",
+        "have",
+        "has",
+        "had",
+        "does",
+        "did",
+        "can",
+        "could",
+        "should",
+        "would",
+        "will",
+        "about",
+        "into",
+        "over",
+        "under",
+        "check",
+        "find",
+        "show",
+        "tell",
+        "give",
+        "explain",
+        "document",
+        "documents",
+        "doc",
+        "docs",
+        "file",
+        "source",
+        "sources",
+        "procedure",
+        "policy",
+        "policies",
+        "rule",
+        "rules",
+        "report",
+    }
+)
+
+
+def _extract_hybrid_terms(query: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Extract normalized search tokens (excluding stopwords) and exact identifiers."""
+    identifiers: list[str] = []
+    seen_ids: set[str] = set()
+    for match in _HYBRID_ID_RE.findall(query):
+        low = match.lower()
+        if low not in seen_ids:
+            seen_ids.add(low)
+            identifiers.append(match)
+    tokens: list[str] = []
+    seen_tokens: set[str] = set()
+    for raw in re.findall(r"[A-Za-z0-9_-]{2,}", query):
+        low = raw.lower()
+        if low in _HYBRID_STOPWORDS:
+            continue
+        if low not in seen_tokens:
+            seen_tokens.add(low)
+            tokens.append(raw)
+    return tuple(tokens[:12]), tuple(identifiers[:8])
+
+
+def _score_lightweight_rerank(
+    query: str,
+    segment: KnowledgeDocumentSegmentSpec,
+    source: KnowledgeSourceSpec,
+) -> tuple[float, bool]:
+    """Compute a fast, dependency-free lexical/phrase/identifier rerank score in [0, 1]."""
+    haystack = f"{source.title} {segment.locator} {segment.content}".lower()
+    tokens, identifiers = _extract_hybrid_terms(query)
+    if not tokens and not identifiers:
+        return 0.0, False
+    check_terms = tokens or identifiers
+    matched_tokens = sum(1 for tok in check_terms if tok.lower() in haystack)
+    coverage = matched_tokens / float(len(check_terms))
+    exact_id = any(ident.lower() in haystack for ident in identifiers)
+    clean_q = " ".join(query.strip().lower().split())
+    phrase_bonus = 0.25 if len(clean_q) >= 6 and clean_q in haystack else 0.0
+    id_bonus = 0.30 if exact_id else 0.0
+    score = min(1.0, (0.55 * coverage) + phrase_bonus + id_bonus)
+    return round(score, 6), exact_id
 
 
 @dataclass(frozen=True, slots=True)
@@ -757,7 +892,22 @@ class SemanticSearchService:
         if not raw_hits:
             return SemanticSearchResult(hits=(), semantic_available=True)
 
-        candidate_ids = [hit.point_id for hit in raw_hits]
+        parsed_hits: list[tuple[uuid.UUID, Any]] = []
+        candidate_ids: list[uuid.UUID] = []
+        for hit in raw_hits:
+            try:
+                seg_uuid = (
+                    hit.point_id
+                    if isinstance(hit.point_id, uuid.UUID)
+                    else uuid.UUID(str(hit.point_id))
+                )
+            except (ValueError, TypeError):
+                continue
+            parsed_hits.append((seg_uuid, hit))
+            candidate_ids.append(seg_uuid)
+        if not candidate_ids:
+            return SemanticSearchResult(hits=(), semantic_available=True)
+
         authorized = await asyncio.to_thread(
             self._revalidate_hits_sync,
             candidate_ids,
@@ -767,8 +917,8 @@ class SemanticSearchService:
         )
 
         final_hits: list[SemanticHit] = []
-        for hit in raw_hits:
-            matched = authorized.get(hit.point_id)
+        for seg_uuid, hit in parsed_hits:
+            matched = authorized.get(seg_uuid)
             if matched is None:
                 continue
             seg_spec, src_spec = matched
@@ -783,6 +933,228 @@ class SemanticSearchService:
                 break
 
         return SemanticSearchResult(hits=tuple(final_hits), semantic_available=True)
+
+    def _search_lexical_sync(
+        self,
+        terms: Sequence[str],
+        *,
+        actor_user_id: uuid.UUID | None,
+        include_system: bool,
+        source_id: uuid.UUID | None,
+        limit: int,
+    ) -> list[tuple[KnowledgeDocumentSegmentSpec, KnowledgeSourceSpec, float]]:
+        if not terms:
+            return []
+        with self._uow_factory() as uow:
+            seg_repo = KnowledgeDocumentSegmentRepository(uow.session)
+            rows = seg_repo.search_visible_segments(
+                terms=terms,
+                actor_user_id=actor_user_id,
+                include_system=include_system,
+                source_id=source_id,
+                limit=limit,
+            )
+            results: list[tuple[KnowledgeDocumentSegmentSpec, KnowledgeSourceSpec, float]] = []
+            for seg, src, score in rows:
+                if source_id is not None and src.id != source_id:
+                    continue
+                results.append(
+                    (
+                        KnowledgeDocumentSegmentSpec.from_orm_model(seg),
+                        KnowledgeSourceSpec.from_orm_model(src),
+                        float(score),
+                    )
+                )
+            return results
+
+    async def search_hybrid(
+        self,
+        query: str,
+        *,
+        terms: Sequence[str] = (),
+        actor_user_id: uuid.UUID | None = None,
+        include_system: bool = True,
+        source_id: uuid.UUID | None = None,
+        limit: int = 10,
+        score_threshold: float | None = None,
+        rrf_k: int = 60,
+        enable_rerank: bool = True,
+        reranker: SegmentReranker | None = None,
+    ) -> HybridSearchResult:
+        """Fuse Qdrant vector search with PostgreSQL lexical segment search via RRF."""
+        if not isinstance(query, str):
+            raise ValidationError("query must be a string.", details={"field": "query"})
+        _require_valid_utf8(query, field="query")
+        if "\x00" in query:
+            raise ValidationError(
+                "query cannot contain NUL characters.",
+                details={"field": "query"},
+            )
+        clean_query = query.strip()
+        if not clean_query or len(clean_query) > MAX_SEMANTIC_QUERY_CHARS:
+            raise ValidationError(
+                f"query must be between 1 and {MAX_SEMANTIC_QUERY_CHARS} characters.",
+                details={"field": "query"},
+            )
+        if (
+            isinstance(limit, bool)
+            or not isinstance(limit, int)
+            or not (1 <= limit <= MAX_SEMANTIC_SEARCH_RESULTS)
+        ):
+            raise ValidationError(
+                f"limit must be an integer between 1 and {MAX_SEMANTIC_SEARCH_RESULTS}.",
+                details={"field": "limit"},
+            )
+        if isinstance(rrf_k, bool) or not isinstance(rrf_k, int) or rrf_k < 1:
+            raise ValidationError("rrf_k must be a positive integer.", details={"field": "rrf_k"})
+
+        if actor_user_id is None and not include_system:
+            return HybridSearchResult(hits=(), semantic_available=True, rerank_applied=False)
+
+        extracted_tokens, identifiers = _extract_hybrid_terms(clean_query)
+        merged_terms: list[str] = []
+        seen_t: set[str] = set()
+        for raw_term in (*identifiers, *terms, *extracted_tokens):
+            clean_t = raw_term.strip()
+            if clean_t and clean_t.lower() not in seen_t:
+                seen_t.add(clean_t.lower())
+                merged_terms.append(clean_t)
+                if len(merged_terms) >= 12:
+                    break
+
+        candidate_limit = min(MAX_SEARCH_LIMIT, limit * 2)
+        lexical_task = asyncio.to_thread(
+            self._search_lexical_sync,
+            merged_terms,
+            actor_user_id=actor_user_id,
+            include_system=include_system,
+            source_id=source_id,
+            limit=candidate_limit,
+        )
+        vector_task = self.search(
+            clean_query,
+            actor_user_id=actor_user_id,
+            include_system=include_system,
+            source_id=source_id,
+            limit=candidate_limit,
+            score_threshold=score_threshold,
+        )
+        lexical_rows, vector_res = await asyncio.gather(lexical_task, vector_task)
+
+        by_id: dict[uuid.UUID, dict[str, Any]] = {}
+        for rank_idx, hit in enumerate(vector_res.hits, start=1):
+            entry = by_id.setdefault(
+                hit.segment.id,
+                {
+                    "segment": hit.segment,
+                    "source": hit.source,
+                    "vector_score": hit.score,
+                    "lexical_score": None,
+                    "rrf": 0.0,
+                    "sources": [],
+                },
+            )
+            entry["vector_score"] = hit.score
+            entry["rrf"] += 1.0 / float(rrf_k + rank_idx)
+            if "vector" not in entry["sources"]:
+                entry["sources"].append("vector")
+
+        for rank_idx, (seg_spec, src_spec, lex_score) in enumerate(lexical_rows, start=1):
+            entry = by_id.setdefault(
+                seg_spec.id,
+                {
+                    "segment": seg_spec,
+                    "source": src_spec,
+                    "vector_score": None,
+                    "lexical_score": lex_score,
+                    "rrf": 0.0,
+                    "sources": [],
+                },
+            )
+            entry["lexical_score"] = lex_score
+            entry["rrf"] += 1.0 / float(rrf_k + rank_idx)
+            if "lexical" not in entry["sources"]:
+                entry["sources"].append("lexical")
+
+        if not by_id:
+            return HybridSearchResult(
+                hits=(),
+                semantic_available=vector_res.semantic_available,
+                degraded_reason=vector_res.degraded_reason,
+                rerank_applied=False,
+            )
+
+        max_rrf = max(float(item["rrf"]) for item in by_id.values()) or 1.0
+        scored_hits: list[HybridSegmentHit] = []
+        for item in by_id.values():
+            seg_spec = item["segment"]
+            src_spec = item["source"]
+            raw_rrf = float(item["rrf"])
+            rrf_norm = raw_rrf / max_rrf
+            rerank_val: float | None = None
+            exact_match = False
+            probe = HybridSegmentHit(
+                segment=seg_spec,
+                source=src_spec,
+                hybrid_score=round(raw_rrf, 6),
+                vector_score=item["vector_score"],
+                lexical_score=item["lexical_score"],
+                match_sources=tuple(item["sources"]),
+            )
+            if enable_rerank:
+                if reranker is not None:
+                    rerank_val = max(0.0, min(1.0, float(reranker.score(clean_query, probe))))
+                    _, exact_match = _score_lightweight_rerank(clean_query, seg_spec, src_spec)
+                else:
+                    rerank_val, exact_match = _score_lightweight_rerank(
+                        clean_query,
+                        seg_spec,
+                        src_spec,
+                    )
+                combined_score = (0.65 * rrf_norm) + (0.35 * rerank_val)
+            else:
+                _, exact_match = _score_lightweight_rerank(clean_query, seg_spec, src_spec)
+                combined_score = rrf_norm + (0.15 if exact_match else 0.0)
+
+            scored_hits.append(
+                HybridSegmentHit(
+                    segment=seg_spec,
+                    source=src_spec,
+                    hybrid_score=round(combined_score, 6),
+                    vector_score=item["vector_score"],
+                    lexical_score=item["lexical_score"],
+                    exact_identifier_match=exact_match,
+                    rerank_score=rerank_val,
+                    match_sources=tuple(item["sources"]),
+                )
+            )
+
+        scored_hits.sort(
+            key=lambda h: (
+                -h.hybrid_score,
+                -(h.rerank_score or 0.0),
+                -(h.vector_score or 0.0),
+                str(h.segment.id),
+            )
+        )
+        if enable_rerank and any(
+            h.exact_identifier_match or (h.rerank_score or 0.0) >= 0.4 for h in scored_hits
+        ):
+            filtered = [
+                h
+                for h in scored_hits
+                if h.vector_score is not None
+                or h.exact_identifier_match
+                or (h.rerank_score or 0.0) >= 0.22
+            ]
+            if filtered:
+                scored_hits = filtered
+        return HybridSearchResult(
+            hits=tuple(scored_hits[:limit]),
+            semantic_available=vector_res.semantic_available,
+            degraded_reason=vector_res.degraded_reason,
+            rerank_applied=enable_rerank,
+        )
 
 
 def enqueue_reindex_from_postgres(
@@ -1023,7 +1395,10 @@ __all__ = [
     "MAX_SEMANTIC_SEARCH_RESULTS",
     "DegradedReason",
     "HistoricalCleanupSummary",
+    "HybridSearchResult",
+    "HybridSegmentHit",
     "ReindexSummary",
+    "SegmentReranker",
     "SemanticHit",
     "SemanticIndexWorker",
     "SemanticSearchResult",

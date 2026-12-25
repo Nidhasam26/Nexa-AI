@@ -5,6 +5,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   buildGenuineActivitySteps,
   extractCognitivePlan,
+  extractExecutionTrace,
   extractKnowledgeGrounding,
   formatSemanticAvailability,
   formatTerminationReason,
@@ -177,6 +178,10 @@ export function KnowledgeEvidencePanel({
     () => extractCognitivePlan(message),
     [message]
   );
+  const executionTrace = useMemo(
+    () => extractExecutionTrace(message),
+    [message]
+  );
   const classification = useMemo(
     () => (grounding ? summarizeKnowledgeClassification(grounding) : null),
     [grounding]
@@ -339,6 +344,15 @@ export function KnowledgeEvidencePanel({
             />
             {badge.label}
           </span>
+
+          {grounding.epistemic_status && (
+            <span
+              data-testid="grounding-epistemic-status"
+              className="rounded-md border border-slate-700 bg-slate-900/90 px-1.5 py-0.5 font-mono text-[10px] text-slate-200"
+            >
+              {grounding.epistemic_status}
+            </span>
+          )}
 
           {counts.conflicts > 0 && (
             <span
@@ -895,6 +909,29 @@ export function KnowledgeEvidencePanel({
                         Lifecycle: {cognitivePlan.phasesCompleted.join(" → ")}
                       </p>
                     )}
+                  </div>
+                )}
+
+                {executionTrace.length > 0 && (
+                  <div
+                    data-testid="evidence-execution-trace"
+                    className="rounded-lg border border-slate-800 bg-slate-950/60 p-2.5 text-[11px]"
+                  >
+                    <div className="mb-1.5 text-[10px] font-medium uppercase tracking-wider text-slate-400">
+                      Execution Pipeline Trace
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {executionTrace.map((step, idx) => (
+                        <span
+                          key={`${step.stage}-${idx}`}
+                          className="inline-flex items-center gap-1 rounded border border-slate-800 bg-slate-900 px-1.5 py-0.5 font-mono text-[10px] text-slate-300"
+                        >
+                          <span className="text-cyan-300">{step.stage}</span>
+                          <span className="text-slate-500">:</span>
+                          <span>{step.status}</span>
+                        </span>
+                      ))}
+                    </div>
                   </div>
                 )}
 

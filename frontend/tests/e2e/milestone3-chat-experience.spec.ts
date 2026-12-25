@@ -29,20 +29,22 @@ test.describe("Milestone 3 — NEXA-AI Intelligent Chat Experience", () => {
     await page.getByRole("button", { name: "Create account" }).click();
     await expect(page).toHaveURL(/\/chat$/, { timeout: 15_000 });
 
-    // 3. Welcome screen identity, compact mascot, capabilities & suggested prompts
+    // 3. Welcome screen identity, compact mascot (40-48px), Ready status & 6 balanced starter cards
     const welcomeScreen = page.getByTestId("chat-welcome-screen");
     await expect(welcomeScreen).toBeVisible();
-    await expect(welcomeScreen.getByTestId("nexa-mascot-compact")).toBeVisible();
+    const compactMascot = welcomeScreen.getByTestId("nexa-mascot-compact");
+    await expect(compactMascot).toBeVisible();
+    const mascotBox = await compactMascot.boundingBox();
+    expect(mascotBox && mascotBox.width <= 52 && mascotBox.height <= 52).toBeTruthy();
+    await expect(welcomeScreen.getByTestId("assistant-ready-status")).toContainText("Ready");
     await expect(
       welcomeScreen.getByRole("heading", {
-        name: "More than answers. Intelligence built on knowledge.",
+        name: "Query your knowledge base, rules, or documents.",
       })
     ).toBeVisible();
-    await expect(
-      welcomeScreen.getByRole("heading", {
-        name: "Start a conversation with Nexa-AI",
-      })
-    ).toBeVisible();
+    for (let i = 0; i < 6; i += 1) {
+      await expect(welcomeScreen.getByTestId(`starter-prompt-${i}`)).toBeVisible();
+    }
 
     // 4. Reject unsupported file attachment cleanly without claiming indexing
     await page.getByTestId("knowledge-file-input").setInputFiles({
@@ -87,10 +89,13 @@ test.describe("Milestone 3 — NEXA-AI Intelligent Chat Experience", () => {
 
     await expect(
       welcomeScreen.getByTestId("nexa-mascot-compact")
-    ).toHaveAttribute("data-floating", "true");
+    ).toHaveAttribute("data-floating", "false");
     await expect(
       welcomeScreen.getByTestId("nexa-mascot-compact")
     ).toHaveAttribute("data-breathing", "false");
+    await expect(
+      welcomeScreen.getByTestId("nexa-mascot-compact")
+    ).toHaveAttribute("data-thinking", "false");
 
     await page.getByTestId("starter-prompt-0").click();
     const streamingBubble = page.getByTestId("streaming-assistant-bubble");
@@ -128,11 +133,10 @@ test.describe("Milestone 3 — NEXA-AI Intelligent Chat Experience", () => {
     await expect(
       page.getByTestId("chat-welcome-screen").getByTestId("nexa-mascot-compact")
     ).toBeVisible();
-    const reducedFloatAnimation = await page
-      .locator(".nexa-mascot-float")
-      .first()
+    const reducedTransitionAnimation = await page
+      .getByTestId("nexa-mascot-compact")
       .evaluate((el) => window.getComputedStyle(el).animationName);
-    expect(reducedFloatAnimation).toBe("none");
+    expect(reducedTransitionAnimation).toBe("none");
     await page.emulateMedia({ reducedMotion: "no-preference" });
 
     // 6. Responsive audit across all 8 required breakpoints (zero horizontal overflow & clean composer fit)

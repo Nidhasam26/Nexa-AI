@@ -7,7 +7,7 @@ from collections.abc import Sequence
 from datetime import datetime, timedelta
 from typing import Final, Literal
 
-from sqlalchemy import and_, case, exists, func, or_, select
+from sqlalchemy import and_, case, exists, false, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, aliased, selectinload
 from sqlalchemy.orm.util import AliasedClass
@@ -143,7 +143,12 @@ def _visibility_clause(
     | type[KnowledgeRule],
     *,
     actor_user_id: uuid.UUID | None,
+    include_system: bool = True,
 ) -> ColumnElement[bool]:
+    if not include_system:
+        if actor_user_id is None:
+            return false()
+        return and_(model.scope == "user", model.owner_id == actor_user_id)
     if actor_user_id is None:
         return model.scope == "system"
     return or_(
@@ -170,12 +175,19 @@ class KnowledgeEntityRepository:
         entity_id: uuid.UUID,
         *,
         actor_user_id: uuid.UUID | None,
+        include_system: bool = True,
         include_deleted: bool = False,
         for_update: bool = False,
     ) -> KnowledgeEntity | None:
+        if actor_user_id is None and not include_system:
+            return None
         stmt = select(KnowledgeEntity).where(
             KnowledgeEntity.id == entity_id,
-            _visibility_clause(KnowledgeEntity, actor_user_id=actor_user_id),
+            _visibility_clause(
+                KnowledgeEntity,
+                actor_user_id=actor_user_id,
+                include_system=include_system,
+            ),
         )
         if not include_deleted:
             stmt = stmt.where(KnowledgeEntity.status != "deleted")
@@ -271,15 +283,22 @@ class KnowledgeEntityRepository:
         entity_ids: Sequence[uuid.UUID],
         *,
         actor_user_id: uuid.UUID | None,
+        include_system: bool = True,
         include_deleted: bool = False,
     ) -> dict[uuid.UUID, KnowledgeEntity]:
         """Batch-load visible entities keyed by ID without N+1 queries."""
+        if actor_user_id is None and not include_system:
+            return {}
         ordered_ids = sorted(set(entity_ids))
         if not ordered_ids:
             return {}
         stmt = select(KnowledgeEntity).where(
             KnowledgeEntity.id.in_(ordered_ids),
-            _visibility_clause(KnowledgeEntity, actor_user_id=actor_user_id),
+            _visibility_clause(
+                KnowledgeEntity,
+                actor_user_id=actor_user_id,
+                include_system=include_system,
+            ),
         )
         if not include_deleted:
             stmt = stmt.where(KnowledgeEntity.status != "deleted")
@@ -839,6 +858,7 @@ class KnowledgeFactRepository:
         *,
         entity_ids: Sequence[uuid.UUID],
         actor_user_id: uuid.UUID | None,
+        include_system: bool = True,
         direction: Literal["outgoing", "incoming", "both"] = "both",
         relation_ids: Sequence[uuid.UUID] | None = None,
         polarity: FactPolarity | None = None,
@@ -850,6 +870,8 @@ class KnowledgeFactRepository:
         limit: int = 1001,
     ) -> tuple[KnowledgeFact, ...]:
         """Batch-fetch active visible facts incident to ``entity_ids`` with SQL limit."""
+        if actor_user_id is None and not include_system:
+            return ()
         ordered_ids = sorted(set(entity_ids))
         if not ordered_ids or limit <= 0:
             return ()
@@ -880,17 +902,33 @@ class KnowledgeFactRepository:
         subject_ent = aliased(KnowledgeEntity)
         object_ent = aliased(KnowledgeEntity)
         filters: list[AnyClause] = [
-            _visibility_clause(KnowledgeFact, actor_user_id=actor_user_id),
+            _visibility_clause(
+                KnowledgeFact,
+                actor_user_id=actor_user_id,
+                include_system=include_system,
+            ),
             KnowledgeFact.status == "active",
             KnowledgeRelation.status == "active",
-            _visibility_clause(KnowledgeRelation, actor_user_id=actor_user_id),
+            _visibility_clause(
+                KnowledgeRelation,
+                actor_user_id=actor_user_id,
+                include_system=include_system,
+            ),
             subject_ent.status == "active",
-            _visibility_clause(subject_ent, actor_user_id=actor_user_id),
+            _visibility_clause(
+                subject_ent,
+                actor_user_id=actor_user_id,
+                include_system=include_system,
+            ),
             or_(
                 KnowledgeFact.object_entity_id.is_(None),
                 and_(
                     object_ent.status == "active",
-                    _visibility_clause(object_ent, actor_user_id=actor_user_id),
+                    _visibility_clause(
+                        object_ent,
+                        actor_user_id=actor_user_id,
+                        include_system=include_system,
+                    ),
                 ),
             ),
             incident_clause,
@@ -1354,6 +1392,7 @@ class KnowledgeDocumentSegmentRepository:
         terms: Sequence[str],
         actor_user_id: uuid.UUID | None,
         include_system: bool = True,
+        source_id: uuid.UUID | None = None,
         limit: int = 5,
     ) -> tuple[tuple[KnowledgeDocumentSegment, KnowledgeSource, int], ...]:
         """Search visible active document segments in PostgreSQL by normalized query terms."""
@@ -1381,6 +1420,8 @@ class KnowledgeDocumentSegmentRepository:
             KnowledgeSource.status == "active",
             or_(*term_clauses),
         ]
+        if source_id is not None:
+            filters.append(KnowledgeDocumentSegment.source_id == source_id)
         if include_system:
             filters.append(
                 _visibility_clause(KnowledgeDocumentSegment, actor_user_id=actor_user_id)

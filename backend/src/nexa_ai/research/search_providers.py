@@ -10,7 +10,7 @@ from urllib.parse import urlparse
 import httpx
 
 from nexa_ai.core.exceptions import ConfigurationError
-from nexa_ai.intelligence.grounding import _sanitize_text
+from nexa_ai.core.text import sanitize_prompt_text as _sanitize_text
 from nexa_ai.research.safety import extract_clean_text_from_html
 from nexa_ai.research.service import (
     ReliabilityTier,

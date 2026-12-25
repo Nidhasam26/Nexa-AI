@@ -1,44 +1,35 @@
 # Nexa-AI Architectural Module Registry
 
-Every backend package under `backend/src/nexa_ai/` represents a distinct architectural boundary. This registry mirrors the runtime metadata exposed at `GET /api/v1/system/modules` and tracks the exact implementation state of each module.
+Every backend package under `backend/src/nexa_ai/` represents a real, implemented architectural boundary. This registry mirrors `GET /api/v1/system/modules` (`core/registry.py`).
 
-> **Implementation Note:** In `core/registry.py` (`GET /api/v1/system/modules`), `knowledge`, `tools`, and `execution` retain `MODULE_STATUS = "scaffolded"` for Phase 0 registry compatibility tests (`agents` is `active`), even though their Phase 4.0–4.3 implementations (persistence, acquisition, graph, rules, inference, tool execution, and agent configuration) are active and integrated end-to-end.
+Empty legacy placeholder packages (`perception`, `input_processing`, `reasoning`, `planning`, `decision`, `learning`) were consolidated into the owning active engines below rather than keeping empty stub directories.
 
-## Status Legend
+## Consolidated Responsibility Map
 
-- **`active`**: Implemented in Phase 0 with verified behavior and automated tests.
-- **`scaffolded`**: Directory and package boundary established; functional logic is intentionally deferred to future phases.
+| Previous Placeholder | Active Owning Module(s) |
+| --- | --- |
+| `perception` | `intelligence` (`extract_perception_terms`), `communication` (`Message`) |
+| `input_processing` | `intelligence` (delimiter sanitization, `routing`), `api/v1/*` schemas, `research/safety.py` |
+| `planning` | `intelligence` (`CognitiveExecutionPlan`, bounded `PLAN -> ACT -> OBSERVE -> VERIFY` loop) |
+| `reasoning` | `knowledge` (`rules.py`, `inference.py`, `inference_service.py`, `graph.py`), `intelligence` (`grounding.py`) |
+| `decision` | `intelligence` (`routing.py`, epistemic gates), `tools` (`ToolPolicyEvaluator`), `reflection` (`verification.py`) |
+| `learning` | `memory` (`MemoryService`, `MemoryProposal`, explicit consent persistence) |
 
-## Module Inventory (19 Modules)
+## Module Inventory (14 Active Modules)
 
 | Module | Status | Responsibility | Primary Dependencies |
 | --- | --- | --- | --- |
-| `api` | `active` | Versioned FastAPI routers (`/api/v1`), request correlation middleware, CORS, and standardized JSON error envelopes. | `core`, `monitoring` |
-| `core` | `active` | Environment-driven Pydantic settings, structured JSON/console logging, typed exception hierarchy, lazy SQLAlchemy 2.0 `Base`/`DatabaseManager`, and module registry. | Standard library, Pydantic, SQLAlchemy |
-| `monitoring` | `active` | Honest service health reporting, uptime tracking, and future metrics/tracing integration. | `core` |
-| `perception` | `scaffolded` | Multimodal sensory intake (text, files, audio, images) into canonical internal representations. | `core` |
-| `input_processing` | `scaffolded` | Input normalization, validation, sanitization, and structural preprocessing. | `core`, `perception` |
-| `intelligence` | `active` | Phase 2.2/2.3 conversational turn orchestration (`TurnOrchestrator` non-streaming & SSE streaming, in-process `ActiveTurnGuard` & cancellation — single-worker only) coordinating split-transaction persistence and provider-agnostic AI inference. | `core`, `communication`, `inference` |
-| `reasoning` | `scaffolded` | Structured analytical reasoning, logical deduction, and multi-step problem decomposition. | `core`, `inference` |
-| `inference` | `active` | Phase 2.2/2.3 provider-agnostic AI inference contracts (non-streaming & async delta streaming), typed provider error hierarchy, deterministic mock provider, and async HTTPX Google Gemini REST adapter. | `core` |
-| `memory` | `scaffolded` | Short-term working context and long-term persistent episodic/semantic memory. | `core` (PostgreSQL) |
-| `knowledge` | `scaffolded` | Structured knowledge persistence, JSON/CSV/document acquisition, graph traversal, declarative AST rules, deterministic inference, and optional Qdrant semantic outbox. | `core` (PostgreSQL, Qdrant) |
-| `planning` | `scaffolded` | Goal decomposition, dependency-aware task graphs, and execution plans. | `core`, `reasoning` |
-| `decision` | `scaffolded` | Candidate action scoring, risk evaluation, and autonomy-policy checks. | `core`, `security`, `planning` |
-| `tools` | `scaffolded` | Tool contracts, typed schemas, registration, and capability discovery. | `core` |
-| `execution` | `scaffolded` | Controlled execution of approved tools and autonomous tasks with retries, timeouts, and cancellation. | `core`, `tools`, `security` |
-| `learning` | `scaffolded` | Capturing user feedback, tracking outcomes, and updating adaptation signals. | `core`, `memory` |
-| `reflection` | `scaffolded` | Post-action self-evaluation, output critique, and goal verification. | `core`, `reasoning` |
-| `communication` | `active` | Phase 1.6/2.0 internal async event dispatcher, bounded background task supervisor, application lifecycle coordinator, and owner-scoped conversations & messages (with live SSE turn streaming orchestrated by `intelligence`). | `core`, `security` |
-| `agents` | `active` | Agent domain models, policy resolution, built-in system agents, and REST CRUD/admin lifecycle management (legacy UI `/agents` preserved for compatibility). | `core`, `intelligence`, `security` |
-| `security` | `active` | Phase 1.5/2.0/2.1 security foundation (secret validation, HTTP security headers, trusted hosts, payload limits, log redaction), user identity, Argon2id/JWT auth, rotating refresh sessions, CSRF guards, and RBAC; autonomy gates planned later. | `core` |
-
-## Adding Functionality to a Scaffolded Module
-
-When promoting a module from `scaffolded` to `active`:
-
-1. Define typed domain models and service protocols inside the module.
-2. Expose only the stable public interface in `<module>/__init__.py`.
-3. Update `MODULE_STATUS = "active"` in `<module>/__init__.py` and `backend/src/nexa_ai/core/registry.py`.
-4. Add isolated unit tests under `backend/tests/unit/` and API tests under `backend/tests/api/` (if exposed over HTTP).
-5. Document any database schema changes via an Alembic migration (`alembic revision --autogenerate`).
+| `api` | `active` | Versioned FastAPI routers (`/api/v1`), request correlation middleware, CORS, validation schemas, and standardized JSON error envelopes. | `core`, `monitoring` |
+| `core` | `active` | Environment-driven Pydantic settings, structured JSON/console logging, typed exceptions, SQLAlchemy 2.0 `Base`/`DatabaseManager`, `UnitOfWork`, and module registry. | Standard library, Pydantic, SQLAlchemy |
+| `intelligence` | `active` | Cognitive intelligence, perception term extraction, intent routing, bounded internal `PLAN -> ACT -> OBSERVE -> VERIFY` loop, knowledge-first grounding, and turn orchestration (including LLM-independent deterministic synthesis when `NEXA_INFERENCE_PROVIDER=none`). | `core`, `knowledge`, `communication`, `inference`, `memory`, `reflection`, `research`, `tools`, `execution`, `agents` |
+| `inference` | `active` | Provider-agnostic AI inference contracts (non-streaming & SSE delta streaming), typed provider errors, deterministic mock provider, and async HTTPX Google Gemini adapter. | `core` |
+| `memory` | `active` | Short-term conversational continuity and owner-isolated persistent memory items with privacy filters and user consent proposals. | `core`, `intelligence` |
+| `knowledge` | `active` | Knowledge Intelligence Engine: entities, relations, facts, provenance, JSON/CSV/document acquisition, bounded graph traversal, declarative AST rules, deterministic forward/backward inference, hybrid lexical+Qdrant search with RRF/reranking, and Qdrant outbox worker. | `core` (PostgreSQL, Qdrant) |
+| `tools` | `active` | Tool contracts, schema registry, authorization policies, and MCP-compatible tool schema discovery (`tools/list`). | `core` |
+| `execution` | `active` | Controlled tool invocation engine, human approval gates, timeouts, cancellation, and read-only knowledge/compute handlers. | `core`, `tools`, `security` |
+| `reflection` | `active` | Synchronous verification of draft responses against retrieved facts, rule traces, tool outcomes, and conflicts with bounded self-correction. | `core`, `inference` |
+| `research` | `active` | SSRF-safe public web research with off-loop DNS/IP pinning, host hygiene, cross-source discrepancy checks, and sanitized citations. | `core`, `inference`, `intelligence` |
+| `communication` | `active` | Internal async event dispatcher, bounded background task manager, application lifecycle coordinator, and owner-scoped conversations & messages. | `core`, `security` |
+| `agents` | `active` | Built-in unified assistant agent & legacy private agent specs, CRUD, policy resolution, and compatibility configuration. | `core`, `intelligence`, `security` |
+| `security` | `active` | Secret validation, HTTP security headers, trusted hosts, payload limits, log redaction, Argon2id/JWT auth, rotating refresh sessions, CSRF guards, and RBAC. | `core` |
+| `monitoring` | `active` | Process health/readiness probes, operational latency/outcome telemetry, security audit subscriber, and admin diagnostics with structured alerts. | `core`, `security`, `knowledge` |

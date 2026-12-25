@@ -4,6 +4,9 @@ import type {
   CognitivePlanSummary,
   DerivedConclusionItem,
   EmittedFlagItem,
+  EpistemicLayerCounts,
+  EpistemicStatus,
+  ExecutionTraceStep,
   GroundedFactItem,
   GroundingConflictItem,
   GroundingCounts,
@@ -34,6 +37,13 @@ const VALID_ACTIVE_STATUSES: ReadonlySet<string> = new Set([
   "grounded",
   "empty",
   "degraded",
+]);
+
+const VALID_EPISTEMIC_STATUSES: ReadonlySet<string> = new Set([
+  "verified",
+  "conflict_detected",
+  "insufficient_knowledge",
+  "partially_supported",
 ]);
 
 const VALID_SEMANTIC_DEGRADED_REASONS: ReadonlySet<string> = new Set([
@@ -403,9 +413,32 @@ export function extractKnowledgeGrounding(
     MAX_TEXT_LENGTH
   );
 
+  const epistemicStatus: EpistemicStatus | undefined =
+    typeof raw.epistemic_status === "string" &&
+    VALID_EPISTEMIC_STATUSES.has(raw.epistemic_status)
+      ? (raw.epistemic_status as EpistemicStatus)
+      : undefined;
+
+  const epistemicLayers: EpistemicLayerCounts | undefined = isPlainRecord(
+    raw.epistemic_layers
+  )
+    ? {
+        stored_fact: parseNonNegativeInt(raw.epistemic_layers.stored_fact),
+        inferred_conclusion: parseNonNegativeInt(
+          raw.epistemic_layers.inferred_conclusion
+        ),
+        general_llm_context: raw.epistemic_layers.general_llm_context === true,
+      }
+    : undefined;
+
+  const hybridReranked = raw.hybrid_reranked === true;
+
   return {
     enabled: true,
     status: raw.status as ActiveGroundingStatus,
+    ...(epistemicStatus ? { epistemic_status: epistemicStatus } : {}),
+    ...(hybridReranked ? { hybrid_reranked: true } : {}),
+    ...(epistemicLayers ? { epistemic_layers: epistemicLayers } : {}),
     reasoning_complete: reasoningComplete,
     reasoning_truncated: reasoningTruncated,
     termination_reason: terminationReason,
@@ -1218,4 +1251,31 @@ export function extractVerificationSummary(
     attempts,
     issueCodes: sanitizeStringArray(raw.issue_codes, 5, 64),
   };
+}
+
+export function extractExecutionTrace(
+  message: Pick<Message, "role" | "metadata">
+): ExecutionTraceStep[] {
+  if (message.role !== "assistant" || !isPlainRecord(message.metadata)) {
+    return [];
+  }
+  const raw = message.metadata.execution_trace;
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+  const steps: ExecutionTraceStep[] = [];
+  for (const entry of raw) {
+    if (steps.length >= 12) {
+      break;
+    }
+    if (!isPlainRecord(entry)) {
+      continue;
+    }
+    const stage = sanitizeDisplayString(entry.stage, 48);
+    const status = sanitizeDisplayString(entry.status, 48);
+    if (stage && status) {
+      steps.push({ stage, status });
+    }
+  }
+  return steps;
 }

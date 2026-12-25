@@ -13,8 +13,9 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any, Final, Literal
 
+from nexa_ai.core.text import extract_perception_terms
+from nexa_ai.core.text import sanitize_prompt_text as _sanitize_text
 from nexa_ai.inference.contracts import GenerationConfig
-from nexa_ai.intelligence.grounding import _sanitize_text, extract_perception_terms
 
 CognitiveTaskDomain = Literal[
     "general_conversation",
@@ -264,6 +265,7 @@ class CognitiveExecutionPlan:
     observations: dict[str, Any] = field(default_factory=dict)
     verified: bool = False
     verification_note: str | None = None
+    loop_steps: int = 1
 
     def __post_init__(self) -> None:
         if not self.steps:
@@ -334,6 +336,7 @@ class CognitiveExecutionPlan:
             ],
             "phases_completed": completed_phases,
             "verified": self.verified,
+            "loop_steps": self.loop_steps,
         }
         if self.understanding.constraints:
             payload["constraints"] = [

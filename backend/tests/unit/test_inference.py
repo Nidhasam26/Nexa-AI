@@ -584,3 +584,214 @@ async def test_gemini_adapter_streaming_sse_parsing_headers_errors_and_cancellat
             async for _ in provider.stream(req):
                 pass
     assert redirect_hits == 2
+
+
+async def test_gemini_adapter_bounded_transient_503_retry_and_secret_safety() -> None:
+    """503 recovers within 1 retry, stops at ceiling on persistent 503, never retries 401."""
+    secret_key = "AIzaSyBoundedRetrySecret_99"
+    req = InferenceRequest(messages=(InferenceMessage(role="user", content="Ping"),))
+
+    # 1. Transient 503 -> 200 succeeds cleanly on generate() with exactly 2 calls.
+    gen_calls = 0
+
+    def _transient_then_ok(_request: httpx.Request) -> httpx.Response:
+        nonlocal gen_calls
+        gen_calls += 1
+        if gen_calls == 1:
+            return httpx.Response(503, json={"error": {"message": "upstream overloaded"}})
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {"content": {"parts": [{"text": "Recovered"}]}, "finishReason": "STOP"}
+                ]
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_transient_then_ok)) as client:
+        provider = GeminiInferenceProvider(api_key=secret_key, http_client=client)
+        res = await provider.generate(req)
+    assert res.content == "Recovered"
+    assert gen_calls == 2
+
+    # 2. Persistent 503 stops after max_transient_retries=1 (2 total attempts) -> Unavailable.
+    persistent_calls = 0
+
+    def _always_503(_request: httpx.Request) -> httpx.Response:
+        nonlocal persistent_calls
+        persistent_calls += 1
+        return httpx.Response(503, json={"error": {"message": "RAW_503_BODY"}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_always_503)) as client:
+        provider = GeminiInferenceProvider(api_key=secret_key, http_client=client)
+        with pytest.raises(InferenceUnavailableError) as err_503:
+            await provider.generate(req)
+    assert persistent_calls == 2
+    assert secret_key not in f"{err_503.value}"
+    assert "RAW_503_BODY" not in f"{err_503.value}"
+
+    # 3. Pre-first-chunk stream 503 -> 200 recovers cleanly; 401 never retries (1 attempt only).
+    stream_calls = 0
+
+    def _stream_503_then_ok(_request: httpx.Request) -> httpx.Response:
+        nonlocal stream_calls
+        stream_calls += 1
+        if stream_calls == 1:
+            return httpx.Response(503, json={"error": {"message": "temporary unavailable"}})
+        sse_chunk = (
+            b'data: {"candidates":[{"content":{"parts":[{"text":"Stream OK"}]},'
+            b'"finishReason":"STOP"}]}\n\n'
+        )
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=sse_chunk,
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_stream_503_then_ok)) as client:
+        provider = GeminiInferenceProvider(api_key=secret_key, http_client=client)
+        chunks = [delta.text async for delta in provider.stream(req) if delta.text]
+    assert chunks == ["Stream OK"]
+    assert stream_calls == 2
+
+    auth_calls = 0
+
+    def _always_401(_request: httpx.Request) -> httpx.Response:
+        nonlocal auth_calls
+        auth_calls += 1
+        return httpx.Response(401, json={"error": {"message": "bad key"}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_always_401)) as client:
+        provider = GeminiInferenceProvider(api_key=secret_key, http_client=client)
+        with pytest.raises(InferenceAuthenticationError):
+            await provider.generate(req)
+    assert auth_calls == 1
+
+
+async def test_gemini_adapter_retry_bounds_budget_suppression_and_post_delta_no_retry(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Verify retry constructor bounds, 502/504, deadline cap, non-retryables & post-delta."""
+    secret_key = "AIzaSyStrictRetryAuditKey_77"
+    secret_prompt = "SENSITIVE_PROMPT_TEXT_MUST_NOT_LOG"
+    req = InferenceRequest(messages=(InferenceMessage(role="user", content=secret_prompt),))
+
+    # 1. Constructor bounds on max_transient_retries.
+    for invalid_val in (-1, 3, True):
+        with pytest.raises(InferenceConfigurationError):
+            GeminiInferenceProvider(
+                api_key=secret_key,
+                max_transient_retries=invalid_val,  # type: ignore[arg-type]
+            )
+
+    # 2. 502 and 504 recover cleanly within max_transient_retries=1; retry log is secret-free.
+    for transient_status in (502, 504):
+        caplog.clear()
+        calls = 0
+
+        def _transient_status_handler(
+            _request: httpx.Request,
+            code: int = transient_status,
+        ) -> httpx.Response:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return httpx.Response(code, json={"error": {"message": "RAW_BODY"}})
+            return httpx.Response(
+                200,
+                json={
+                    "candidates": [
+                        {"content": {"parts": [{"text": "OK"}]}, "finishReason": "STOP"}
+                    ]
+                },
+            )
+
+        with caplog.at_level("WARNING"):
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(_transient_status_handler)
+            ) as client:
+                provider = GeminiInferenceProvider(api_key=secret_key, http_client=client)
+                resp = await provider.generate(req)
+        assert resp.content == "OK"
+        assert calls == 2
+        log_blob = "\n".join(rec.getMessage() for rec in caplog.records)
+        assert secret_key not in log_blob
+        assert secret_prompt not in log_blob
+
+    # 3. Non-retryable statuses + malformed 200 execute strictly once (calls == 1).
+    for status_code, kwargs, exc_cls in (
+        (400, {"json": {"error": {"message": "bad"}}}, InferenceResponseError),
+        (403, {"json": {"error": {"message": "forbidden"}}}, InferenceAuthenticationError),
+        (404, {"json": {"error": {"message": "not found"}}}, InferenceResponseError),
+        (422, {"json": {"error": {"message": "unprocessable"}}}, InferenceResponseError),
+        (429, {"json": {"error": {"message": "rate limit"}}}, InferenceRateLimitError),
+        (500, {"json": {"error": {"message": "internal error"}}}, InferenceUnavailableError),
+        (200, {"content": b"{invalid json"}, InferenceResponseError),
+    ):
+        once_calls = 0
+
+        def _single_shot_handler(
+            _request: httpx.Request,
+            sc: int = status_code,
+            kw: dict[str, Any] = kwargs,
+        ) -> httpx.Response:
+            nonlocal once_calls
+            once_calls += 1
+            return httpx.Response(sc, **kw)
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(_single_shot_handler)
+        ) as client:
+            provider = GeminiInferenceProvider(api_key=secret_key, http_client=client)
+            with pytest.raises(exc_cls):
+                await provider.generate(req)
+        assert once_calls == 1
+
+    # 4. Remaining timeout < _MIN_RETRY_REMAINING_SECONDS (1.5s) suppresses 503 retry (1 call only).
+    short_calls = 0
+
+    def _short_budget_503(_request: httpx.Request) -> httpx.Response:
+        nonlocal short_calls
+        short_calls += 1
+        return httpx.Response(503, json={"error": {"message": "overloaded"}})
+
+    short_req = InferenceRequest(
+        messages=(InferenceMessage(role="user", content="Ping"),),
+        timeout_seconds=1.2,
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_short_budget_503)) as client:
+        provider = GeminiInferenceProvider(api_key=secret_key, http_client=client)
+        with pytest.raises(InferenceUnavailableError):
+            await provider.generate(short_req)
+    assert short_calls == 1
+
+    # 5. Mid-stream failure AFTER emitting >=1 delta never retries (stream_attempts == 1).
+    stream_attempts = 0
+
+    class _DropAfterFirstDeltaStream(httpx.AsyncByteStream):
+        async def __aiter__(self) -> Any:
+            yield (
+                b'data: {"candidates":[{"content":{"parts":[{"text":"First"}]}}]}\n\n'
+            )
+            raise httpx.RemoteProtocolError("connection dropped mid-stream")
+
+    def _midstream_drop_handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal stream_attempts
+        stream_attempts += 1
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            stream=_DropAfterFirstDeltaStream(),
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_midstream_drop_handler)
+    ) as client:
+        provider = GeminiInferenceProvider(api_key=secret_key, http_client=client)
+        yielded: list[str] = []
+        with pytest.raises(InferenceUnavailableError):
+            async for delta in provider.stream(req):
+                if delta.text:
+                    yielded.append(delta.text)
+    assert yielded == ["First"]
+    assert stream_attempts == 1

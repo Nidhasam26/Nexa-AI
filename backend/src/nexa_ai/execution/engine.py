@@ -225,6 +225,11 @@ class ToolExecutionEngine:
         self._finalizer.detach()
 
     @property
+    def registry(self) -> ToolRegistry:
+        """Return the immutable tool contract registry backing this engine."""
+        return self._registry
+
+    @property
     def max_concurrent_executions(self) -> int:
         """Maximum simultaneously running tool executions."""
         return self._max_concurrent

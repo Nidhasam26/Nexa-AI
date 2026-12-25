@@ -539,15 +539,30 @@ async def test_scenarios_4_7_10_llm_independence_contradictions_and_backward_cha
             },
         )
 
-        # Scenario 10: LLM unavailable -> chat turn fails cleanly with 503,
-        # while KB API, forward reasoning preview, backward proof, and GroundingService succeed!
+        # Scenario 10: LLM unavailable -> unified KB turn executes deterministically (201),
+        # plain non-grounded conversation returns 503, and KB/reasoning APIs succeed cleanly!
         conv_id = await _create_unified_conversation(client, token=token)
         turn_resp = await client.post(
             f"/api/v1/conversations/{conv_id}/turns",
             headers=_auth(token),
             json={"content": "Check Vendor X renewal eligibility"},
         )
-        assert turn_resp.status_code == 503
+        assert turn_resp.status_code == 201
+        assert turn_resp.json()["assistant_message"]["metadata"]["provider"] == "deterministic"
+
+        plain_conv = (
+            await client.post(
+                "/api/v1/conversations",
+                headers=_auth(token),
+                json={"title": "Legacy Open-Ended Chat"},
+            )
+        ).json()["id"]
+        plain_turn = await client.post(
+            f"/api/v1/conversations/{plain_conv}/turns",
+            headers=_auth(token),
+            json={"content": "Write a poem without LLM"},
+        )
+        assert plain_turn.status_code == 503
 
         preview = await client.post(
             "/api/v1/knowledge/reasoning/forward",
