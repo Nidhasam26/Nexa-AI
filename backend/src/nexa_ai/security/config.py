@@ -80,11 +80,11 @@ def validate_runtime_security(settings: Settings) -> None:
             env_var="NEXA_GEMINI_API_KEY",
         )
 
-    if settings.research_enabled and settings.research_search_provider != "none":
+    if settings.research_enabled and settings.research_search_provider in {"tavily", "brave"}:
         if settings.research_search_api_key is None:
             raise ConfigurationError(
                 "NEXA_RESEARCH_SEARCH_API_KEY is required when "
-                "NEXA_RESEARCH_ENABLED=true and an external search provider is configured."
+                "NEXA_RESEARCH_ENABLED=true and an API-key search provider is configured."
             )
         _validate_provider_api_key(
             settings.research_search_api_key.get_secret_value(),
@@ -245,7 +245,7 @@ def validate_runtime_security(settings: Settings) -> None:
             )
         if (
             settings.research_enabled
-            and settings.research_search_provider != "none"
+            and settings.research_search_provider in {"tavily", "brave", "public_web"}
             and settings.research_search_base_url
             and settings.research_search_base_url.strip()
             and not settings.research_search_base_url.strip().startswith("https://")
@@ -253,3 +253,15 @@ def validate_runtime_security(settings: Settings) -> None:
             raise ConfigurationError(
                 "NEXA_RESEARCH_SEARCH_BASE_URL must use 'https://' in production."
             )
+
+    if (
+        settings.env == "staging"
+        and settings.research_enabled
+        and settings.research_search_provider in {"tavily", "brave", "public_web"}
+        and settings.research_search_base_url
+        and settings.research_search_base_url.strip()
+        and not settings.research_search_base_url.strip().startswith("https://")
+    ):
+        raise ConfigurationError(
+            "NEXA_RESEARCH_SEARCH_BASE_URL must use 'https://' in staging."
+        )

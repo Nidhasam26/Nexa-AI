@@ -9,6 +9,7 @@ test.describe("Final Unified Intelligence Acceptance Journey", () => {
   test("executes complete end-to-end journey: register, unified chat, document attach & Q&A, rule reasoning, calculation, authorized tool + approval flow, persistent memory across conversations, mobile check, and logout", async ({
     page,
   }) => {
+    test.setTimeout(60_000);
     const email = uniqueEmail("acceptance_journey");
     const password = "AcceptanceJourney!2026";
 

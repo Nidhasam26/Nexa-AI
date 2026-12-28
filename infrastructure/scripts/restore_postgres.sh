@@ -5,7 +5,7 @@ set -euo pipefail
 umask 077
 
 if [[ $# -lt 1 ]]; then
-  echo "Usage: $0 <encrypted-dump-path> [--compose-file ...] [--env-file ...] [--project-name ...] [--allow-missing-checksum]" >&2
+  echo "Usage: $0 <encrypted-dump-path> [--compose-file ...] [--env-file ...] [--project-name ...] [--allow-missing-checksum] [--restart-backend]" >&2
   exit 2
 fi
 
@@ -16,6 +16,7 @@ COMPOSE_FILE="docker-compose.prod.yml"
 ENV_FILE=".env.production"
 PROJECT_NAME=""
 ALLOW_MISSING_CHECKSUM=0
+RESTART_BACKEND=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -23,6 +24,7 @@ while [[ $# -gt 0 ]]; do
     --env-file) ENV_FILE="$2"; shift 2 ;;
     --project-name) PROJECT_NAME="$2"; shift 2 ;;
     --allow-missing-checksum) ALLOW_MISSING_CHECKSUM=1; shift ;;
+    --restart-backend) RESTART_BACKEND=1; shift ;;
     *) echo "Unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -79,4 +81,7 @@ docker compose "${COMPOSE_ARGS[@]}" exec -T postgres sh -c \
   < "$TMP_DUMP"
 
 docker compose "${COMPOSE_ARGS[@]}" --profile migrate run --rm --no-deps migrate alembic -c /app/alembic.ini current
+if [[ "$RESTART_BACKEND" -eq 1 ]]; then
+  docker compose "${COMPOSE_ARGS[@]}" start backend >/dev/null
+fi
 echo "RESTORE_OK file=${ENC_FILE}"

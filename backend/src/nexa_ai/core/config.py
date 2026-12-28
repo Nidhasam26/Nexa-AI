@@ -615,11 +615,11 @@ class Settings(BaseSettings):
         le=10,
         description="Maximum number of web sources retained per research turn.",
     )
-    research_search_provider: Literal["none", "tavily", "brave"] = Field(
+    research_search_provider: Literal["none", "tavily", "brave", "public_web"] = Field(
         default="none",
         description=(
             "External web search provider for open-web research "
-            "('none', 'tavily', 'brave')."
+            "('none', 'tavily', 'brave', 'public_web')."
         ),
     )
     research_search_api_key: SecretStr | None = Field(

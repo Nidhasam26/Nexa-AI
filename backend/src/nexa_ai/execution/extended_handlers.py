@@ -14,6 +14,7 @@ if TYPE_CHECKING:
     from nexa_ai.memory import MemoryService
     from nexa_ai.research import ResearchIntelligenceService
 
+from nexa_ai.core.text import compute_tabular_highlights
 from nexa_ai.execution.contracts import (
     ExecutionRecordCallback,
     ToolHandlerContext,
@@ -156,13 +157,122 @@ def analyze_code_snippet(*, language: str, code: str) -> dict[str, Any]:
     if language == "python":
         try:
             tree = ast.parse(code)
+            with_open_ids: set[int] = set()
             for node in ast.walk(tree):
-                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                if isinstance(node, (ast.With, ast.AsyncWith)):
+                    for item in node.items:
+                        if isinstance(item.context_expr, ast.Call):
+                            with_open_ids.add(id(item.context_expr))
+
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     symbols.append(_sanitize_text(node.name, 80))
+                    # Bug check: mutable default arguments (list/dict/set/comprehension)
+                    all_defaults = [*node.args.defaults, *node.args.kw_defaults]
+                    for default_val in all_defaults:
+                        if isinstance(
+                            default_val,
+                            (ast.List, ast.Dict, ast.Set, ast.ListComp, ast.SetComp, ast.DictComp),
+                        ):
+                            warnings.append(
+                                f"Line {node.lineno}: function '{_sanitize_text(node.name, 48)}' "
+                                "uses a mutable default argument (shared across calls)."
+                            )
+                    # Bug check: unused locals & unreachable code within function scope
+                    assigned_lines: dict[str, int] = {}
+                    loaded_names: set[str] = set()
+                    scope_stack: list[ast.AST] = list(node.body)
+                    while scope_stack:
+                        sub = scope_stack.pop()
+                        if isinstance(
+                            sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+                        ):
+                            continue
+                        if isinstance(sub, ast.Name):
+                            if isinstance(sub.ctx, ast.Store) and not sub.id.startswith("_"):
+                                assigned_lines.setdefault(sub.id, sub.lineno)
+                            elif isinstance(sub.ctx, (ast.Load, ast.Del)):
+                                loaded_names.add(sub.id)
+                        for block_attr in ("body", "orelse", "finalbody"):
+                            block = getattr(sub, block_attr, None)
+                            if isinstance(block, list) and len(block) >= 2:
+                                for pos, stmt in enumerate(block[:-1]):
+                                    if isinstance(stmt, (ast.Return, ast.Raise)):
+                                        nxt = block[pos + 1]
+                                        term = (
+                                            "return"
+                                            if isinstance(stmt, ast.Return)
+                                            else "raise"
+                                        )
+                                        warnings.append(
+                                            f"Line {nxt.lineno}: unreachable code after {term}."
+                                        )
+                                        break
+                        scope_stack.extend(ast.iter_child_nodes(sub))
+                    for pos, stmt in enumerate(node.body[:-1]):
+                        if isinstance(stmt, (ast.Return, ast.Raise)):
+                            nxt = node.body[pos + 1]
+                            warnings.append(
+                                f"Line {nxt.lineno}: unreachable code after "
+                                f"{'return' if isinstance(stmt, ast.Return) else 'raise'}."
+                            )
+                            break
+                    for var_name, v_line in assigned_lines.items():
+                        if var_name not in loaded_names:
+                            warnings.append(
+                                f"Line {v_line}: local variable '{_sanitize_text(var_name, 40)}' "
+                                "is assigned but never read."
+                            )
+                elif isinstance(node, ast.ClassDef):
+                    symbols.append(_sanitize_text(node.name, 80))
+                elif isinstance(node, ast.ExceptHandler) and node.type is None:
+                    warnings.append(
+                        f"Line {node.lineno}: bare 'except:' catches BaseException/"
+                        "KeyboardInterrupt; catch a specific Exception subclass."
+                    )
+                elif isinstance(node, ast.Compare):
+                    for op, comp in zip(node.ops, node.comparators, strict=False):
+                        if (
+                            isinstance(op, (ast.Eq, ast.NotEq))
+                            and isinstance(comp, ast.Constant)
+                            and comp.value in (None, True, False)
+                        ):
+                            warnings.append(
+                                f"Line {node.lineno}: use 'is'/'is not' when comparing to "
+                                f"{comp.value!r}."
+                            )
+                elif (
+                    isinstance(node, ast.Assert)
+                    and isinstance(node.test, ast.Tuple)
+                    and node.test.elts
+                ):
+                    warnings.append(
+                        f"Line {node.lineno}: 'assert (...)' asserts a non-empty tuple, "
+                        "which is always True."
+                    )
+                elif (
+                    isinstance(node, ast.BinOp)
+                    and isinstance(node.op, (ast.Div, ast.FloorDiv, ast.Mod))
+                    and isinstance(node.right, ast.Constant)
+                    and isinstance(node.right.value, (int, float))
+                    and node.right.value == 0
+                ):
+                    warnings.append(
+                        f"Line {node.lineno}: division or modulo by literal zero raises "
+                        "ZeroDivisionError."
+                    )
                 elif isinstance(node, ast.Call):
                     if isinstance(node.func, ast.Name) and node.func.id in {"eval", "exec"}:
                         warnings.append(
                             f"Line {node.lineno}: avoid dynamic '{node.func.id}()' execution."
+                        )
+                    elif (
+                        isinstance(node.func, ast.Name)
+                        and node.func.id == "open"
+                        and id(node) not in with_open_ids
+                    ):
+                        warnings.append(
+                            f"Line {node.lineno}: 'open()' used without a 'with' context manager."
                         )
                     elif isinstance(node.func, ast.Attribute) and node.func.attr == "system":
                         warnings.append(
@@ -172,10 +282,12 @@ def analyze_code_snippet(*, language: str, code: str) -> dict[str, Any]:
                         warnings.append(
                             f"Line {node.lineno}: verify untrusted deserialization safety."
                         )
-        except SyntaxError as exc:
+        except (SyntaxError, RecursionError, ValueError) as exc:
             syntax_valid = False
+            detail = getattr(exc, "msg", None) or str(exc) or type(exc).__name__
+            lineno = getattr(exc, "lineno", None) or 1
             warnings.append(
-                f"Syntax error at line {exc.lineno or 1}: {_sanitize_text(str(exc.msg), 120)}"
+                f"Syntax error at line {lineno}: {_sanitize_text(str(detail), 120)}"
             )
     elif language == "json":
         try:
@@ -229,7 +341,8 @@ def analyze_document_text(*, title: str, content: str) -> dict[str, Any]:
     headings = [
         _sanitize_text(line.lstrip("# ").strip(), 120) for line in lines if line.startswith("#")
     ][:15]
-    highlights: list[str] = []
+    numeric_highlights = compute_tabular_highlights(lines)
+    highlights: list[str] = list(numeric_highlights)
     for line in lines:
         if line.startswith("#"):
             continue
@@ -243,7 +356,7 @@ def analyze_document_text(*, title: str, content: str) -> dict[str, Any]:
         "word_count": len(words),
         "line_count": len(content.splitlines()),
         "headings": headings,
-        "highlights": highlights,
+        "highlights": highlights[:8],
     }
 
 

@@ -67,7 +67,7 @@ pytestmark = pytest.mark.integration
 
 _PREVIOUS_REVISION = "c9d0e1f2a3b4"
 _CURRENT_KNOWLEDGE_REVISION = "d0e1f2a3b4c5"
-_CURRENT_HEAD_REVISION = "e1f2a3b4c5d6"
+_CURRENT_HEAD_REVISION = "f2a3b4c5d6e7"
 
 
 def test_knowledge_schema_constraints_and_jsonb_on_live_postgres(

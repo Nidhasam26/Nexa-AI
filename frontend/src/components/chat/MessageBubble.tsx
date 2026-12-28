@@ -2,8 +2,9 @@
 
 import dynamic from "next/dynamic";
 import { Fragment, useState } from "react";
-import { NexaMascot } from "@/components/brand/NexaMascot";
+import { type MascotMood, NexaMascot } from "@/components/brand/NexaMascot";
 import {
+  extractAutonomousAcquisition,
   extractIntentRoute,
   extractKnowledgeGrounding,
   extractMemoryProposal,
@@ -15,7 +16,13 @@ import {
   parseActivatedRuleRef,
   summarizeKnowledgeClassification,
 } from "@/lib/groundingMetadata";
+import {
+  cancelAutonomousProposal,
+  resolveAutonomousProposal,
+  retryAutonomousProposal,
+} from "@/lib/knowledgeApi";
 import { createMemory } from "@/lib/memoryApi";
+import type { ProposalResolutionAction } from "@/types/knowledge";
 import {
   parseInlineMarkdown,
   parseMarkdownBlocks,
@@ -332,6 +339,10 @@ export function MessageBubble({
   const [memoryApproveState, setMemoryApproveState] = useState<
     "idle" | "saving" | "saved" | "dismissed" | "error"
   >("idle");
+  const [acqBusy, setAcqBusy] = useState(false);
+  const [acqStageOverride, setAcqStageOverride] = useState<string | null>(null);
+  const [acqActionNote, setAcqActionNote] = useState<string | null>(null);
+  const [acqError, setAcqError] = useState<string | null>(null);
 
   const handleCopyMessage = async () => {
     if (typeof navigator === "undefined" || !navigator.clipboard) {
@@ -380,8 +391,64 @@ export function MessageBubble({
   const intentRoute = extractIntentRoute(message);
   const memoryUsage = extractMemoryUsage(message);
   const memoryProposal = extractMemoryProposal(message);
+  const autonomousAcq = extractAutonomousAcquisition(message);
   const researchSummary = extractResearchSummary(message);
   const verificationSummary = extractVerificationSummary(message);
+
+  const handleResolveAutonomous = async (action: ProposalResolutionAction) => {
+    if (!autonomousAcq?.proposalId || acqBusy) return;
+    setAcqBusy(true);
+    setAcqError(null);
+    try {
+      const updated = await resolveAutonomousProposal(autonomousAcq.proposalId, {
+        action,
+      });
+      setAcqStageOverride(updated.lifecycle_stage);
+      const labelMap: Record<ProposalResolutionAction, string> = {
+        confirm_all: "Confirmed as user-provided knowledge.",
+        verify_all: "Verified and activated in Knowledge Base.",
+        reject: "Rejected and rolled back candidate knowledge.",
+        keep_existing: "Kept existing knowledge unchanged.",
+        replace_existing: "Updated Knowledge Base with new policy/facts.",
+        keep_both_disputed: "Preserved both entries marked as Conflicting.",
+      };
+      setAcqActionNote(labelMap[action]);
+    } catch {
+      setAcqError("Unable to apply knowledge resolution; refresh and retry.");
+    } finally {
+      setAcqBusy(false);
+    }
+  };
+
+  const handleCancelAutonomous = async () => {
+    if (!autonomousAcq?.proposalId || acqBusy) return;
+    setAcqBusy(true);
+    setAcqError(null);
+    try {
+      const updated = await cancelAutonomousProposal(autonomousAcq.proposalId);
+      setAcqStageOverride(updated.lifecycle_stage);
+      setAcqActionNote("Acquisition cancelled.");
+    } catch {
+      setAcqError("Unable to cancel proposal.");
+    } finally {
+      setAcqBusy(false);
+    }
+  };
+
+  const handleRetryAutonomous = async () => {
+    if (!autonomousAcq?.proposalId || acqBusy) return;
+    setAcqBusy(true);
+    setAcqError(null);
+    try {
+      const updated = await retryAutonomousProposal(autonomousAcq.proposalId);
+      setAcqStageOverride(updated.lifecycle_stage);
+      setAcqActionNote("Re-processed document cleanly.");
+    } catch {
+      setAcqError("Unable to retry extraction.");
+    } finally {
+      setAcqBusy(false);
+    }
+  };
 
   const handleApproveMemoryProposal = async () => {
     if (!memoryProposal || memoryApproveState === "saving") return;
@@ -584,6 +651,254 @@ export function MessageBubble({
             )}
           </div>
         )}
+        {autonomousAcq && (() => {
+          const effectiveStage = acqStageOverride ?? autonomousAcq.lifecycleStage;
+          const isConflict = effectiveStage === "conflict_detected" || autonomousAcq.counts.conflicts > 0;
+          const isAwaiting = effectiveStage === "awaiting_confirmation";
+          const isRejected = effectiveStage === "rejected" || effectiveStage === "cancelled";
+          const isPersisted = effectiveStage === "persisted" || effectiveStage === "partially_persisted";
+          const borderTone = isConflict
+            ? "border-amber-400/35 bg-amber-950/20"
+            : isAwaiting
+              ? "border-cyan-400/35 bg-cyan-950/20"
+              : isRejected
+                ? "border-rose-400/30 bg-rose-950/15"
+                : "border-emerald-400/25 bg-emerald-950/15";
+          return (
+            <div
+              data-testid="message-autonomous-acquisition"
+              data-lifecycle-stage={effectiveStage}
+              className={`mt-2.5 rounded-xl border px-3.5 py-2.5 text-xs text-slate-200 ${borderTone}`}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="font-semibold text-white">
+                    Knowledge Acquisition · {autonomousAcq.title}
+                  </span>
+                  <span className="rounded border border-slate-500/40 bg-slate-900/70 px-1.5 py-0.5 font-mono text-[10px] uppercase text-slate-300">
+                    {autonomousAcq.originalFormat}
+                  </span>
+                  <span
+                    data-testid="autonomous-lifecycle-badge"
+                    className={`rounded border px-1.5 py-0.5 font-mono text-[10px] ${
+                      isConflict
+                        ? "border-amber-400/40 bg-amber-500/15 text-amber-200"
+                        : isAwaiting
+                          ? "border-cyan-400/40 bg-cyan-500/15 text-cyan-200"
+                          : isRejected
+                            ? "border-rose-400/35 bg-rose-500/15 text-rose-200"
+                            : "border-emerald-400/35 bg-emerald-500/15 text-emerald-200"
+                    }`}
+                  >
+                    {effectiveStage.replace(/_/g, " ")}
+                  </span>
+                  {autonomousAcq.deduplicated && (
+                    <span className="rounded border border-slate-500/35 bg-slate-800/80 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
+                      duplicate prevented
+                    </span>
+                  )}
+                </div>
+                <div className="flex flex-wrap items-center gap-2 font-mono text-[10px] text-slate-300">
+                  {autonomousAcq.counts.factsExtracted > 0 && (
+                    <span>{autonomousAcq.counts.factsExtracted} fact(s)</span>
+                  )}
+                  {autonomousAcq.counts.rulesIdentified > 0 && (
+                    <span>{autonomousAcq.counts.rulesIdentified} rule(s)</span>
+                  )}
+                  {autonomousAcq.counts.segments > 0 && (
+                    <span>{autonomousAcq.counts.segments} segment(s)</span>
+                  )}
+                  {autonomousAcq.counts.conflicts > 0 && (
+                    <span className="text-amber-300">
+                      {autonomousAcq.counts.conflicts} conflict(s)
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              {autonomousAcq.summaryText && (
+                <p className="mt-1.5 text-[12px] text-slate-300">
+                  {autonomousAcq.summaryText}
+                </p>
+              )}
+
+              {autonomousAcq.injectionWarnings.length > 0 && (
+                <p
+                  data-testid="autonomous-injection-warning"
+                  className="mt-1.5 rounded border border-amber-400/35 bg-amber-500/10 px-2 py-1 text-[11px] text-amber-200"
+                >
+                  Security notice: {autonomousAcq.injectionWarnings[0]}
+                </p>
+              )}
+
+              {autonomousAcq.factSummaries.length > 0 && (
+                <ul className="mt-2 space-y-1 text-[11px] text-slate-300">
+                  {autonomousAcq.factSummaries.map((item, i) => (
+                    <li key={i} className="font-mono text-cyan-100/90">
+                      • {item}
+                    </li>
+                  ))}
+                </ul>
+              )}
+
+              {autonomousAcq.ruleSummaries.length > 0 && (
+                <ul className="mt-1.5 space-y-1 text-[11px] text-teal-200/90">
+                  {autonomousAcq.ruleSummaries.map((item, i) => (
+                    <li key={i} className="font-mono">
+                      • Rule: {item}
+                    </li>
+                  ))}
+                </ul>
+              )}
+
+              {autonomousAcq.conflictSummaries.length > 0 && (
+                <div
+                  data-testid="autonomous-conflict-list"
+                  className="mt-2 space-y-1 rounded border border-amber-400/30 bg-amber-500/10 p-2 text-[11px] text-amber-100"
+                >
+                  {autonomousAcq.conflictSummaries.map((c, i) => (
+                    <p key={i}>Conflict: {c}</p>
+                  ))}
+                </div>
+              )}
+
+              {autonomousAcq.ambiguityMessages.length > 0 && (
+                <div className="mt-2 space-y-1 rounded border border-cyan-400/25 bg-cyan-500/10 p-2 text-[11px] text-cyan-100">
+                  {autonomousAcq.ambiguityMessages.map((a, i) => (
+                    <p key={i}>Clarification needed: {a}</p>
+                  ))}
+                </div>
+              )}
+
+              {autonomousAcq.archivedRules.length > 0 && (
+                <p className="mt-1.5 font-mono text-[11px] text-slate-300">
+                  Archived rules:{" "}
+                  {autonomousAcq.archivedRules.map((r) => r.name).join(", ")}
+                </p>
+              )}
+
+              {autonomousAcq.archivedFacts && autonomousAcq.archivedFacts.length > 0 && (
+                <p className="mt-1.5 font-mono text-[11px] text-slate-300">
+                  Archived facts: {autonomousAcq.archivedFacts.join(", ")}
+                </p>
+              )}
+
+              {acqActionNote && (
+                <p
+                  data-testid="autonomous-resolution-note"
+                  className="mt-2 text-[11px] font-medium text-emerald-300"
+                >
+                  {acqActionNote}
+                </p>
+              )}
+              {acqError && (
+                <p className="mt-2 text-[11px] text-rose-300">{acqError}</p>
+              )}
+
+              {autonomousAcq.proposalId && !acqActionNote && (
+                <div className="mt-2.5 flex flex-wrap items-center gap-2">
+                  {effectiveStage === "conflict_detected" && (
+                    <>
+                      <button
+                        type="button"
+                        disabled={acqBusy}
+                        data-testid="autonomous-keep-existing-btn"
+                        onClick={() => void handleResolveAutonomous("keep_existing")}
+                        className="rounded border border-slate-500/50 bg-slate-900/70 px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:border-slate-300 disabled:opacity-50"
+                      >
+                        Keep Existing
+                      </button>
+                      <button
+                        type="button"
+                        disabled={acqBusy}
+                        data-testid="autonomous-replace-existing-btn"
+                        onClick={() => void handleResolveAutonomous("replace_existing")}
+                        className="rounded border border-amber-400/45 bg-amber-500/20 px-2.5 py-1 text-[11px] font-semibold text-amber-100 hover:bg-amber-500/30 disabled:opacity-50"
+                      >
+                        Replace Existing
+                      </button>
+                      <button
+                        type="button"
+                        disabled={acqBusy}
+                        data-testid="autonomous-keep-disputed-btn"
+                        onClick={() => void handleResolveAutonomous("keep_both_disputed")}
+                        className="rounded border border-cyan-400/35 bg-cyan-500/15 px-2.5 py-1 text-[11px] text-cyan-100 hover:bg-cyan-500/25 disabled:opacity-50"
+                      >
+                        Keep Both Disputed
+                      </button>
+                    </>
+                  )}
+                  {effectiveStage === "awaiting_confirmation" && (
+                    <>
+                      <button
+                        type="button"
+                        disabled={acqBusy}
+                        data-testid="autonomous-confirm-btn"
+                        onClick={() => void handleResolveAutonomous("confirm_all")}
+                        className="rounded border border-cyan-400/45 bg-cyan-500/20 px-2.5 py-1 text-[11px] font-semibold text-cyan-100 hover:bg-cyan-500/30 disabled:opacity-50"
+                      >
+                        Confirm &amp; Save
+                      </button>
+                      <button
+                        type="button"
+                        disabled={acqBusy}
+                        data-testid="autonomous-verify-btn"
+                        onClick={() => void handleResolveAutonomous("verify_all")}
+                        className="rounded border border-emerald-400/45 bg-emerald-500/20 px-2.5 py-1 text-[11px] font-semibold text-emerald-100 hover:bg-emerald-500/30 disabled:opacity-50"
+                      >
+                        Verify &amp; Activate
+                      </button>
+                      <button
+                        type="button"
+                        disabled={acqBusy}
+                        data-testid="autonomous-cancel-btn"
+                        onClick={() => void handleCancelAutonomous()}
+                        className="rounded border border-slate-600 px-2.5 py-1 text-[11px] text-slate-300 hover:text-white disabled:opacity-50"
+                      >
+                        Cancel
+                      </button>
+                    </>
+                  )}
+                  {isPersisted &&
+                    (autonomousAcq.counts.factsPersisted > 0 ||
+                      autonomousAcq.counts.rulesActivated > 0) && (
+                      <>
+                        <button
+                          type="button"
+                          disabled={acqBusy}
+                          data-testid="autonomous-verify-btn"
+                          onClick={() => void handleResolveAutonomous("verify_all")}
+                          className="rounded border border-emerald-400/35 bg-emerald-500/15 px-2.5 py-1 text-[11px] font-medium text-emerald-200 hover:bg-emerald-500/25 disabled:opacity-50"
+                        >
+                          Mark Verified
+                        </button>
+                        <button
+                          type="button"
+                          disabled={acqBusy}
+                          data-testid="autonomous-reject-btn"
+                          onClick={() => void handleResolveAutonomous("reject")}
+                          className="rounded border border-rose-400/35 bg-rose-500/10 px-2.5 py-1 text-[11px] text-rose-200 hover:bg-rose-500/20 disabled:opacity-50"
+                        >
+                          Reject
+                        </button>
+                      </>
+                    )}
+                  {(effectiveStage === "cancelled" || effectiveStage === "failed") && (
+                    <button
+                      type="button"
+                      disabled={acqBusy}
+                      data-testid="autonomous-retry-btn"
+                      onClick={() => void handleRetryAutonomous()}
+                      className="rounded border border-cyan-400/40 bg-cyan-500/15 px-2.5 py-1 text-[11px] font-medium text-cyan-100 hover:bg-cyan-500/25 disabled:opacity-50"
+                    >
+                      Retry Extraction
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          );
+        })()}
         {researchSummary && (
           <div
             data-testid="message-research-citations"
@@ -713,6 +1028,7 @@ interface StreamingDraftBubbleProps {
   text: string;
   stopping: boolean;
   phase?: StreamingActivityPhase;
+  mascotMood?: MascotMood;
   providerModel: ProviderModelMeta | null;
   agentName?: string | null;
   groundingEnabled?: boolean;
@@ -723,6 +1039,7 @@ export function StreamingDraftBubble({
   text,
   stopping,
   phase = "connecting",
+  mascotMood,
   providerModel,
   agentName = null,
   groundingEnabled = false,
@@ -758,6 +1075,12 @@ export function StreamingDraftBubble({
           ? "Executing server reasoning & retrieval..."
           : "Opening turn stream...";
 
+  const resolvedAvatarMood: MascotMood =
+    resolvedPhase === "stopping"
+      ? "cancelled"
+      : mascotMood ??
+        (resolvedPhase === "generating" ? "generating" : "thinking");
+
   return (
     <div
       data-testid="streaming-assistant-bubble"
@@ -768,7 +1091,7 @@ export function StreamingDraftBubble({
       <NexaMascot
         size="avatar"
         animate={true}
-        mood={resolvedPhase === "stopping" ? "error" : "submitting"}
+        mood={resolvedAvatarMood}
         className="mt-0.5 shrink-0"
       />
       <div className="min-w-0 flex-1">

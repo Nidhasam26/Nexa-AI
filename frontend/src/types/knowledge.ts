@@ -449,3 +449,134 @@ export interface ForwardChainResponse {
     steps?: TraceStepPreview[];
   };
 }
+
+export type EpistemicItemStatus =
+  | "extracted"
+  | "user_confirmed"
+  | "verified"
+  | "derived"
+  | "unverified"
+  | "conflicting"
+  | "rejected";
+
+export type AcquisitionLifecycleStage =
+  | "received"
+  | "extracting"
+  | "candidates_identified"
+  | "validated"
+  | "awaiting_confirmation"
+  | "conflict_detected"
+  | "persisted"
+  | "partially_persisted"
+  | "rejected"
+  | "cancelled"
+  | "failed";
+
+export type ProposalResolutionAction =
+  | "confirm_all"
+  | "verify_all"
+  | "reject"
+  | "keep_existing"
+  | "replace_existing"
+  | "keep_both_disputed";
+
+export interface AutonomousIngestFileRequest {
+  filename?: string | null;
+  declared_format?: string | null;
+  title?: string | null;
+  content_text?: string | null;
+  content_base64?: string | null;
+  conversation_id?: string | null;
+  compare_only?: boolean;
+  auto_persist?: boolean;
+}
+
+export interface AutonomousIngestTextRequest {
+  content: string;
+  title?: string | null;
+  conversation_id?: string | null;
+  compare_only?: boolean;
+  auto_persist?: boolean;
+}
+
+export interface ResolveAutonomousProposalRequest {
+  action: ProposalResolutionAction;
+  expected_version?: number | null;
+}
+
+export interface AutonomousCandidateFact {
+  item_id: string;
+  subject_slug: string;
+  relation_slug: string;
+  object_slug: string | null;
+  object_value: string | null;
+  object_datatype: ObjectDatatype | null;
+  confidence: number;
+  epistemic_status: EpistemicItemStatus;
+  excerpt: string;
+  locator: string;
+  needs_confirmation?: boolean;
+  ambiguity_reason?: string | null;
+}
+
+export interface AutonomousCandidateRule {
+  item_id: string;
+  slug: string;
+  name: string;
+  description: string;
+  confidence: number;
+  epistemic_status: EpistemicItemStatus;
+  source_locator: string;
+  excerpt: string;
+  needs_confirmation?: boolean;
+  ambiguity_reason?: string | null;
+}
+
+export interface AutonomousConflictItem {
+  conflict_kind: string;
+  candidate_item_id: string;
+  subject_or_rule: string;
+  relation_or_metric: string;
+  existing_value: string;
+  existing_id: string;
+  existing_scope: string;
+  existing_source_title: string | null;
+  candidate_value: string;
+  message: string;
+}
+
+export interface AutonomousProposal {
+  id: string;
+  scope: KnowledgeScope;
+  owner_id: string | null;
+  source_id: string | null;
+  conversation_id: string | null;
+  source_message_id: string | null;
+  title: string;
+  input_mode: string;
+  original_filename: string | null;
+  original_format: string;
+  content_hash: string | null;
+  raw_excerpt: string;
+  lifecycle_stage: AcquisitionLifecycleStage;
+  candidates: {
+    facts?: AutonomousCandidateFact[];
+    rules?: AutonomousCandidateRule[];
+    conflicts?: AutonomousConflictItem[];
+    ambiguities?: Array<{ code: string; message: string; excerpt?: string }>;
+    dates?: string[];
+    prompt_injection_warnings?: string[];
+    segments_created?: number;
+    structured_facts_created?: number;
+    used_llm_assist?: boolean;
+  };
+  epistemic_summary: Record<string, number>;
+  persisted_fact_ids: string[];
+  persisted_rule_ids: string[];
+  error_detail: string | null;
+  version: number;
+  deduplicated: boolean;
+  consistency_summary: Record<string, unknown>;
+  created_at: string;
+  updated_at: string;
+}

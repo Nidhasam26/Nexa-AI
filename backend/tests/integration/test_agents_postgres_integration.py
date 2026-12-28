@@ -513,7 +513,7 @@ def test_alembic_agents_migration_upgrade_downgrade_and_drift_on_postgres(
     live_postgres_settings: Settings,
 ) -> None:
     cfg = build_alembic_config()
-    assert get_migration_heads(cfg) == ("e1f2a3b4c5d6",)
+    assert get_migration_heads(cfg) == ("f2a3b4c5d6e7",)
 
     manager = create_database_manager(live_postgres_settings)
     engine = manager.get_engine()

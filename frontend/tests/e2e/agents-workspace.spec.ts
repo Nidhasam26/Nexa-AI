@@ -82,7 +82,9 @@ async function registerWorkspaceUser(
   await page.getByRole("button", { name: "Create account" }).click();
 
   await expect(
-    page.getByRole("heading", { name: "Start a conversation with Nexa-AI" })
+    page.getByRole("heading", {
+      name: "Query your knowledge base, rules, or documents.",
+    })
   ).toBeVisible({ timeout: 15_000 });
 }
 
@@ -204,7 +206,9 @@ test.describe("Unified Assistant Workspace, Isolation, Accessibility & Mobile E2
       await page.getByRole("button", { name: "Sign in" }).click();
       await expect(page).toHaveURL(/\/chat$/, { timeout: 15_000 });
       await expect(
-        page.getByRole("heading", { name: "Start a conversation with Nexa-AI" })
+        page.getByRole("heading", {
+          name: "Query your knowledge base, rules, or documents.",
+        })
       ).toBeVisible({ timeout: 15_000 });
       await expect(
         page.getByRole("complementary", { name: "Conversation history" })

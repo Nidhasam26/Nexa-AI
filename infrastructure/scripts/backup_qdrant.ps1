@@ -88,10 +88,21 @@ with httpx.Client(base_url=url, headers=headers, timeout=120.0) as client:
 
 $pyB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($pyCode))
 
+$qdrantKey = if (-not [string]::IsNullOrWhiteSpace($env:NEXA_QDRANT_API_KEY)) {
+    $env:NEXA_QDRANT_API_KEY
+} elseif (Test-Path $EnvFile) {
+    $line = Get-Content $EnvFile | Where-Object { $_ -match '^NEXA_QDRANT_API_KEY=' } | Select-Object -First 1
+    if ($line) { ($line -split '=', 2)[1].Trim() } else { "" }
+} else {
+    ""
+}
+
 $prevKey = $env:NEXA_BACKUP_ENCRYPTION_KEY
+$prevQKey = $env:NEXA_QDRANT_API_KEY
 $env:NEXA_BACKUP_ENCRYPTION_KEY = $effectiveKey
+$env:NEXA_QDRANT_API_KEY = $qdrantKey
 try {
-    $dockerArgs = @("run", "--rm", "--env-file", $EnvFile, "-v", "${resolvedBackupDir}:/bkp", "-e", "NEXA_QDRANT_URL=$QdrantUrl", "-e", "NEXA_BACKUP_ENCRYPTION_KEY")
+    $dockerArgs = @("run", "--rm", "-v", "${resolvedBackupDir}:/bkp", "-e", "NEXA_QDRANT_URL=$QdrantUrl", "-e", "NEXA_QDRANT_API_KEY", "-e", "NEXA_BACKUP_ENCRYPTION_KEY")
     if (-not [string]::IsNullOrWhiteSpace($ComposeNetwork)) {
         $dockerArgs += @("--network", $ComposeNetwork)
     }
@@ -102,6 +113,7 @@ try {
     }
 } finally {
     $env:NEXA_BACKUP_ENCRYPTION_KEY = $prevKey
+    $env:NEXA_QDRANT_API_KEY = $prevQKey
 }
 
 $cutoff = (Get-Date).AddDays(-$RetentionDays)

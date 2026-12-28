@@ -22,8 +22,8 @@ export default function AdminPage() {
           Administrative Dashboard
         </h1>
         <p className="mt-1 text-sm text-slate-300">
-          System-wide health telemetry, backing services readiness, and live
-          diagnostics for operators.
+          System-wide health telemetry, module availability, and backing
+          services readiness for operators.
         </p>
       </div>
 

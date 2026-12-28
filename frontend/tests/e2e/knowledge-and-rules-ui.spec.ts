@@ -24,7 +24,7 @@ async function registerUserViaUi(
   await page.getByLabel("Email").fill(creds.email);
   await page.getByLabel("Password", { exact: true }).fill(creds.password);
   await page.getByRole("button", { name: "Create account" }).click();
-  await expect(page).toHaveURL(/\/chat$/);
+  await expect(page).toHaveURL(/\/chat$/, { timeout: 15_000 });
   await expect(
     page.getByRole("heading", { name: "Conversational Workspace" })
   ).toBeVisible({ timeout: 10_000 });

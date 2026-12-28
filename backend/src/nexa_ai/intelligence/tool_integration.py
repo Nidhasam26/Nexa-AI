@@ -167,6 +167,45 @@ def _extract_code_snippet(user_message: str) -> tuple[str, str] | None:
     return (lang, code[:8_192]) if code else None
 
 
+_ADDITIVE_MATH_CUE_RE: Final[re.Pattern[str]] = re.compile(
+    r"\b(?:total|sum|add|plus|expenses?|spend|spent|cost|costs|budget)\b",
+    re.IGNORECASE,
+)
+_NON_ADDITIVE_MATH_CUE_RE: Final[re.Pattern[str]] = re.compile(
+    r"\b(?:difference|subtract|minus|percentage|percent|increase|decrease|growth|"
+    r"ratio|divide|average|mean|median)\b",
+    re.IGNORECASE,
+)
+_LABELED_AMOUNT_RE: Final[re.Pattern[str]] = re.compile(
+    r"\b([A-Za-z][A-Za-z0-9 _-]{1,32}?)\s*(?::|=|\bis\b)\s*\$?(\d[\d,]*(?:\.\d+)?)\b"
+)
+
+
+def _synthesize_sum_expression(user_message: str) -> str | None:
+    """Extract numeric expense/item amounts into a bounded addition expression when additive."""
+    if not _ADDITIVE_MATH_CUE_RE.search(user_message) or _NON_ADDITIVE_MATH_CUE_RE.search(
+        user_message
+    ):
+        return None
+    nums: list[str] = []
+    running_len = 0
+    for match in _LABELED_AMOUNT_RE.finditer(user_message):
+        label = match.group(1).strip().lower()
+        if label in {"step", "phase", "line", "row", "top", "last", "next", "year"}:
+            continue
+        cleaned = match.group(2).replace(",", "")
+        extra_len = len(cleaned) + (3 if nums else 0)
+        if running_len + extra_len > 256:
+            break
+        nums.append(cleaned)
+        running_len += extra_len
+        if len(nums) >= 12:
+            break
+    if len(nums) >= 2:
+        return " + ".join(nums)
+    return None
+
+
 def _build_planned_calls(
     policy: AgentToolPolicy,
     *,
@@ -179,14 +218,23 @@ def _build_planned_calls(
     if not policy.auto_knowledge_tools:
         return ()
 
+    terms = extract_perception_terms(
+        user_message,
+        recent_user_messages=recent_user_messages,
+    )
     calls: list[PlannedToolCall] = []
     if policy.allowed_tools is not None and "math.evaluate_expression" in policy.allowed_tools:
         math_match = _INLINE_ARITH_RE.search(user_message)
-        if math_match:
+        synth_expr = (
+            math_match.group(1).strip()[:256]
+            if math_match
+            else _synthesize_sum_expression(user_message)
+        )
+        if synth_expr:
             calls.append(
                 PlannedToolCall(
                     tool_name="math.evaluate_expression",
-                    arguments={"expression": math_match.group(1).strip()[:256]},
+                    arguments={"expression": synth_expr},
                 )
             )
     if policy.allowed_tools is not None and "code.analyze_snippet" in policy.allowed_tools:
@@ -210,10 +258,14 @@ def _build_planned_calls(
                     },
                 )
             )
-    terms = extract_perception_terms(
-        user_message,
-        recent_user_messages=recent_user_messages,
-    )
+    if policy.allowed_tools is not None and "memory.lookup" in policy.allowed_tools:
+        mem_query = " ".join(terms[:3]).strip()[:120]
+        calls.append(
+            PlannedToolCall(
+                tool_name="memory.lookup",
+                arguments={"query": mem_query, "limit": 10},
+            )
+        )
     search_query = terms[0] if terms else user_message.strip()[:80]
     allow_search = (
         policy.allowed_tools is None or "knowledge.search_entities" in policy.allowed_tools

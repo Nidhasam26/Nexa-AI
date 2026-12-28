@@ -448,7 +448,7 @@ export function RulesWorkspace() {
         setStatusBanner(
           `Created declarative rule "${created.name}" (${created.slug}).`
         );
-        await loadRules(false, 0);
+        await Promise.all([loadRules(false, 0), loadSourcesForSelect()]);
       } else if (formMode === "edit" && editingRule) {
         const updated = await updateKnowledgeRule(editingRule.id, {
           expected_version: editingRule.version,
@@ -466,7 +466,7 @@ export function RulesWorkspace() {
         setStatusBanner(
           `Updated rule "${updated.name}" to v${updated.version}.`
         );
-        await loadRules(false, 0);
+        await Promise.all([loadRules(false, 0), loadSourcesForSelect()]);
       }
     } catch (error) {
       if (error instanceof ApiHttpError && error.status === 409) {
@@ -556,7 +556,7 @@ export function RulesWorkspace() {
   const entityMap = useMemo(() => {
     const map = new Map<string, KnowledgeEntity>();
     for (const ent of catalogEntities) {
-      map.set(ent.id, ent);
+      map.set(ent.id.toLowerCase(), ent);
     }
     return map;
   }, [catalogEntities]);
@@ -564,18 +564,18 @@ export function RulesWorkspace() {
   const relationMap = useMemo(() => {
     const map = new Map<string, KnowledgeRelation>();
     for (const rel of catalogRelations) {
-      map.set(rel.id, rel);
+      map.set(rel.id.toLowerCase(), rel);
     }
     return map;
   }, [catalogRelations]);
 
   const formatEntityLabel = (entityId: string): string => {
-    const ent = entityMap.get(entityId);
+    const ent = entityMap.get(entityId.toLowerCase());
     return ent ? `${ent.name} (${ent.slug})` : entityId.slice(0, 8);
   };
 
   const formatRelationSlug = (relationId: string): string => {
-    const rel = relationMap.get(relationId);
+    const rel = relationMap.get(relationId.toLowerCase());
     return rel ? rel.slug : relationId.slice(0, 8);
   };
 
@@ -604,10 +604,13 @@ export function RulesWorkspace() {
     setPreviewRunning(true);
     setErrorBanner(null);
     try {
-      const res = await runForwardReasoning({
-        include_system: true,
-        persist_derived: false,
-      });
+      const [res] = await Promise.all([
+        runForwardReasoning({
+          include_system: true,
+          persist_derived: false,
+        }),
+        loadSourcesForSelect(),
+      ]);
       if (epoch === loadEpochRef.current) {
         setPreviewResult(res);
       }

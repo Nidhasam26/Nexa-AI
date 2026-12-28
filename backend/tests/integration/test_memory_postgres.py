@@ -26,7 +26,7 @@ def test_memory_postgres_migration_and_partial_unique_index(
     cfg = build_alembic_config(
         database_url=live_postgres_settings.database_url.get_secret_value(),
     )
-    assert get_migration_heads(cfg) == ("e1f2a3b4c5d6",)
+    assert get_migration_heads(cfg) == ("f2a3b4c5d6e7",)
     command.upgrade(cfg, "head")
 
     mgr = create_database_manager(live_postgres_settings)

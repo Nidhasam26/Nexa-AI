@@ -702,6 +702,24 @@ describe("Knowledge grounding metadata extraction & formatting", () => {
     assert.equal(route.tools_enabled, true);
     assert.equal(formatFriendlyIntentLabel(route.intent), "Rule Reasoning");
     assert.equal(formatFriendlyIntentLabel("general_chat"), "Direct Conversation");
+    assert.equal(
+      formatFriendlyIntentLabel("knowledge_acquisition"),
+      "Knowledge Acquisition"
+    );
+
+    const acqRoute = extractIntentRoute(
+      makeAssistantMessage({
+        intent_route: {
+          intent: "knowledge_acquisition",
+          confidence: "high",
+          knowledge_enabled: false,
+          reasoning_enabled: false,
+          tools_enabled: false,
+        },
+      })
+    );
+    assert.ok(acqRoute);
+    assert.equal(acqRoute.intent, "knowledge_acquisition");
 
     assert.equal(
       extractIntentRoute(makeAssistantMessage({ intent_route: { intent: "invalid_kind" } })),

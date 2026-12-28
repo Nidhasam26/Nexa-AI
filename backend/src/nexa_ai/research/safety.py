@@ -9,7 +9,7 @@ import socket
 from collections.abc import Callable, Sequence
 from html.parser import HTMLParser
 from typing import Final
-from urllib.parse import urlparse
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunsplit
 
 from nexa_ai.core.exceptions import ValidationError
 from nexa_ai.core.text import sanitize_prompt_text as _sanitize_text
@@ -19,7 +19,7 @@ MAX_REDIRECTS: Final[int] = 2
 MAX_FETCH_BYTES: Final[int] = 512 * 1024
 
 _URL_IN_TEXT_RE: Final[re.Pattern[str]] = re.compile(
-    r"https?://[^\s<>\"'\]\)]+",
+    r"https?://[^\s<>\"'\]`]+",
     re.IGNORECASE,
 )
 
@@ -72,14 +72,46 @@ def default_dns_resolver(hostname: str) -> tuple[str, ...]:
     return tuple(ips)
 
 
+def _looks_like_obfuscated_ipv4(host: str) -> bool:
+    """Reject non-canonical IPv4 forms (short 127.1, integer 2130706433, octal/hex)."""
+    parts = host.split(".")
+    if len(parts) > 4 or not parts:
+        return False
+    return all(
+        bool(part)
+        and (
+            part.isdigit()
+            or part.lower().startswith(("0x", "0o", "0b"))
+        )
+        for part in parts
+    )
+
+
+def _extract_embedded_ipv4(addr: ipaddress.IPv6Address) -> tuple[ipaddress.IPv4Address, ...]:
+    """Return any embedded IPv4 addresses (mapped, 6to4, Teredo, or NAT64)."""
+    embedded: list[ipaddress.IPv4Address] = []
+    if addr.ipv4_mapped is not None:
+        embedded.append(addr.ipv4_mapped)
+    if addr.sixtofour is not None:
+        embedded.append(addr.sixtofour)
+    if addr.teredo is not None:
+        embedded.extend(addr.teredo)
+    nat64_well_known = ipaddress.IPv6Network("64:ff9b::/96")
+    nat64_local = ipaddress.IPv6Network("64:ff9b:1::/48")
+    if addr in nat64_well_known or addr in nat64_local:
+        embedded.append(ipaddress.IPv4Address(int(addr) & 0xFFFFFFFF))
+    return tuple(embedded)
+
+
 def _is_forbidden_ip(ip_str: str) -> bool:
     try:
         addr = ipaddress.ip_address(ip_str)
     except ValueError:
         return True
-    mapped = getattr(addr, "ipv4_mapped", None)
-    if mapped is not None and _is_forbidden_ip(str(mapped)):
-        return True
+    if isinstance(addr, ipaddress.IPv6Address):
+        for embedded_v4 in _extract_embedded_ipv4(addr):
+            if _is_forbidden_ip(str(embedded_v4)):
+                return True
     return bool(
         addr.is_private
         or addr.is_loopback
@@ -126,21 +158,37 @@ def resolve_and_validate_public_url(
             error_code="invalid_research_url",
         )
     host = (parsed.hostname or "").strip().lower().rstrip(".")
-    if not host or host in {"localhost", "metadata.google.internal"} or host.endswith(".local"):
+    if (
+        not host
+        or host in {"localhost", "metadata.google.internal"}
+        or host.endswith((".local", ".localhost"))
+    ):
         raise ValidationError(
             "Target hostname is restricted and cannot be fetched.",
             error_code="ssrf_blocked",
         )
-    if parsed.port is not None and parsed.port not in {80, 443}:
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValidationError(
+            "Research URL contains an invalid port.",
+            error_code="invalid_research_url",
+        ) from exc
+    if port is not None and port not in {80, 443}:
         raise ValidationError(
             "Only standard HTTP/HTTPS ports (80/443) are allowed.",
             error_code="ssrf_blocked",
         )
 
-    # Check literal IPs directly before DNS resolution.
+    # Check literal IPs (and obfuscated non-canonical IPv4 forms) before DNS resolution.
     try:
         ipaddress.ip_address(host)
     except ValueError:
+        if _looks_like_obfuscated_ipv4(host):
+            raise ValidationError(
+                "Non-canonical numeric IPv4 hostnames are forbidden.",
+                error_code="ssrf_blocked",
+            ) from None
         if not allow_dns:
             return candidate, ()
         try:
@@ -212,13 +260,53 @@ def extract_urls_from_text(text: str, *, max_urls: int = 3) -> tuple[str, ...]:
     found: list[str] = []
     seen: set[str] = set()
     for match in _URL_IN_TEXT_RE.findall(text):
-        cleaned = match.rstrip(".,;:!?\"')")
-        if cleaned not in seen:
+        cleaned = match.rstrip(".,;:!?\"'")
+        while cleaned.endswith(")") and cleaned.count(")") > cleaned.count("("):
+            cleaned = cleaned[:-1].rstrip(".,;:!?\"'")
+        cleaned = cleaned.rstrip(".,;:!?\"'")
+        if cleaned and cleaned not in seen:
             seen.add(cleaned)
             found.append(cleaned)
             if len(found) >= max_urls:
                 break
     return tuple(found)
+
+
+_TRACKING_QUERY_PARAMS: Final[frozenset[str]] = frozenset(
+    {
+        "utm_source",
+        "utm_medium",
+        "utm_campaign",
+        "utm_term",
+        "utm_content",
+        "fbclid",
+        "gclid",
+        "mc_cid",
+        "mc_eid",
+    }
+)
+
+
+def canonicalize_research_url(raw_url: str) -> str:
+    """Normalize HTTP/HTTPS URL for duplicate detection (strip tracking params/fragment)."""
+    parsed = urlparse(raw_url.strip())
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    try:
+        parsed_port = parsed.port
+    except ValueError:
+        parsed_port = None
+    port_part = f":{parsed_port}" if parsed_port not in {None, 80, 443} else ""
+    netloc = f"{host}{port_part}"
+    path = parsed.path or "/"
+    if len(path) > 1:
+        path = path.rstrip("/")
+    kept_query = [
+        (k, v)
+        for k, v in parse_qsl(parsed.query, keep_blank_values=False)
+        if k.lower() not in _TRACKING_QUERY_PARAMS
+    ]
+    return urlunsplit((scheme, netloc, path, urlencode(kept_query), ""))
 
 
 def extract_clean_text_from_html(
@@ -229,22 +317,31 @@ def extract_clean_text_from_html(
     max_excerpt_chars: int = 800,
 ) -> tuple[str | None, str]:
     """Convert raw HTML/text payloads into sanitized title + bounded plain text."""
+    bounded_body = body[:MAX_FETCH_BYTES]
     ctype = (content_type or "").lower()
-    if "html" in ctype or "<html" in body[:512].lower():
-        parser = _SafeHtmlTextExtractor()
-        parser.feed(body)
-        parser.close()
-        raw_title = " ".join(parser.title_parts)
-        raw_text = " ".join(parser.text_parts)
-        clean_title = (
-            _sanitize_text(raw_title, max_chars=max_title_chars)
-            if raw_title.strip()
-            else None
-        )
-        clean_excerpt = _sanitize_text(raw_text, max_chars=max_excerpt_chars)
-        return (clean_title or None), clean_excerpt
+    head_sample = bounded_body[:2048].lower()
+    looks_like_html = "html" in ctype or any(
+        tag in head_sample
+        for tag in ("<!doctype", "<html", "<head", "<body", "<script", "<div", "<p>")
+    )
+    if looks_like_html:
+        try:
+            parser = _SafeHtmlTextExtractor()
+            parser.feed(bounded_body)
+            parser.close()
+            raw_title = " ".join(parser.title_parts)
+            raw_text = " ".join(parser.text_parts)
+            clean_title = (
+                _sanitize_text(raw_title, max_chars=max_title_chars)
+                if raw_title.strip()
+                else None
+            )
+            clean_excerpt = _sanitize_text(raw_text, max_chars=max_excerpt_chars)
+            return (clean_title or None), clean_excerpt
+        except Exception:
+            pass
 
-    clean_excerpt = _sanitize_text(body, max_chars=max_excerpt_chars)
+    clean_excerpt = _sanitize_text(bounded_body, max_chars=max_excerpt_chars)
     return None, clean_excerpt
 
 
@@ -254,6 +351,7 @@ __all__ = [
     "MAX_URL_LENGTH",
     "DnsResolver",
     "async_resolve_and_validate_public_url",
+    "canonicalize_research_url",
     "default_dns_resolver",
     "extract_clean_text_from_html",
     "extract_urls_from_text",

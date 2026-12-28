@@ -64,6 +64,10 @@ AuditAction = Literal[
     "knowledge.rule_archived",
     "knowledge.rule_deleted",
     "knowledge.reasoning_persisted",
+    "knowledge.autonomous_ingested",
+    "knowledge.autonomous_confirmed",
+    "knowledge.autonomous_rejected",
+    "knowledge.autonomous_conflict_resolved",
     "admin.knowledge_entity_created",
     "admin.knowledge_entity_updated",
     "admin.knowledge_entity_deleted",
@@ -164,6 +168,8 @@ ALLOWED_AUDIT_METADATA_KEYS: frozenset[str] = frozenset(
         "conflicts_detected",
         "termination_reason",
         "conflict_policy",
+        "proposal_id",
+        "rules_created",
     }
 )
 

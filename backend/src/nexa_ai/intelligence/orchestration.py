@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import re
 import threading
 import time
 import uuid
@@ -26,6 +27,7 @@ from nexa_ai.communication.models import Conversation, Message
 from nexa_ai.communication.services import (
     MAX_MESSAGE_CONTENT_LENGTH,
     MAX_METADATA_BYTES,
+    MAX_METADATA_KEYS,
     ConversationService,
     validate_message_content,
     validate_metadata,
@@ -54,8 +56,14 @@ from nexa_ai.inference import (
     StreamingInferenceProvider,
     TokenUsage,
 )
+from nexa_ai.intelligence.autonomous_turn import (
+    AutonomousTurnOutcome,
+    apply_autonomous_outcome_to_generation_config,
+    execute_autonomous_chat_step,
+)
 from nexa_ai.intelligence.cognitive import (
     CognitiveExecutionPlan,
+    analyze_turn_cognition,
     apply_cognitive_plan_to_generation_config,
     build_execution_plan,
 )
@@ -76,6 +84,7 @@ from nexa_ai.intelligence.tool_integration import (
     execute_controlled_turn_tools,
     resolve_agent_tool_policy,
 )
+from nexa_ai.knowledge import AutonomousKnowledgeService
 from nexa_ai.memory import (
     MemoryProposal,
     MemoryRetrievalResult,
@@ -540,6 +549,7 @@ class PreparedStreamTurn:
     short_term_continuity: str | None = None
     recent_user_messages: tuple[str, ...] = ()
     priority_source_ids: tuple[uuid.UUID, ...] = ()
+    priority_proposal_ids: tuple[uuid.UUID, ...] = ()
     _released: bool = False
 
     def release(self) -> None:
@@ -625,6 +635,7 @@ class TurnOrchestrator:
         default_system_prompt: str | None = None,
         agent_policy_resolver: AgentPolicyResolver | None = None,
         grounding_service: KnowledgeGroundingService | None = None,
+        autonomous_knowledge_service: AutonomousKnowledgeService | None = None,
         tool_execution_engine: ToolExecutionEngine | None = None,
         memory_service: MemoryService | None = None,
         research_service: ResearchIntelligenceService | None = None,
@@ -683,6 +694,7 @@ class TurnOrchestrator:
         )
         self._on_turn_outcome = on_turn_outcome
         self._grounding_service = grounding_service
+        self._autonomous_knowledge_service = autonomous_knowledge_service
         self._tool_execution_engine = tool_execution_engine
         self._memory_service = memory_service
         self._research_service = research_service
@@ -831,6 +843,7 @@ class TurnOrchestrator:
         tool_summary: TurnToolExecutionSummary | None = None,
         memory_retrieval: MemoryRetrievalResult | None = None,
         memory_proposal: MemoryProposal | None = None,
+        autonomous_outcome: AutonomousTurnOutcome | None = None,
         research_result: ResearchResult | None = None,
         verification_result: TurnVerificationResult | None = None,
         synthesis_status: str = "completed",
@@ -895,6 +908,13 @@ class TurnOrchestrator:
             current_keys = TurnOrchestrator._count_metadata_keys(assistant_metadata)
             if current_keys + prop_keys <= max_keys_budget:
                 assistant_metadata["memory_proposal"] = prop_meta
+        if autonomous_outcome is not None:
+            acq_meta = autonomous_outcome.to_message_metadata()
+            if acq_meta is not None:
+                acq_keys = TurnOrchestrator._count_metadata_keys(acq_meta) + 1
+                current_keys = TurnOrchestrator._count_metadata_keys(assistant_metadata)
+                if current_keys + acq_keys <= max_keys_budget:
+                    assistant_metadata["autonomous_acquisition"] = acq_meta
         if research_result is not None:
             res_meta = research_result.to_metadata()
             if res_meta is not None:
@@ -940,14 +960,12 @@ class TurnOrchestrator:
                 ):
                     assistant_metadata["cognitive_plan"] = minimal_plan
 
-        # Final combined byte-budget defense so Transaction B never fails validate_metadata.
+        # Combined byte- and key-budget guard so Transaction B never fails validate_metadata.
         while (
             len(json.dumps(assistant_metadata, ensure_ascii=False, allow_nan=False).encode("utf-8"))
             > MAX_METADATA_BYTES
+            or TurnOrchestrator._count_metadata_keys(assistant_metadata) > MAX_METADATA_KEYS
         ):
-            if "verification" in assistant_metadata:
-                assistant_metadata.pop("verification", None)
-                continue
             if "research_citations" in assistant_metadata:
                 assistant_metadata.pop("research_citations", None)
                 continue
@@ -962,6 +980,17 @@ class TurnOrchestrator:
                 continue
             if "cognitive_plan" in assistant_metadata:
                 assistant_metadata.pop("cognitive_plan", None)
+                continue
+            if "autonomous_acquisition" in assistant_metadata:
+                acq_obj = assistant_metadata["autonomous_acquisition"]
+                if isinstance(acq_obj, dict) and any(
+                    acq_obj.get(k) for k in ("fact_summaries", "rule_summaries", "derived_previews")
+                ):
+                    acq_obj.pop("fact_summaries", None)
+                    acq_obj.pop("rule_summaries", None)
+                    acq_obj.pop("derived_previews", None)
+                    continue
+                assistant_metadata.pop("autonomous_acquisition", None)
                 continue
             if "tool_executions" in assistant_metadata:
                 records = assistant_metadata["tool_executions"]
@@ -995,6 +1024,9 @@ class TurnOrchestrator:
             if "execution_trace" in assistant_metadata:
                 assistant_metadata.pop("execution_trace", None)
                 continue
+            if "verification" in assistant_metadata:
+                assistant_metadata.pop("verification", None)
+                continue
             break
         return assistant_metadata
 
@@ -1008,20 +1040,24 @@ class TurnOrchestrator:
         memory_retrieval: MemoryRetrievalResult | None,
         short_term_continuity: str | None = None,
         research_result: ResearchResult | None = None,
+        autonomous_outcome: AutonomousTurnOutcome | None = None,
     ) -> GenerationConfig:
         """Assemble grounded knowledge, tool observations, research, memory, and plan framing."""
-        assembled = apply_cognitive_plan_to_generation_config(
-            apply_research_to_generation_config(
-                apply_tool_observations_to_generation_config(
-                    apply_grounding_to_generation_config(
-                        config,
-                        grounding_result,
+        assembled = apply_autonomous_outcome_to_generation_config(
+            apply_cognitive_plan_to_generation_config(
+                apply_research_to_generation_config(
+                    apply_tool_observations_to_generation_config(
+                        apply_grounding_to_generation_config(
+                            config,
+                            grounding_result,
+                        ),
+                        tool_summary,
                     ),
-                    tool_summary,
+                    research_result,
                 ),
-                research_result,
+                cognitive_plan,
             ),
-            cognitive_plan,
+            autonomous_outcome,
         )
         additions: list[str] = []
         if memory_retrieval is not None and memory_retrieval.context_block:
@@ -1221,26 +1257,90 @@ class TurnOrchestrator:
         """Execute bounded SSRF-safe external research when warranted and enabled."""
         if self._research_service is None:
             return None
-        urls = extract_urls_from_text(user_message_content)
+        urls = extract_urls_from_text(
+            user_message_content,
+            max_urls=self._research_service.max_sources,
+        )
         is_research_domain = bool(
             intent_route is not None
-            and intent_route.cognitive is not None
-            and intent_route.cognitive.primary_domain == "web_research"
+            and (
+                intent_route.use_web_research
+                or (
+                    intent_route.cognitive is not None
+                    and intent_route.cognitive.primary_domain == "web_research"
+                )
+            )
         )
-        if not self._research_service.is_enabled and not urls:
+        if not self._research_service.is_enabled:
+            if urls:
+                ssrf_or_disabled = await self._research_service.research_turn(
+                    user_message_content,
+                    explicit_urls=urls,
+                )
+                if ssrf_or_disabled.status == "degraded":
+                    return ssrf_or_disabled
+                return ResearchResult(
+                    enabled=True,
+                    status="degraded",
+                    query=user_message_content,
+                    error_reason="research_disabled",
+                    blocked_urls=urls,
+                    context_block=(
+                        "[External Web Research Notice — Research Disabled]\n"
+                        "Live external web fetching is disabled on this server "
+                        "(research_disabled). NEVER summarize or fabricate the contents "
+                        "of unfetched URLs. State clearly that external URL fetching is disabled."
+                    ),
+                )
+            if is_research_domain:
+                return ResearchResult(
+                    enabled=True,
+                    status="degraded",
+                    query=user_message_content,
+                    error_reason="search_provider_unconfigured",
+                    context_block=(
+                        "[External Web Research Notice — Search Provider Disabled]\n"
+                        "Live external web search is not enabled on this server "
+                        "(search_provider_unconfigured). NEVER fabricate live URLs, "
+                        "recent web articles, or real-time citations. Explicitly state "
+                        "that live web search was not performed, and answer using only "
+                        "verified internal knowledge or clearly caveated general knowledge."
+                    ),
+                )
             return None
         if not urls and not is_research_domain:
             return None
         try:
+            is_deep_research = bool(
+                intent_route is not None
+                and intent_route.cognitive is not None
+                and any(
+                    c.kind == "comparison" for c in intent_route.cognitive.constraints
+                )
+            ) or bool(
+                re.search(
+                    r"\b(?:compare|agreement|disagree|conflict|report|multiple\s+sources|"
+                    r"comprehensive|pros\s+and\s+cons)\b",
+                    user_message_content,
+                    re.IGNORECASE,
+                )
+            )
+            effective_deadline = (
+                deadline
+                if deadline is not None
+                else asyncio.get_running_loop().time()
+                + max(12.0, self._research_service._timeout_seconds * 2.5)
+            )
             coro = self._research_service.research_turn(
                 user_message_content,
                 explicit_urls=urls,
+                depth="deep" if is_deep_research else "focused",
             )
             return await self._await_with_disconnect_watcher(
                 coro,
                 handle=handle,
                 is_disconnected=is_disconnected,
-                deadline=deadline,
+                deadline=effective_deadline,
             )
         except TimeoutError:
             return ResearchResult(
@@ -1248,6 +1348,11 @@ class TurnOrchestrator:
                 status="degraded",
                 query=user_message_content,
                 error_reason="timeout",
+                context_block=(
+                    "[External Web Research Notice — Timeout]\n"
+                    "External research lookup timed out before completing (timeout). "
+                    "Do not invent unretrieved URLs or claim live web results were retrieved."
+                ),
             )
         except asyncio.CancelledError:
             raise
@@ -1262,6 +1367,11 @@ class TurnOrchestrator:
                 status="degraded",
                 query=user_message_content,
                 error_reason="research_error",
+                context_block=(
+                    "[External Web Research Notice — Research Unavailable]\n"
+                    "External research encountered an error (research_error). "
+                    "Do not invent unretrieved URLs or claim live web results were retrieved."
+                ),
             )
 
     def _resolve_agent_execution_in_tx(
@@ -1354,6 +1464,65 @@ class TurnOrchestrator:
         return tuple(found)
 
     @staticmethod
+    def _extract_attached_proposal_ids(
+        *,
+        current_user_message: Message,
+    ) -> tuple[uuid.UUID, ...]:
+        """Collect bounded unique ``attached_proposal_ids`` from the current user message."""
+        meta = getattr(current_user_message, "metadata_json", None)
+        if not isinstance(meta, Mapping):
+            meta = getattr(current_user_message, "metadata", None)
+        if not isinstance(meta, Mapping):
+            return ()
+        raw_ids = meta.get("attached_proposal_ids")
+        if not isinstance(raw_ids, Sequence) or isinstance(raw_ids, (str, bytes)):
+            return ()
+        found: list[uuid.UUID] = []
+        seen: set[uuid.UUID] = set()
+        for item in raw_ids:
+            if not isinstance(item, str):
+                continue
+            try:
+                parsed = uuid.UUID(item.strip())
+            except ValueError:
+                continue
+            if parsed not in seen:
+                seen.add(parsed)
+                found.append(parsed)
+                if len(found) >= 3:
+                    break
+        return tuple(found)
+
+    async def _run_autonomous_step(
+        self,
+        *,
+        owner_id: uuid.UUID,
+        conversation_id: uuid.UUID,
+        user_message: Message,
+        attached_proposal_ids: tuple[uuid.UUID, ...],
+        handle: ActiveTurnHandle,
+    ) -> AutonomousTurnOutcome | None:
+        if self._autonomous_knowledge_service is None or handle.is_cancelled:
+            return None
+        try:
+            return await execute_autonomous_chat_step(
+                service=self._autonomous_knowledge_service,
+                owner_id=owner_id,
+                conversation_id=conversation_id,
+                user_message_id=user_message.id,
+                user_message=user_message.content,
+                attached_proposal_ids=attached_proposal_ids,
+                inference_provider=self._inference_provider,
+            )
+        except Exception:
+            logger.warning(
+                "Autonomous knowledge acquisition step failed safely",
+                extra={"turn_id": str(handle.turn_id)},
+                exc_info=True,
+            )
+            return None
+
+    @staticmethod
     def _apply_unified_routing(
         *,
         is_unified_assistant: bool,
@@ -1428,7 +1597,10 @@ class TurnOrchestrator:
                 and research_result.comparison.contradictions
             )
         )
-        is_degraded = bool(grounding_result and grounding_result.status == "degraded")
+        is_degraded = bool(
+            (grounding_result and grounding_result.status == "degraded")
+            or (research_result and research_result.status == "degraded")
+        )
         plan.record_verification(
             passed=not is_degraded,
             note="conflicts_surfaced" if has_conflicts else ("degraded" if is_degraded else "ok"),
@@ -1623,10 +1795,48 @@ class TurnOrchestrator:
         intent_route: TurnIntentRoute | None,
         grounding_result: KnowledgeGroundingResult | None,
         tool_summary: TurnToolExecutionSummary | None,
+        autonomous_outcome: AutonomousTurnOutcome | None = None,
+        research_result: ResearchResult | None = None,
         entities_map: Mapping[uuid.UUID, Any] | None = None,
     ) -> str:
         """Synthesize a deterministic, citation-grounded reply when no LLM provider is active."""
         del entities_map
+        if (
+            autonomous_outcome is not None
+            and autonomous_outcome.handled
+            and autonomous_outcome.summary_text
+        ):
+            sections_acq = [
+                f"Autonomous Knowledge Update:\n- {autonomous_outcome.summary_text}"
+            ]
+            acq_meta = autonomous_outcome.to_message_metadata()
+            if acq_meta:
+                for fs in acq_meta.get("fact_summaries", ())[:4]:
+                    sections_acq.append(f"- Fact: {fs}")
+                for rs in acq_meta.get("rule_summaries", ())[:4]:
+                    sections_acq.append(f"- Rule: {rs}")
+                for cs in acq_meta.get("conflict_summaries", ())[:3]:
+                    sections_acq.append(f"- Conflict: {cs}")
+                for af in acq_meta.get("archived_facts", ())[:4]:
+                    sections_acq.append(f"- Archived Fact: {af}")
+                for ar in acq_meta.get("archived_rules", ())[:4]:
+                    sections_acq.append(f"- Archived Rule: {ar}")
+            if (
+                autonomous_outcome.intent in {"learn_statement", "update_fact"}
+                and acq_meta
+                and acq_meta.get("lifecycle_stage") == "persisted"
+            ):
+                sections_acq.append(
+                    "- Epistemic Status: User-provided (unverified) until verified by "
+                    "authoritative policy."
+                )
+            if (
+                autonomous_outcome.intent in {"learn_statement", "update_fact", "forget_rule"}
+                or grounding_result is None
+                or not grounding_result.enabled
+                or grounding_result.epistemic_status == "insufficient_knowledge"
+            ):
+                return "\n".join(sections_acq)
         if intent_route is not None and intent_route.intent == "general_chat":
             return (
                 "Hello! I am NEXA-AI operating in deterministic offline intelligence mode. "
@@ -1650,12 +1860,57 @@ class TurnOrchestrator:
                     expr = data.get("expression", "")
                     formatted = data.get("formatted", "")
                     tool_lines.append(f"- Calculation `{expr}` = {formatted}")
+                elif rec.tool_name == "code.analyze_snippet" and outcome.result.ok:
+                    data = outcome.result.data or {}
+                    tool_lines.append(
+                        f"- Code analysis ({data.get('language', 'code')}, "
+                        f"syntax_valid={data.get('syntax_valid')}): "
+                        + (
+                            "; ".join(data.get("warnings") or ["no static defects found"])[:240]
+                        )
+                    )
+                elif rec.tool_name == "document.analyze_text" and outcome.result.ok:
+                    data = outcome.result.data or {}
+                    hl = "; ".join(data.get("highlights") or ())[:240]
+                    tool_lines.append(
+                        f"- Document '{data.get('title', 'doc')}': "
+                        f"{data.get('word_count', 0)} words"
+                        + (f" — {hl}" if hl else "")
+                    )
                 elif outcome.result.ok and outcome.result.data is not None:
                     tool_lines.append(f"- Tool `{rec.tool_name}` completed.")
                 else:
                     tool_lines.append(f"- Tool `{rec.tool_name}` ended with status `{rec.status}`.")
             if tool_lines:
                 sections.append("Controlled Tool Results:\n" + "\n".join(tool_lines))
+
+        if research_result is not None and research_result.enabled:
+            if research_result.error_reason == "search_provider_unconfigured":
+                sections.append(
+                    "External Web Research Notice:\n"
+                    "- Live web search is disabled/unconfigured on this server "
+                    "(search_provider_unconfigured); no live web URLs were retrieved."
+                )
+            elif research_result.sources:
+                cit_lines = [
+                    f"- [{s.domain}] {s.title}: {s.url} — {s.snippet[:160]}"
+                    for s in research_result.sources[:4]
+                ]
+                sections.append("Retrieved Web Research Sources:\n" + "\n".join(cit_lines))
+                if research_result.comparison is not None:
+                    sections.append(
+                        f"Cross-Source Synthesis:\n- {research_result.comparison.summary}"
+                    )
+            elif research_result.error_reason:
+                sections.append(
+                    f"External Web Research Notice:\n- Status={research_result.status} "
+                    f"(reason={research_result.error_reason})."
+                )
+            else:
+                sections.append(
+                    "External Web Research Notice:\n"
+                    "- No external sources matched the query cleanly."
+                )
 
         if grounding_result is not None and grounding_result.enabled:
             sections.append(
@@ -2006,6 +2261,16 @@ class TurnOrchestrator:
                 current_user_message=user_message,
                 history=history,
             )
+            priority_proposal_ids = self._extract_attached_proposal_ids(
+                current_user_message=user_message,
+            )
+            autonomous_outcome = await self._run_autonomous_step(
+                owner_id=owner_id,
+                conversation_id=conversation_id,
+                user_message=user_message,
+                attached_proposal_ids=priority_proposal_ids,
+                handle=handle,
+            )
             gen_config, agent_snapshot, intent_route, cognitive_plan = self._apply_unified_routing(
                 is_unified_assistant=is_unified_assistant,
                 validated_content=validated_content,
@@ -2014,6 +2279,37 @@ class TurnOrchestrator:
                 gen_config=gen_config,
                 agent_snapshot=agent_snapshot,
             )
+            if (
+                is_unified_assistant
+                and autonomous_outcome is not None
+                and autonomous_outcome.handled
+                and autonomous_outcome.intent in {"learn_statement", "update_fact", "forget_rule"}
+                and intent_route is not None
+                and intent_route.intent != "knowledge_acquisition"
+            ):
+                intent_route = TurnIntentRoute(
+                    intent="knowledge_acquisition",
+                    confidence="high",
+                    use_knowledge=False,
+                    use_reasoning=False,
+                    use_tools=False,
+                    cognitive=analyze_turn_cognition(
+                        validated_content,
+                        recent_user_messages=recent_user_messages,
+                        base_domain="hybrid_knowledge",
+                        confidence="high",
+                    ),
+                )
+                agent_snapshot = build_unified_assistant_snapshot(
+                    intent_route,
+                    base_config=gen_config,
+                )
+                gen_config = agent_snapshot.generation_config
+                cognitive_plan = (
+                    build_execution_plan(intent_route.cognitive)
+                    if intent_route.cognitive is not None
+                    else None
+                )
             grounding_result, tool_summary, research_result = (
                 await self._execute_bounded_intelligence_loop(
                     owner_id=owner_id,
@@ -2072,7 +2368,10 @@ class TurnOrchestrator:
             existing_mem = memory_retrieval.items if memory_retrieval is not None else ()
             memory_proposal = (
                 detect_memory_candidate(validated_content, existing_memories=existing_mem)
-                if self._memory_service is not None
+                if (
+                    self._memory_service is not None
+                    and not (autonomous_outcome is not None and autonomous_outcome.handled)
+                )
                 else None
             )
             effective_gen_config = self._assemble_turn_generation_config(
@@ -2085,6 +2384,7 @@ class TurnOrchestrator:
                     short_term_ctx.active_continuity_note if short_term_ctx is not None else None
                 ),
                 research_result=research_result,
+                autonomous_outcome=autonomous_outcome,
             )
             inference_messages = build_inference_messages(
                 history,
@@ -2110,6 +2410,8 @@ class TurnOrchestrator:
                         intent_route=intent_route,
                         grounding_result=grounding_result,
                         tool_summary=tool_summary,
+                        autonomous_outcome=autonomous_outcome,
+                        research_result=research_result,
                     )
                     verification_result = verify_turn_response(
                         offline_text,
@@ -2119,21 +2421,11 @@ class TurnOrchestrator:
                         research_result=research_result,
                     )
                     if not verification_result.passed:
-                        offline_text, suffix = qualify_turn_response(
+                        offline_text, _suffix = qualify_turn_response(
                             offline_text,
                             verification_result,
                             grounding_result=grounding_result,
                         )
-                        if suffix is not None:
-                            verification_result = verify_turn_response(
-                                offline_text,
-                                understanding=turn_understanding,
-                                grounding_result=grounding_result,
-                                tool_summary=tool_summary,
-                                research_result=research_result,
-                                attempts=1,
-                                corrected=True,
-                            )
                     from nexa_ai.inference import InferenceResponse
 
                     response = InferenceResponse(
@@ -2295,15 +2587,6 @@ class TurnOrchestrator:
                                 usage=response.usage,
                                 latency_ms=response.latency_ms,
                             )
-                            verification_result = verify_turn_response(
-                                response.content,
-                                understanding=turn_understanding,
-                                grounding_result=grounding_result,
-                                tool_summary=tool_summary,
-                                research_result=research_result,
-                                attempts=verification_result.attempts,
-                                corrected=True,
-                            )
             except asyncio.CancelledError:
                 current_task = asyncio.current_task()
                 outer_cancelled = (
@@ -2396,6 +2679,7 @@ class TurnOrchestrator:
                 tool_summary=tool_summary,
                 memory_retrieval=memory_retrieval,
                 memory_proposal=memory_proposal,
+                autonomous_outcome=autonomous_outcome,
                 research_result=research_result,
                 verification_result=verification_result,
                 synthesis_status=synthesis_status,
@@ -2533,6 +2817,9 @@ class TurnOrchestrator:
                 current_user_message=user_message,
                 history=history,
             )
+            priority_proposal_ids = self._extract_attached_proposal_ids(
+                current_user_message=user_message,
+            )
             gen_config, agent_snapshot, intent_route, cognitive_plan = self._apply_unified_routing(
                 is_unified_assistant=is_unified_assistant,
                 validated_content=validated_content,
@@ -2595,6 +2882,7 @@ class TurnOrchestrator:
                 ),
                 recent_user_messages=recent_user_messages,
                 priority_source_ids=priority_source_ids,
+                priority_proposal_ids=priority_proposal_ids,
             )
         except BaseException:
             self._active_turn_guard.release(
@@ -2682,6 +2970,44 @@ class TurnOrchestrator:
 
             deadline = time.monotonic() + self._stream_max_duration_seconds
 
+            autonomous_outcome = await self._run_autonomous_step(
+                owner_id=prepared.owner_id,
+                conversation_id=prepared.conversation_id,
+                user_message=prepared.user_message,
+                attached_proposal_ids=prepared.priority_proposal_ids,
+                handle=handle,
+            )
+            if autonomous_outcome is not None and autonomous_outcome.handled:
+                prepared.memory_proposal = None
+                if (
+                    autonomous_outcome.intent in {"learn_statement", "update_fact", "forget_rule"}
+                    and prepared.intent_route is not None
+                    and prepared.intent_route.intent != "knowledge_acquisition"
+                ):
+                    acq_route = TurnIntentRoute(
+                        intent="knowledge_acquisition",
+                        confidence="high",
+                        use_knowledge=False,
+                        use_reasoning=False,
+                        use_tools=False,
+                        cognitive=analyze_turn_cognition(
+                            prepared.user_message.content,
+                            recent_user_messages=prepared.recent_user_messages,
+                            base_domain="hybrid_knowledge",
+                            confidence="high",
+                        ),
+                    )
+                    prepared.intent_route = acq_route
+                    prepared.agent_snapshot = build_unified_assistant_snapshot(
+                        acq_route,
+                        base_config=prepared.inference_request.config,
+                    )
+                    prepared.cognitive_plan = (
+                        build_execution_plan(acq_route.cognitive)
+                        if acq_route.cognitive is not None
+                        else None
+                    )
+
             grounding_result, tool_summary, research_result = (
                 await self._execute_bounded_intelligence_loop(
                     owner_id=prepared.owner_id,
@@ -2760,6 +3086,7 @@ class TurnOrchestrator:
                 or (prepared.memory_retrieval is not None and bool(prepared.memory_retrieval.items))
                 or bool(prepared.short_term_continuity)
                 or (research_result is not None and bool(research_result.context_block))
+                or (autonomous_outcome is not None and autonomous_outcome.handled)
             ):
                 effective_config = self._assemble_turn_generation_config(
                     prepared.inference_request.config,
@@ -2769,6 +3096,7 @@ class TurnOrchestrator:
                     memory_retrieval=prepared.memory_retrieval,
                     short_term_continuity=prepared.short_term_continuity,
                     research_result=research_result,
+                    autonomous_outcome=autonomous_outcome,
                 )
                 effective_request = InferenceRequest(
                     messages=prepared.inference_request.messages,
@@ -2789,6 +3117,8 @@ class TurnOrchestrator:
                     intent_route=prepared.intent_route,
                     grounding_result=grounding_result,
                     tool_summary=tool_summary,
+                    autonomous_outcome=autonomous_outcome,
+                    research_result=research_result,
                 )
                 last_finish_reason = "stop"
                 chunks.append(offline_reply)
@@ -3100,19 +3430,6 @@ class TurnOrchestrator:
                         delta=qual_suffix,
                     )
                     chunk_index += 1
-                    stream_verification = verify_turn_response(
-                        combined_text,
-                        understanding=(
-                            prepared.intent_route.cognitive
-                            if prepared.intent_route is not None
-                            else None
-                        ),
-                        grounding_result=grounding_result,
-                        tool_summary=tool_summary,
-                        research_result=research_result,
-                        attempts=1,
-                        corrected=True,
-                    )
             if prepared.cognitive_plan is not None:
                 prepared.cognitive_plan.record_verification(
                     passed=stream_verification.passed,
@@ -3135,6 +3452,7 @@ class TurnOrchestrator:
                 tool_summary=tool_summary,
                 memory_retrieval=prepared.memory_retrieval,
                 memory_proposal=prepared.memory_proposal,
+                autonomous_outcome=autonomous_outcome,
                 research_result=research_result,
                 verification_result=stream_verification,
                 synthesis_status=(

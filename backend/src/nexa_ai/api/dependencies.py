@@ -36,6 +36,7 @@ from nexa_ai.intelligence import (
     TurnOrchestrator,
 )
 from nexa_ai.knowledge import (
+    AutonomousKnowledgeService,
     EmbeddingProvider,
     KnowledgeAcquisitionService,
     KnowledgeGraphService,
@@ -291,6 +292,27 @@ def get_knowledge_acquisition_service(
     )
 
 
+def get_autonomous_knowledge_service(
+    db_manager: DatabaseManager = Depends(get_db_manager),  # noqa: B008
+    acquisition_service: KnowledgeAcquisitionService = Depends(  # noqa: B008
+        get_knowledge_acquisition_service
+    ),
+    inference_service: KnowledgeInferenceService = Depends(  # noqa: B008
+        get_knowledge_inference_service
+    ),
+    policy: SemanticIndexingPolicy = Depends(get_semantic_indexing_policy),  # noqa: B008
+) -> AutonomousKnowledgeService:
+    """Provide a request-wired ``AutonomousKnowledgeService``."""
+    if not db_manager.is_configured:
+        raise ServiceUnavailableError("Database is not configured.")
+    return AutonomousKnowledgeService(
+        lambda: create_unit_of_work(db_manager),
+        acquisition_service=acquisition_service,
+        inference_service=inference_service,
+        indexing_policy=policy,
+    )
+
+
 def get_semantic_search_service(
     request: Request,
     db_manager: DatabaseManager = Depends(get_db_manager),  # noqa: B008
@@ -388,6 +410,9 @@ def get_turn_orchestrator(
     grounding_service: KnowledgeGroundingService = Depends(  # noqa: B008
         get_knowledge_grounding_service
     ),
+    autonomous_knowledge_service: AutonomousKnowledgeService = Depends(  # noqa: B008
+        get_autonomous_knowledge_service
+    ),
     tool_execution_engine: ToolExecutionEngine | None = Depends(  # noqa: B008
         get_tool_execution_engine
     ),
@@ -409,6 +434,7 @@ def get_turn_orchestrator(
         default_system_prompt=settings.inference_system_prompt,
         agent_policy_resolver=agent_policy_resolver,
         grounding_service=grounding_service,
+        autonomous_knowledge_service=autonomous_knowledge_service,
         tool_execution_engine=tool_execution_engine,
         memory_service=memory_service,
         research_service=research_service,

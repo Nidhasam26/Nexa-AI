@@ -667,7 +667,7 @@ class _WorkingMemory:
 
         # Load base KB facts deterministically.
         for fact in sorted(snapshot.facts, key=lambda f: (f.created_at, str(f.id))):
-            if fact.status != "active":
+            if fact.status != "active" or fact.verification_status == "deprecated":
                 continue
             if fact.subject_entity_id not in resolver.entities_by_id:
                 continue

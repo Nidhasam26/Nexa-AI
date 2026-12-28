@@ -2,6 +2,9 @@ import { apiRequest } from "@/lib/api";
 import type { PageResponse } from "@/types/api";
 import type {
   AcquisitionResponse,
+  AutonomousIngestFileRequest,
+  AutonomousIngestTextRequest,
+  AutonomousProposal,
   BackwardChainResponse,
   BackwardReasoningRequest,
   CreateKnowledgeEntityRequest,
@@ -21,6 +24,7 @@ import type {
   KnowledgeScope,
   KnowledgeSource,
   ListableKnowledgeStatus,
+  ResolveAutonomousProposalRequest,
   SourceType,
   UpdateKnowledgeFactRequest,
   UpdateKnowledgeRuleRequest,
@@ -521,6 +525,109 @@ export function runBackwardReasoning(
         polarity: payload.polarity ?? "affirmed",
         include_system: payload.include_system ?? true,
       },
+      auth: true,
+    }
+  );
+}
+
+export function ingestAutonomousFile(
+  payload: AutonomousIngestFileRequest
+): Promise<AutonomousProposal> {
+  return apiRequest<AutonomousProposal>(
+    "/api/v1/knowledge/autonomous/ingest-file",
+    {
+      method: "POST",
+      body: payload,
+      auth: true,
+    }
+  );
+}
+
+export function ingestAutonomousText(
+  payload: AutonomousIngestTextRequest
+): Promise<AutonomousProposal> {
+  return apiRequest<AutonomousProposal>(
+    "/api/v1/knowledge/autonomous/ingest-text",
+    {
+      method: "POST",
+      body: payload,
+      auth: true,
+    }
+  );
+}
+
+export function listAutonomousProposals(
+  params: { conversation_id?: string; limit?: number; offset?: number } = {},
+  signal?: AbortSignal
+): Promise<PageResponse<AutonomousProposal>> {
+  const search = new URLSearchParams();
+  if (params.conversation_id) {
+    search.set("conversation_id", params.conversation_id);
+  }
+  if (params.limit !== undefined) {
+    search.set("limit", String(params.limit));
+  }
+  if (params.offset !== undefined) {
+    search.set("offset", String(params.offset));
+  }
+  const q = search.toString();
+  return apiRequest<PageResponse<AutonomousProposal>>(
+    `/api/v1/knowledge/autonomous/proposals${q ? `?${q}` : ""}`,
+    {
+      method: "GET",
+      auth: true,
+      signal,
+    }
+  );
+}
+
+export function getAutonomousProposal(
+  proposalId: string,
+  signal?: AbortSignal
+): Promise<AutonomousProposal> {
+  return apiRequest<AutonomousProposal>(
+    `/api/v1/knowledge/autonomous/proposals/${encodeURIComponent(proposalId)}`,
+    {
+      method: "GET",
+      auth: true,
+      signal,
+    }
+  );
+}
+
+export function resolveAutonomousProposal(
+  proposalId: string,
+  payload: ResolveAutonomousProposalRequest
+): Promise<AutonomousProposal> {
+  return apiRequest<AutonomousProposal>(
+    `/api/v1/knowledge/autonomous/proposals/${encodeURIComponent(proposalId)}/resolve`,
+    {
+      method: "POST",
+      body: payload,
+      auth: true,
+    }
+  );
+}
+
+export function cancelAutonomousProposal(
+  proposalId: string
+): Promise<AutonomousProposal> {
+  return apiRequest<AutonomousProposal>(
+    `/api/v1/knowledge/autonomous/proposals/${encodeURIComponent(proposalId)}/cancel`,
+    {
+      method: "POST",
+      auth: true,
+    }
+  );
+}
+
+export function retryAutonomousProposal(
+  proposalId: string
+): Promise<AutonomousProposal> {
+  return apiRequest<AutonomousProposal>(
+    `/api/v1/knowledge/autonomous/proposals/${encodeURIComponent(proposalId)}/retry`,
+    {
+      method: "POST",
       auth: true,
     }
   );

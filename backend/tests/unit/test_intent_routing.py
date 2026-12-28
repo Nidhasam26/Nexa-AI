@@ -24,6 +24,10 @@ def test_classify_turn_intent_routes_all_categories() -> None:
     assert rule.use_reasoning is True
     assert "knowledge.run_inference" in rule.planned_tool_names
 
+    req_rule = classify_turn_intent("Does Zorvan meet the 75% attendance requirement?")
+    assert req_rule.intent == "rule_reasoning"
+    assert req_rule.use_reasoning is True
+
     rel = classify_turn_intent("How is Engineering connected or related to Finance?")
     assert rel.intent == "relationship_query"
     assert "knowledge.query_graph" in rel.planned_tool_names
@@ -43,6 +47,41 @@ def test_classify_turn_intent_routes_all_categories() -> None:
     general_kb = classify_turn_intent("Architecture overview of clean modular monolith services")
     assert general_kb.intent == "knowledge_query"
     assert general_kb.use_knowledge is True
+
+    # Explicit conversational acquisition / update / forget must route to knowledge_acquisition
+    for explicit_cmd in (
+        "Remember that Zorvan has 68% attendance.",
+        "Remember: Zorvan belongs to Section Q.",
+        "Save that Room 101 capacity is 60.",
+        "Update Zorvan's attendance to 80%.",
+        "Forget Zorvan's attendance.",
+    ):
+        acq_route = classify_turn_intent(explicit_cmd)
+        assert acq_route.intent == "knowledge_acquisition", explicit_cmd
+        assert acq_route.use_knowledge is False
+
+    # Casual factual statement must NOT auto-route to knowledge_acquisition
+    casual_route = classify_turn_intent("Zorvan has 68% attendance.")
+    assert casual_route.intent != "knowledge_acquisition"
+
+    # Personal preferences/context and questions must stay outside domain knowledge_acquisition
+    for non_kb in (
+        "Remember that I prefer bullet summaries.",
+        "Remember that my timezone is UTC.",
+        "Remember that my project is Alpha.",
+        "Remember when Zorvan was absent?",
+        "Help me understand this policy.",
+        "Read this document.",
+        "Update me on how to deploy.",
+        "Set the tone to formal.",
+        "Change the return type to int.",
+        "Update the button label to Submit.",
+        "Set the timeout to 30 seconds.",
+        "Update my preference to dark mode.",
+    ):
+        assert classify_turn_intent(non_kb, has_attached_sources=True).intent != (
+            "knowledge_acquisition"
+        ), non_kb
 
 
 def test_build_unified_assistant_snapshot_respects_route_and_budget() -> None:

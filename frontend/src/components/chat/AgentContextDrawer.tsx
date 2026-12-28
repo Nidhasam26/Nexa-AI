@@ -33,6 +33,10 @@ interface AgentContextDrawerProps {
   hasModalAbove?: boolean;
   messages: readonly Message[];
   onClose: () => void;
+  onToolActivityChange?: (activity: {
+    toolName: string | null;
+    outcome?: "success" | "error" | null;
+  }) => void;
 }
 
 interface WorkspaceKnowledgeStats {
@@ -77,6 +81,7 @@ export function AgentContextDrawer({
   hasModalAbove = false,
   messages,
   onClose,
+  onToolActivityChange,
 }: AgentContextDrawerProps) {
   const [stats, setStats] = useState<WorkspaceKnowledgeStats>(EMPTY_STATS);
   const [statsLoading, setStatsLoading] = useState(false);
@@ -100,6 +105,72 @@ export function AgentContextDrawer({
   const currentUserIdRef = useRef<string | null>(userId);
   const toolExecSeqRef = useRef(0);
   const toolAbortRef = useRef<AbortController | null>(null);
+  const onToolActivityChangeRef = useRef(onToolActivityChange);
+
+  useEffect(() => {
+    onToolActivityChangeRef.current = onToolActivityChange;
+  }, [onToolActivityChange]);
+
+  const runControlledTool = (
+    toolName: string,
+    args: Record<string, unknown>,
+    approved: boolean
+  ) => {
+    toolExecSeqRef.current += 1;
+    const execSeq = toolExecSeqRef.current;
+    const execUserId = currentUserIdRef.current;
+    toolAbortRef.current?.abort();
+    const controller = new AbortController();
+    toolAbortRef.current = controller;
+    setToolExecuting(true);
+    setToolError(null);
+    onToolActivityChangeRef.current?.({ toolName, outcome: null });
+
+    void executeControlledTool(
+      {
+        tool_name: toolName,
+        arguments: args,
+        approved,
+      },
+      controller.signal
+    )
+      .then((res) => {
+        if (
+          !mountedRef.current ||
+          toolExecSeqRef.current !== execSeq ||
+          currentUserIdRef.current !== execUserId
+        ) {
+          return;
+        }
+        setToolResult(res);
+        if (approved) {
+          setPendingApproval(null);
+        }
+        onToolActivityChangeRef.current?.({ toolName: null, outcome: "success" });
+      })
+      .catch((err) => {
+        if (
+          !mountedRef.current ||
+          toolExecSeqRef.current !== execSeq ||
+          currentUserIdRef.current !== execUserId
+        ) {
+          return;
+        }
+        setToolError(
+          err instanceof ApiHttpError ? err.message : "Tool execution failed."
+        );
+        onToolActivityChangeRef.current?.({ toolName: null, outcome: "error" });
+      })
+      .finally(() => {
+        if (
+          mountedRef.current &&
+          toolExecSeqRef.current === execSeq &&
+          currentUserIdRef.current === execUserId
+        ) {
+          setToolExecuting(false);
+        }
+      });
+  };
 
   useEffect(() => {
     mountedRef.current = true;
@@ -108,6 +179,7 @@ export function AgentContextDrawer({
       toolExecSeqRef.current += 1;
       toolAbortRef.current?.abort();
       toolAbortRef.current = null;
+      onToolActivityChangeRef.current?.({ toolName: null, outcome: null });
     };
   }, []);
 
@@ -116,6 +188,7 @@ export function AgentContextDrawer({
     toolExecSeqRef.current += 1;
     toolAbortRef.current?.abort();
     toolAbortRef.current = null;
+    onToolActivityChangeRef.current?.({ toolName: null, outcome: null });
     setStats(EMPTY_STATS);
     setStatsError(null);
     setStatsLoading(false);
@@ -457,56 +530,7 @@ export function AgentContextDrawer({
                         disabled={toolExecuting}
                         onClick={() => {
                           const { tool, args } = pendingApproval;
-                          toolExecSeqRef.current += 1;
-                          const execSeq = toolExecSeqRef.current;
-                          const execUserId = currentUserIdRef.current;
-                          toolAbortRef.current?.abort();
-                          const controller = new AbortController();
-                          toolAbortRef.current = controller;
-                          setToolExecuting(true);
-                          setToolError(null);
-                          void executeControlledTool(
-                            {
-                              tool_name: tool.name,
-                              arguments: args,
-                              approved: true,
-                            },
-                            controller.signal
-                          )
-                            .then((res) => {
-                              if (
-                                !mountedRef.current ||
-                                toolExecSeqRef.current !== execSeq ||
-                                currentUserIdRef.current !== execUserId
-                              ) {
-                                return;
-                              }
-                              setToolResult(res);
-                              setPendingApproval(null);
-                            })
-                            .catch((err) => {
-                              if (
-                                !mountedRef.current ||
-                                toolExecSeqRef.current !== execSeq ||
-                                currentUserIdRef.current !== execUserId
-                              ) {
-                                return;
-                              }
-                              setToolError(
-                                err instanceof ApiHttpError
-                                  ? err.message
-                                  : "Tool execution failed."
-                              );
-                            })
-                            .finally(() => {
-                              if (
-                                mountedRef.current &&
-                                toolExecSeqRef.current === execSeq &&
-                                currentUserIdRef.current === execUserId
-                              ) {
-                                setToolExecuting(false);
-                              }
-                            });
+                          runControlledTool(tool.name, args, true);
                         }}
                         className="rounded-md bg-amber-400 px-2.5 py-1 text-[11px] font-semibold text-slate-950 hover:bg-amber-300 disabled:opacity-60"
                       >
@@ -548,54 +572,7 @@ export function AgentContextDrawer({
                         setPendingApproval({ tool: chosen, args: parsedArgs });
                         return;
                       }
-                      toolExecSeqRef.current += 1;
-                      const execSeq = toolExecSeqRef.current;
-                      const execUserId = currentUserIdRef.current;
-                      toolAbortRef.current?.abort();
-                      const controller = new AbortController();
-                      toolAbortRef.current = controller;
-                      setToolExecuting(true);
-                      void executeControlledTool(
-                        {
-                          tool_name: chosen.name,
-                          arguments: parsedArgs,
-                          approved: false,
-                        },
-                        controller.signal
-                      )
-                        .then((res) => {
-                          if (
-                            !mountedRef.current ||
-                            toolExecSeqRef.current !== execSeq ||
-                            currentUserIdRef.current !== execUserId
-                          ) {
-                            return;
-                          }
-                          setToolResult(res);
-                        })
-                        .catch((err) => {
-                          if (
-                            !mountedRef.current ||
-                            toolExecSeqRef.current !== execSeq ||
-                            currentUserIdRef.current !== execUserId
-                          ) {
-                            return;
-                          }
-                          setToolError(
-                            err instanceof ApiHttpError
-                              ? err.message
-                              : "Tool execution failed."
-                          );
-                        })
-                        .finally(() => {
-                          if (
-                            mountedRef.current &&
-                            toolExecSeqRef.current === execSeq &&
-                            currentUserIdRef.current === execUserId
-                          ) {
-                            setToolExecuting(false);
-                          }
-                        });
+                      runControlledTool(chosen.name, parsedArgs, false);
                     }}
                     className="nexa-btn-primary w-full py-1.5 text-[11px]"
                   >

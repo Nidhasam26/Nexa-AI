@@ -230,7 +230,8 @@ export default function AccountPage() {
                 Administration
               </h2>
               <p className="mt-1 text-xs text-slate-400">
-                Manage platform users, role permissions, and administrative controls.
+                Inspect system-wide health telemetry, module availability, and
+                backing services readiness.
               </p>
             </div>
             <Link

@@ -30,10 +30,12 @@ from nexa_ai.main import create_app
 from nexa_ai.research import (
     MAX_FETCH_BYTES,
     BraveSearchBackend,
+    PublicWebSearchBackend,
     ResearchIntelligenceService,
     ResearchSourceHit,
     SearchBackendError,
     TavilySearchBackend,
+    canonicalize_research_url,
     create_research_search_backend,
     create_research_service,
     validate_public_research_url,
@@ -593,3 +595,231 @@ async def test_research_disabled_skips_dns_and_pins_resolved_ips_against_rebindi
         assert dns_fail.status == "degraded"
         assert dns_fail.error_reason == "dns_resolution_failed"
         assert dns_fail.blocked_urls == ()
+
+
+@pytest.mark.anyio
+async def test_public_web_search_backend_retry_dedup_and_depth_controls() -> None:
+    # 1. Keyless public_web factory instantiation
+    backend = create_research_search_backend(
+        Settings.model_construct(
+            research_enabled=True,
+            research_search_provider="public_web",
+            research_timeout_seconds=4.0,
+        )
+    )
+    assert isinstance(backend, PublicWebSearchBackend)
+    await backend.aclose()
+
+    # 2. PublicWebSearchBackend parses Wikimedia JSON + arXiv Atom XML
+    def _pub_handler(request: httpx.Request) -> httpx.Response:
+        if "wikipedia.org" in str(request.url):
+            return httpx.Response(
+                200,
+                json={
+                    "query": {
+                        "pages": [
+                            {
+                                "index": 1,
+                                "title": "Retrieval-augmented generation",
+                                "fullurl": (
+                                    "https://en.wikipedia.org/wiki/"
+                                    "Retrieval-augmented_generation"
+                                ),
+                                "extract": "RAG grounds LLMs in external knowledge.",
+                                "touched": "2026-03-01T12:00:00Z",
+                            },
+                            {
+                                "index": 2,
+                                "title": "Information retrieval",
+                                "fullurl": "https://en.wikipedia.org/wiki/Information_retrieval",
+                                "extract": "Ranking relevant documents from corpora.",
+                                "touched": "2026-02-01T00:00:00Z",
+                            },
+                        ]
+                    }
+                },
+            )
+        return httpx.Response(
+            200,
+            text="""<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <id>https://arxiv.org/abs/2005.11401</id>
+    <title>Retrieval-Augmented Generation for Knowledge-Intensive NLP Tasks</title>
+    <summary>Combines parametric and non-parametric memory for grounded answers.</summary>
+    <published>2020-05-22T00:00:00Z</published>
+  </entry>
+</feed>""",
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_pub_handler)) as pub_client:
+        pub = PublicWebSearchBackend(http_client=pub_client)
+        hits = await pub.search("retrieval augmented generation", limit=4)
+        assert len(hits) == 3
+        providers = {h.source_provider for h in hits}
+        assert providers == {"wikimedia", "arxiv"}
+        assert any(h.published_at == "2026-03-01" for h in hits)
+
+    # 3. XML DTD/ENTITY injection in arXiv feed must fail closed cleanly
+    def _dtd_handler(request: httpx.Request) -> httpx.Response:
+        if "wikipedia.org" in str(request.url):
+            return httpx.Response(503, text="busy")
+        return httpx.Response(
+            200,
+            text='<?xml version="1.0"?><!DOCTYPE foo [<!ENTITY xxe "bad">]><feed></feed>',
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_dtd_handler)) as dtd_client:
+        pub_dtd = PublicWebSearchBackend(http_client=dtd_client)
+        with pytest.raises(SearchBackendError) as err_info:
+            await pub_dtd.search("xxe test", limit=3)
+        assert err_info.value.reason == "search_backend_error"
+
+    # 4. Transient 503 retries once -> succeeds; 429 rate limit fast-fails without retry
+    tavily_calls = 0
+
+    def _retry_handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal tavily_calls
+        tavily_calls += 1
+        if tavily_calls == 1:
+            return httpx.Response(503, text="transient error")
+        return httpx.Response(
+            200,
+            json={
+                "results": [
+                    {
+                        "url": "https://docs.python.org/3/library/asyncio.html?utm_source=test#top",
+                        "title": "Asyncio Docs",
+                        "content": "asyncio provides concurrent IO event loops.",
+                        "published_date": "2026-01-10",
+                    },
+                    {
+                        "url": "https://docs.python.org/3/library/asyncio.html",
+                        "title": "Asyncio Docs Duplicate",
+                        "content": "asyncio provides concurrent IO event loops.",
+                    },
+                    {
+                        "url": "https://docs.python.org/3/library/httpx.html",
+                        "title": "Python HTTPX Guide",
+                        "content": "Async client usage guide.",
+                    },
+                    {
+                        "url": "https://en.wikipedia.org/wiki/Asynchronous_I/O",
+                        "title": "Asynchronous I/O",
+                        "content": "Non-blocking event loop architecture.",
+                    },
+                    {
+                        "url": "https://arxiv.org/abs/2401.00001",
+                        "title": "Event Loop Benchmarks",
+                        "content": "Asyncio runtime benchmarks.",
+                    },
+                ]
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_retry_handler)) as retry_client:
+        tav = TavilySearchBackend(api_key="tvly-test", http_client=retry_client)
+        svc_depth = ResearchIntelligenceService(
+            enabled=True,
+            max_sources=5,
+            search_backend=tav,
+            dns_resolver=_public_dns,
+        )
+        focused = await svc_depth.research_turn("asyncio event loop", depth="focused")
+        assert tavily_calls == 2
+        # Canonical URL strips utm_source + fragment, deduplicating the two identical docs
+        assert canonicalize_research_url(
+            "https://docs.python.org/3/library/asyncio.html?utm_source=test#top"
+        ) == "https://docs.python.org/3/library/asyncio.html"
+        assert len({h.url for h in focused.sources}) <= 3
+
+        deep = await svc_depth.research_turn("comprehensive asyncio report", depth="deep")
+        assert len(deep.sources) == 4  # 5 raw hits minus 1 canonical duplicate = 4 unique sources
+
+    rate_calls = 0
+
+    def _rate_handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal rate_calls
+        rate_calls += 1
+        return httpx.Response(429, text="rate limited")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_rate_handler)) as rate_client:
+        tav_rate = TavilySearchBackend(api_key="tvly-test", http_client=rate_client)
+        with pytest.raises(SearchBackendError) as rate_err:
+            await tav_rate.search("query", limit=3)
+        assert rate_err.value.reason == "rate_limited"
+        assert rate_calls == 1
+
+
+@pytest.mark.anyio
+async def test_security_hardening_ports_nat64_contradictions_and_hybrid_routing() -> None:
+    from nexa_ai.intelligence.routing import classify_turn_intent
+    from nexa_ai.reflection import verify_turn_response
+    from nexa_ai.research import ResearchResult, compare_research_sources
+
+    for bad_target in (
+        "https://example.com:99999/doc",
+        "https://example.com:abc/doc",
+        "http://[64:ff9b::127.0.0.1]/secret",
+        "http://[2002:7f00:0001::1]/secret",
+        "http://127.1/admin",
+        "https://sub.localhost/test",
+    ):
+        with pytest.raises(ValidationError):
+            validate_public_research_url(bad_target, dns_resolver=_public_dns)
+
+    # Single-source repeated metrics and generic nouns must not trigger false contradictions.
+    hits = (
+        ResearchSourceHit(
+            title="Note One",
+            url="https://docs.example.org/note-one",
+            domain="docs.example.org",
+            snippet="There are 3 steps and part is 1 while part is 2.",
+            content_hash="h1",
+        ),
+        ResearchSourceHit(
+            title="Note Two",
+            url="https://blog.example.org/note-two",
+            domain="blog.example.org",
+            snippet="There are 5 examples in section 4.",
+            content_hash="h2",
+        ),
+    )
+    cmp_res = compare_research_sources(hits)
+    assert cmp_res is not None
+    assert cmp_res.contradictions == ()
+
+    # Hybrid research + rule keyword routes still enable web research.
+    route = classify_turn_intent("Research the latest GDPR privacy policies online")
+    assert route.use_web_research is True
+
+    # Malformed port inside draft does not crash citation verification.
+    ver = verify_turn_response(
+        "Check https://example.com:99999/doc for details.",
+        research_result=ResearchResult(
+            enabled=True,
+            status="researched",
+            query="q",
+            sources=hits[:1],
+        ),
+    )
+    assert ver.passed is False
+    assert any(i.code == "fabricated_web_citation" for i in ver.issues)
+
+    # Empty 200 OK body without Content-Type must not trigger fake redirect loop.
+    empty_calls = 0
+
+    def _empty_200(_req: httpx.Request) -> httpx.Response:
+        nonlocal empty_calls
+        empty_calls += 1
+        return httpx.Response(200, content=b"")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_empty_200)) as empty_client:
+        empty_svc = ResearchIntelligenceService(
+            enabled=True,
+            http_client=empty_client,
+            dns_resolver=_public_dns,
+        )
+        hit = await empty_svc.fetch_public_url("https://empty.example.org/ok")
+        assert empty_calls == 1
+        assert hit.url == "https://empty.example.org/ok"

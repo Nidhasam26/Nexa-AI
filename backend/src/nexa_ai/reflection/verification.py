@@ -92,13 +92,17 @@ def verify_turn_response(
     text = draft_text.strip()
 
     # 1. Exact math calculation verification when math.evaluate_expression succeeded.
+    # Normalize thousands separators ('$3,150' -> '$3150') so currency formatting passes cleanly.
+    normalized_math_text = re.sub(r"(?<=\d),(?=\d{3}\b)", "", text)
     if tool_summary is not None and tool_summary.enabled:
         for outcome in tool_summary.outcomes:
             rec = outcome.record
             if rec.tool_name == "math.evaluate_expression" and outcome.result.ok:
                 data = outcome.result.data or {}
                 formatted = str(data.get("formatted", "")).strip()
-                if formatted and not re.search(rf"(?<!\w){re.escape(formatted)}(?!\w)", text):
+                if formatted and not re.search(
+                    rf"(?<!\w){re.escape(formatted)}(?!\w)", normalized_math_text
+                ):
                     issues.append(
                         VerificationIssue(
                             code="math_result_mismatch",
@@ -229,6 +233,51 @@ def verify_turn_response(
                     retryable_correction=True,
                 )
             )
+
+    # 3d. Traceable external URL citation verification against retrieved sources.
+    if research_result is not None and research_result.enabled:
+        from nexa_ai.research.safety import canonicalize_research_url, extract_urls_from_text
+
+        cited_urls = extract_urls_from_text(text, max_urls=30)
+        if cited_urls:
+            allowed_urls: set[str] = {
+                canonicalize_research_url(src.url) for src in research_result.sources
+            }
+            if grounding_result is not None:
+                for hit in grounding_result.semantic_hits:
+                    for u in extract_urls_from_text(hit.segment.content, max_urls=5):
+                        allowed_urls.add(canonicalize_research_url(u))
+                for dhit in grounding_result.document_hits:
+                    for u in extract_urls_from_text(dhit.content, max_urls=5):
+                        allowed_urls.add(canonicalize_research_url(u))
+            blocked_canon: set[str] = {
+                canonicalize_research_url(b) for b in research_result.blocked_urls
+            }
+            refusal_explained = bool(
+                re.search(
+                    r"\b(blocked|restricted|refus|cannot|unable|ssrf|private|policy)\b",
+                    text,
+                    re.IGNORECASE,
+                )
+            )
+            unverified_urls = [
+                u
+                for u in cited_urls
+                if canonicalize_research_url(u) not in allowed_urls
+                and not (refusal_explained and canonicalize_research_url(u) in blocked_canon)
+            ]
+            if unverified_urls:
+                issues.append(
+                    VerificationIssue(
+                        code="fabricated_web_citation",
+                        severity="high",
+                        message=(
+                            "Draft includes external URL(s) not present in retrieved research "
+                            "evidence: " + ", ".join(unverified_urls[:2])
+                        ),
+                        retryable_correction=True,
+                    )
+                )
 
     # 4. Output-format constraint verification (JSON).
     if understanding is not None and any(

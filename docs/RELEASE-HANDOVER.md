@@ -1,6 +1,8 @@
-# NEXA-AI Release Sign-Off & Deployment Handover
+# NEXA-AI — Beyond Artificial Conversation: Release Sign-Off & Deployment Handover
 
-> **Release Status:** `CONDITIONAL PASS` — Application, production containers, security configuration, reverse-proxy behavior (tested locally with ephemeral TLS certificate), backup/restore drills, live Gemini + Qdrant + PostgreSQL integration, and 20-step end-to-end acceptance are locally verified. **Public production deployment has not occurred** and remains contingent on external hosting infrastructure (registered public domain, DNS, CA-signed TLS certificates, off-host backup transport/scheduling, centralized log collection, and formal RPO/RTO targets).
+> **Core Principle:** NEXA-AI should not merely know answers. It should know how to build understanding.
+>
+> **Release Status:** College Demonstration: `PASS / Ready` | Production Deployment: `CONDITIONAL PASS` — Application, production containers, security configuration, reverse-proxy behavior (tested locally with ephemeral TLS certificate), backup/restore drills, live Gemini + Qdrant + PostgreSQL integration, and end-to-end acceptance are locally verified. **Public production deployment has not occurred** and remains contingent on external hosting infrastructure (registered public domain, DNS, CA-signed TLS certificates, off-host backup transport/scheduling, centralized log collection, formal RPO/RTO targets, and `WEB_CONCURRENCY=1` single-worker deployment).
 
 ---
 
@@ -26,7 +28,7 @@ NEXA-AI is structured as a modular monolith backend paired with a Next.js App Ro
 - **Backend Modular Monolith (`backend/src/nexa_ai/`):**
   - **Transport & Controls (`api/`, `monitoring/`, `core/`):** Versioned `/api/v1` REST + SSE endpoints, request-ID correlation, structured JSON logs with automatic `SecretRedactionFilter`, trusted-host & strict CORS guards, request-size limits, process liveness (`/api/v1/health/live`), DB/Qdrant health (`/api/v1/health`), PostgreSQL readiness (`/api/v1/health/ready`), and admin-only diagnostics (`/api/v1/system/diagnostics`, including `http_latency_p50_ms`/`http_latency_p95_ms` metrics and deterministic operational alerts).
   - **Authentication & Authorization (`security/`):** Argon2id password hashing in `auth_credentials`, HS256 JWT access tokens (`15 min` default), rotating 256-bit `HttpOnly` refresh cookies stored as HMAC-SHA256 hashes in `auth_sessions` with session-family replay revocation, triple-layer CSRF protection on cookie routes, fail-closed `InMemoryRateLimiter`, strict `owner_id` / `scope` isolation, and anti-enumeration `404` responses.
-  - **PostgreSQL Persistence & Knowledge Domain (`knowledge/`):** SQLAlchemy 2.0 + Alembic migrations (`head: e1f2a3b4c5d6`) storing `knowledge_sources`, `knowledge_document_segments`, `knowledge_entities`, `knowledge_relations`, `knowledge_facts`, `knowledge_fact_evidence`, `knowledge_rules`, and `knowledge_semantic_outbox`.
+  - **PostgreSQL Persistence & Knowledge Domain (`knowledge/`):** SQLAlchemy 2.0 + Alembic migrations (`head: f2a3b4c5d6e7`) storing `knowledge_sources`, `knowledge_document_segments`, `knowledge_entities`, `knowledge_relations`, `knowledge_facts`, `knowledge_fact_evidence`, `knowledge_rules`, `knowledge_semantic_outbox`, and `knowledge_acquisition_proposals`.
   - **Knowledge Acquisition & Graph (`knowledge/acquisition.py`, `graph.py`):** Transactional ingestion of structured JSON bundles, strict CSV SPO triples, and Markdown/plain-text segmented documents; bounded BFS and shortest-path PostgreSQL graph traversal (`depth <= 6`, `nodes <= 500`, `edges <= 1000`).
   - **Declarative Rules & Deterministic Inference (`knowledge/rules.py`, `rule_service.py`, `inference.py`, `inference_service.py`):** Range-restricted Datalog ASTs (`ast_schema_version = 1`) with `fact_pattern`, `entity_type`, typed `comparison`, `and`, `or`, `not`, `assert_fact`, and `emit_flag`. Evaluated deterministically via stratified forward chaining and bounded backward chaining with full premise/rule provenance and completeness reporting. **Deterministic reasoning operates completely independently of any LLM provider (`NEXA_INFERENCE_PROVIDER=none` safe).**
   - **Optional Qdrant Semantic Retrieval (`knowledge/qdrant.py`, `embeddings.py`, `semantic.py`):** `knowledge_semantic_outbox` atomically enqueues upsert/delete work with source mutations; a supervised background worker embeds chunks (`gemini-embedding-001`, 768 dimensions) and syncs vectors to API-key-protected self-hosted Qdrant (`NEXA_QDRANT_URL`). All vector search hits are re-verified against live PostgreSQL ownership and active source status before disclosure, and semantic unavailability degrades cleanly to PostgreSQL lexical/structured retrieval.
@@ -66,7 +68,7 @@ Full local setup and demo instructions live in [README.md](../README.md) and [De
    # Optional local Qdrant: docker compose --profile vector up -d
    Set-Location backend
    .\.venv\Scripts\python.exe -m alembic upgrade head
-   .\.venv\Scripts\python.exe -m alembic current   # expect e1f2a3b4c5d6 (head)
+   .\.venv\Scripts\python.exe -m alembic current   # expect f2a3b4c5d6e7 (head)
    ```
 4. **Run Backend & Frontend:**
    - Backend (from repo root so `.env` loads):
@@ -93,7 +95,7 @@ Authoritative step-by-step commands reside in [Production Operations Runbook](op
 
 ### Already Verified Locally
 - [x] **Production Images:** Clean PyPI/npm builds (`nexa-ai-backend:prod`, `nexa-ai-frontend:prod`, `nexa-ai-qdrant:prod`), non-root `10001`, read-only filesystem enforcement.
-- [x] **Isolated Production Compose Stack:** 5-service startup (`postgres`, `migrate`, `qdrant`, `backend`, `frontend`), Alembic head `e1f2a3b4c5d6`, zero exposed PG/Qdrant/Backend ports, restart recovery & clean `SIGTERM` shutdown (`ExitCode=143`, `Application shutdown complete`).
+- [x] **Isolated Production Compose Stack:** 5-service startup (`postgres`, `migrate`, `qdrant`, `backend`, `frontend`), Alembic head `f2a3b4c5d6e7`, zero exposed PG/Qdrant/Backend ports, restart recovery & clean `SIGTERM` shutdown (`ExitCode=143`, `Application shutdown complete`).
 - [x] **Live Gemini Connectivity:** Real `gemini-3.5-flash-lite` inference & SSE streaming plus `gemini-embedding-001` (768d) embeddings.
 - [x] **Live Qdrant Connectivity:** Self-hosted Qdrant `--profile vector` with API-key enforcement on the internal `database` network.
 - [x] **PostgreSQL Persistence & Failure Handling:** Transactions, rollbacks, `FOR UPDATE SKIP LOCKED` lease recovery, and graceful degradation checks under Gemini/Qdrant/PG failure modes.
@@ -111,7 +113,9 @@ Authoritative step-by-step commands reside in [Production Operations Runbook](op
 
 ---
 
-## 7. Final Acceptance Baseline
+## 7. Release-Handover Baseline (Pre-Refinement Snapshot)
+
+The table below preserves the verified baseline from the initial production-release sign-off milestone. For the latest post-final-edit verification results (`400` backend unit/API tests, `83 passed, 1 skipped` PG/live-Gemini integration with `NEXA_QDRANT_URL` unset + `3 passed` Qdrant integration + `1 passed` isolated live research, `67` frontend `node --test` unit tests with `13/13` production Next.js routes built, `27` non-live Playwright E2E tests across `11` specs, and `5` live Playwright E2E tests across `5` specs), see [`FINAL-PRODUCT-ACCEPTANCE-REPORT.md`](../FINAL-PRODUCT-ACCEPTANCE-REPORT.md).
 
 All counts below are reported individually without combining overlapping suites, explicitly separating mocked checks from live service runs:
 

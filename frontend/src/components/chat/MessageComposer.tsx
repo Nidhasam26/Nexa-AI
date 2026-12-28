@@ -2,14 +2,11 @@
 
 import { ChangeEvent, FormEvent, KeyboardEvent, useEffect, useRef, useState } from "react";
 import { ApiHttpError } from "@/lib/api";
-import {
-  acquireKnowledgeCsvTriples,
-  acquireKnowledgeDocument,
-  acquireKnowledgeJsonBundle,
-} from "@/lib/knowledgeApi";
+import { ingestAutonomousFile } from "@/lib/knowledgeApi";
 
 const MAX_MESSAGE_LENGTH = 32_768;
 const MAX_ATTACHED_FILE_BYTES = 262_144;
+const MAX_ATTACHED_BINARY_BYTES = 524_288;
 
 interface AttachedKnowledgeSummary {
   title: string;
@@ -17,9 +14,22 @@ interface AttachedKnowledgeSummary {
 }
 
 function normalizeSourceTitle(fileName: string): string {
-  const withoutExt = fileName.replace(/\.(md|markdown|txt|csv|json)$/i, "").trim();
+  const withoutExt = fileName
+    .replace(/\.(pdf|docx|xlsx|md|markdown|txt|csv|json)$/i, "")
+    .trim();
   const normalized = withoutExt || fileName.trim() || "Uploaded Knowledge File";
   return normalized.slice(0, 180);
+}
+
+function arrayBufferToBase64(buffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(buffer);
+  let binary = "";
+  const chunkSize = 8192;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const slice = bytes.subarray(i, i + chunkSize);
+    binary += String.fromCharCode(...slice);
+  }
+  return btoa(binary);
 }
 
 interface MessageComposerProps {
@@ -35,9 +45,11 @@ interface MessageComposerProps {
   onUnarchive: () => void;
   unifiedMode?: boolean;
   legacyAgentName?: string | null;
-  onAttachedSource?: (source: { id: string; title: string }) => void;
+  onAttachedSource?: (source: { id: string; title: string; proposalId?: string }) => void;
   onClearAttachedSources?: () => void;
   attachmentResetSeq?: number;
+  onTypingActivity?: (typing: boolean, gazeRatio: number) => void;
+  onAttachmentBusyChange?: (busy: boolean) => void;
 }
 
 export function MessageComposer({
@@ -56,6 +68,8 @@ export function MessageComposer({
   onAttachedSource,
   onClearAttachedSources,
   attachmentResetSeq = 0,
+  onTypingActivity,
+  onAttachmentBusyChange,
 }: MessageComposerProps) {
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -98,8 +112,9 @@ export function MessageComposer({
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      onAttachmentBusyChange?.(false);
     };
-  }, []);
+  }, [onAttachmentBusyChange]);
 
   useEffect(() => {
     attachmentResetSeqRef.current = attachmentResetSeq;
@@ -107,8 +122,9 @@ export function MessageComposer({
       setAttachmentSummary(null);
       setAttachmentError(null);
       setAttachingFile(false);
+      onAttachmentBusyChange?.(false);
     }
-  }, [attachmentResetSeq]);
+  }, [attachmentResetSeq, onAttachmentBusyChange]);
 
   const trimmedLength = value.trim().length;
   const overLimit = value.length > MAX_MESSAGE_LENGTH;
@@ -144,12 +160,17 @@ export function MessageComposer({
     setAttachmentError(null);
     setAttachmentSummary(null);
     const lowerName = file.name.toLowerCase();
-    const isKbFile =
+    const isBinaryKbFile =
+      lowerName.endsWith(".pdf") ||
+      lowerName.endsWith(".docx") ||
+      lowerName.endsWith(".xlsx");
+    const isTextKbFile =
       lowerName.endsWith(".md") ||
       lowerName.endsWith(".markdown") ||
       lowerName.endsWith(".txt") ||
       lowerName.endsWith(".csv") ||
       lowerName.endsWith(".json");
+    const isKbFile = isBinaryKbFile || isTextKbFile;
     const isCodeFile =
       lowerName.endsWith(".py") ||
       lowerName.endsWith(".ts") ||
@@ -158,13 +179,18 @@ export function MessageComposer({
       lowerName.endsWith(".sql");
     if (!isKbFile && !isCodeFile) {
       setAttachmentError(
-        "Unsupported file type. Attach .md, .txt, .csv, .json, or code files (.py, .ts, .js, .sql)."
+        "Unsupported file type. Attach .pdf, .docx, .xlsx, .md, .txt, .csv, .json, or code files (.py, .ts, .js, .sql)."
       );
       return;
     }
-    if (file.size === 0 || file.size > MAX_ATTACHED_FILE_BYTES) {
+    const maxBytes = isBinaryKbFile
+      ? MAX_ATTACHED_BINARY_BYTES
+      : MAX_ATTACHED_FILE_BYTES;
+    if (file.size === 0 || file.size > maxBytes) {
       setAttachmentError(
-        "File must be non-empty and at most 256 KB."
+        isBinaryKbFile
+          ? "Binary document must be non-empty and at most 512 KB."
+          : "File must be non-empty and at most 256 KB."
       );
       return;
     }
@@ -172,15 +198,15 @@ export function MessageComposer({
     const uploadResetSeq = attachmentResetSeqRef.current;
     setAttachingFile(true);
     try {
-      const content = await file.text();
-      if (!mountedRef.current || attachmentResetSeqRef.current !== uploadResetSeq) {
-        return;
-      }
-      if (!content.trim()) {
-        setAttachmentError("Attached file is empty.");
-        return;
-      }
       if (isCodeFile) {
+        const content = await file.text();
+        if (!mountedRef.current || attachmentResetSeqRef.current !== uploadResetSeq) {
+          return;
+        }
+        if (!content.trim()) {
+          setAttachmentError("Attached file is empty.");
+          return;
+        }
         const ext = lowerName.split(".").pop() || "python";
         const lang = ext === "py" ? "python" : ext === "tsx" || ext === "ts" ? "typescript" : ext === "js" ? "javascript" : "sql";
         const boundedCode = content.slice(0, 7_500);
@@ -193,41 +219,73 @@ export function MessageComposer({
         });
         return;
       }
+
+      onAttachmentBusyChange?.(true);
       const title = normalizeSourceTitle(file.name);
-      const response = lowerName.endsWith(".json")
-        ? await acquireKnowledgeJsonBundle({ title, raw_json: content })
-        : lowerName.endsWith(".csv")
-          ? await acquireKnowledgeCsvTriples({ title, raw_csv: content })
-          : await acquireKnowledgeDocument({
-              title,
-              format:
-                lowerName.endsWith(".md") || lowerName.endsWith(".markdown")
-                  ? "markdown"
-                  : "plain_text",
-              content,
-            });
+      let proposalResponse;
+      if (isBinaryKbFile) {
+        const buf = await file.arrayBuffer();
+        if (!mountedRef.current || attachmentResetSeqRef.current !== uploadResetSeq) {
+          return;
+        }
+        proposalResponse = await ingestAutonomousFile({
+          filename: file.name,
+          title,
+          content_base64: arrayBufferToBase64(buf),
+        });
+      } else {
+        const content = await file.text();
+        if (!mountedRef.current || attachmentResetSeqRef.current !== uploadResetSeq) {
+          return;
+        }
+        if (!content.trim()) {
+          setAttachmentError("Attached file is empty.");
+          return;
+        }
+        proposalResponse = await ingestAutonomousFile({
+          filename: file.name,
+          title,
+          content_text: content,
+        });
+      }
 
       if (!mountedRef.current || attachmentResetSeqRef.current !== uploadResetSeq) {
         return;
       }
 
+      const cands = proposalResponse.candidates ?? {};
+      const segs = cands.segments_created ?? 0;
+      const factsCount =
+        proposalResponse.persisted_fact_ids.length ||
+        (cands.facts?.length ?? 0) ||
+        (cands.structured_facts_created ?? 0);
+      const rulesCount =
+        proposalResponse.persisted_rule_ids.length || (cands.rules?.length ?? 0);
+      const conflictsCount = cands.conflicts?.length ?? 0;
+
       const detailParts: string[] = [];
-      if (response.segments_created > 0) {
-        detailParts.push(`${response.segments_created} segments`);
+      if (segs > 0) detailParts.push(`${segs} segments`);
+      if (factsCount > 0) detailParts.push(`${factsCount} facts`);
+      if (rulesCount > 0) detailParts.push(`${rulesCount} rules`);
+      if (conflictsCount > 0) {
+        detailParts.push(`${conflictsCount} conflict(s) detected`);
+      } else if (proposalResponse.lifecycle_stage === "awaiting_confirmation") {
+        detailParts.push("confirmation requested");
       }
-      if (response.facts_created > 0) {
-        detailParts.push(`${response.facts_created} facts`);
-      }
-      if (response.deduplicated) {
+      if (proposalResponse.deduplicated) {
         detailParts.push("already indexed");
       }
       setAttachmentSummary({
-        title: response.source.title,
-        detail: detailParts.length > 0 ? detailParts.join(" · ") : "indexed in Knowledge Base",
+        title: proposalResponse.title,
+        detail:
+          detailParts.length > 0
+            ? detailParts.join(" · ")
+            : "indexed & analyzed autonomously",
       });
       onAttachedSource?.({
-        id: response.source.id,
-        title: response.source.title,
+        id: proposalResponse.source_id || proposalResponse.id,
+        title: proposalResponse.title,
+        proposalId: proposalResponse.id,
       });
     } catch (error) {
       if (!mountedRef.current || attachmentResetSeqRef.current !== uploadResetSeq) {
@@ -241,6 +299,7 @@ export function MessageComposer({
     } finally {
       if (mountedRef.current && attachmentResetSeqRef.current === uploadResetSeq) {
         setAttachingFile(false);
+        onAttachmentBusyChange?.(false);
       }
     }
   };
@@ -311,7 +370,7 @@ export function MessageComposer({
           <input
             ref={fileInputRef}
             type="file"
-            accept=".md,.markdown,.txt,.csv,.json,.py,.ts,.tsx,.js,.sql"
+            accept=".pdf,.docx,.xlsx,.md,.markdown,.txt,.csv,.json,.py,.ts,.tsx,.js,.sql"
             onChange={(event) => void handleFileSelected(event)}
             className="hidden"
             data-testid="knowledge-file-input"
@@ -321,7 +380,7 @@ export function MessageComposer({
             data-testid="attach-knowledge-file-button"
             onClick={() => fileInputRef.current?.click()}
             disabled={attachingFile || isSubmitting || isStreaming}
-            title="Attach .md, .txt, .csv, or .json file into your Knowledge Base"
+            title="Attach .pdf, .docx, .xlsx, .md, .txt, .csv, or .json into your Knowledge Base"
             aria-label="Attach knowledge file"
             className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-slate-400/20 bg-slate-900/70 text-slate-300 transition hover:border-cyan-400/45 hover:text-cyan-200 disabled:cursor-not-allowed disabled:opacity-50"
           >
@@ -352,7 +411,19 @@ export function MessageComposer({
             id="nexa-message-input"
             rows={1}
             value={value}
-            onChange={(event) => onChange(event.target.value)}
+            onChange={(event) => {
+              const nextText = event.target.value;
+              onChange(nextText);
+              const sel =
+                typeof event.currentTarget.selectionStart === "number"
+                  ? event.currentTarget.selectionStart
+                  : nextText.length;
+              const lastNl = nextText.lastIndexOf("\n", Math.max(0, sel - 1));
+              const col = sel - (lastNl + 1);
+              const ratio = Math.min(1, Math.max(0, col / 52));
+              onTypingActivity?.(nextText.length > 0, ratio);
+            }}
+            onBlur={() => onTypingActivity?.(false, 0.5)}
             onKeyDown={handleKeyDown}
             disabled={isSubmitting}
             placeholder={
@@ -405,7 +476,7 @@ export function MessageComposer({
                 <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-cyan-400" />
                 <span>Nexa-AI</span>
                 <span className="text-cyan-300/90">
-                  · Intent routing, Knowledge &amp; Rules active
+                  · Adaptive routing across Knowledge, Rules &amp; Tools
                 </span>
               </span>
             ) : (
@@ -416,7 +487,7 @@ export function MessageComposer({
           </div>
           <div className="flex items-center gap-3 text-slate-500">
             <span className="hidden sm:inline">
-              Attach .md/.txt/.csv/.json · Enter to send · Shift+Enter for new line
+              Attach .pdf/.docx/.xlsx/.md/.txt/.csv/.json or code · Enter to send · Shift+Enter for new line
             </span>
             {overLimit && (
               <span className="font-medium text-rose-400">

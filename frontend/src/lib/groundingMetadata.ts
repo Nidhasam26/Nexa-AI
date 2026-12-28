@@ -1,6 +1,7 @@
 import type { Message } from "@/types/chat";
 import type {
   ActiveGroundingStatus,
+  AutonomousAcquisitionSummary,
   CognitivePlanSummary,
   DerivedConclusionItem,
   EmittedFlagItem,
@@ -815,6 +816,7 @@ const VALID_INTENTS: ReadonlySet<string> = new Set([
   "document_query",
   "tool_task",
   "fact_lookup",
+  "knowledge_acquisition",
   "knowledge_query",
 ]);
 
@@ -826,6 +828,7 @@ const INTENT_LABELS: Readonly<Record<TurnIntentKind, string>> = {
   document_query: "Document & Source Lookup",
   tool_task: "Tool-Assisted Lookup",
   fact_lookup: "Fact Lookup",
+  knowledge_acquisition: "Knowledge Acquisition",
   knowledge_query: "Knowledge Synthesis",
 };
 
@@ -1278,4 +1281,107 @@ export function extractExecutionTrace(
     }
   }
   return steps;
+}
+
+export function extractAutonomousAcquisition(
+  message: Message
+): AutonomousAcquisitionSummary | null {
+  if (message.role !== "assistant" || !isPlainRecord(message.metadata)) {
+    return null;
+  }
+  const raw = message.metadata.autonomous_acquisition;
+  if (!isPlainRecord(raw)) {
+    return null;
+  }
+  const rawCounts = isPlainRecord(raw.counts) ? raw.counts : {};
+  const toCount = (v: unknown): number =>
+    typeof v === "number" && Number.isFinite(v) && v >= 0
+      ? Math.min(500, Math.floor(v))
+      : 0;
+
+  const epistemicSummary: Record<string, number> = {};
+  if (isPlainRecord(raw.epistemic_summary)) {
+    for (const [k, v] of Object.entries(raw.epistemic_summary)) {
+      if (typeof v === "number" && Number.isFinite(v) && v >= 0) {
+        epistemicSummary[k] = Math.floor(v);
+      }
+    }
+  }
+
+  const archivedRules: Array<{ id: string; slug: string; name: string }> = [];
+  if (Array.isArray(raw.archived_rules)) {
+    for (const entry of raw.archived_rules.slice(0, 5)) {
+      if (typeof entry === "string") {
+        const clean = sanitizeDisplayString(entry, 240);
+        if (clean) {
+          const m = clean.match(/^(.+?)\s+\(([^)]+)\)\s+\[([^\]]+)\]$/);
+          if (m) {
+            archivedRules.push({
+              id: m[3].slice(0, 64),
+              slug: m[2].slice(0, 80),
+              name: m[1].slice(0, 120),
+            });
+          } else {
+            archivedRules.push({
+              id: clean.slice(0, 64),
+              slug: clean.slice(0, 80),
+              name: clean.slice(0, 120),
+            });
+          }
+        }
+      } else if (isPlainRecord(entry)) {
+        const id = sanitizeDisplayString(entry.id, 64);
+        const slug = sanitizeDisplayString(entry.slug, 80);
+        const name = sanitizeDisplayString(entry.name, 120);
+        if (id && name) {
+          archivedRules.push({ id, slug: slug || id, name });
+        }
+      }
+    }
+  }
+
+  const intent = sanitizeDisplayString(raw.intent, 48) || "autonomous_acquisition";
+  const proposalId = sanitizeDisplayString(raw.proposal_id, 64) || null;
+  const sourceId = sanitizeDisplayString(raw.source_id, 64) || null;
+  const title = sanitizeDisplayString(raw.title, 180) || "Autonomous Knowledge";
+  const originalFormat = sanitizeDisplayString(raw.original_format, 32) || "plain_text";
+  const lifecycleStage =
+    sanitizeDisplayString(raw.lifecycle_stage, 32) || "persisted";
+  const summaryText = sanitizeDisplayString(raw.summary_text, 280) || "";
+  const version =
+    typeof raw.version === "number" && Number.isFinite(raw.version)
+      ? Math.floor(raw.version)
+      : null;
+
+  return {
+    intent,
+    proposalId,
+    version,
+    sourceId,
+    title,
+    originalFormat,
+    lifecycleStage,
+    deduplicated: raw.deduplicated === true,
+    actionRequired: raw.action_required === true,
+    sensitiveBlocked: raw.sensitive_blocked === true,
+    counts: {
+      factsExtracted: toCount(rawCounts.facts_extracted),
+      factsPersisted: toCount(rawCounts.facts_persisted),
+      rulesIdentified: toCount(rawCounts.rules_identified),
+      rulesActivated: toCount(rawCounts.rules_activated),
+      conflicts: toCount(rawCounts.conflicts),
+      ambiguities: toCount(rawCounts.ambiguities),
+      segments: toCount(rawCounts.segments),
+    },
+    epistemicSummary,
+    factSummaries: sanitizeStringArray(raw.fact_summaries, 6, 220),
+    ruleSummaries: sanitizeStringArray(raw.rule_summaries, 5, 180),
+    conflictSummaries: sanitizeStringArray(raw.conflict_summaries, 5, 220),
+    ambiguityMessages: sanitizeStringArray(raw.ambiguity_messages, 4, 220),
+    injectionWarnings: sanitizeStringArray(raw.injection_warnings, 3, 180),
+    derivedPreviews: sanitizeStringArray(raw.derived_previews, 4, 220),
+    archivedRules,
+    archivedFacts: sanitizeStringArray(raw.archived_facts, 5, 220),
+    summaryText,
+  };
 }

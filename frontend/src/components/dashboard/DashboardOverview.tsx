@@ -180,7 +180,7 @@ export function DashboardOverview() {
               <div className="space-y-5">
                 <div className="inline-flex items-center gap-2 rounded-full border border-cyan-400/30 bg-cyan-500/10 px-3 py-1 text-[11px] font-semibold uppercase tracking-[0.14em] text-cyan-200">
                   <NexaMark className="h-4 w-4" />
-                  Nexa-AI · Knowledge-Based Intelligent Assistant
+                  NEXA-AI · Beyond Artificial Conversation
                 </div>
 
                 <h1 className="text-3xl font-semibold tracking-tight text-white sm:text-5xl sm:leading-[1.1]">

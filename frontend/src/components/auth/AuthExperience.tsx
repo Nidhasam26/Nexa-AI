@@ -14,8 +14,15 @@ interface AuthExperienceProps {
 const MOOD_STATUS_LABEL: Record<MascotMood, string> = {
   idle: "Ready · Unified Assistant",
   welcome: "Ready · Knowledge & Reasoning",
+  typing: "Listening · Input active",
   focused: "Listening · Input active",
   typing_password: "Privacy Shield · Eye guard on",
+  thinking: "Thinking · Processing request",
+  retrieving: "Retrieving · Searching knowledge",
+  reasoning: "Reasoning · Deterministic inference",
+  generating: "Generating · Responding",
+  success: "Verified · Session ready",
+  cancelled: "Settled · Ready",
   submitting: "Verifying · Establishing session",
   error: "Attention · Check form details",
 };
@@ -103,7 +110,12 @@ export function AuthExperience({ initialMode }: AuthExperienceProps) {
               aria-hidden="true"
               className="pointer-events-none absolute top-0 h-72 w-72 rounded-full bg-[radial-gradient(circle_at_center,rgba(56,189,248,0.14)_0%,rgba(59,130,246,0.06)_45%,transparent_72%)]"
             />
-            <NexaMascot mood={mascotMood} size="hero" className="relative" />
+            <NexaMascot
+              mood={mascotMood}
+              size="hero"
+              floating={true}
+              className="relative"
+            />
 
             <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
               <span className="rounded-full border border-cyan-400/20 bg-slate-950/45 px-3 py-1 text-[11px] font-medium text-cyan-200">

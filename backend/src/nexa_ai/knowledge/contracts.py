@@ -60,6 +60,80 @@ SOURCE_TYPE_VALUES: Final[tuple[SourceType, ...]] = (
     "rule_derived",
 )
 
+EpistemicItemStatus = Literal[
+    "extracted",
+    "user_confirmed",
+    "verified",
+    "derived",
+    "unverified",
+    "conflicting",
+    "rejected",
+]
+EPISTEMIC_ITEM_STATUS_VALUES: Final[tuple[EpistemicItemStatus, ...]] = (
+    "extracted",
+    "user_confirmed",
+    "verified",
+    "derived",
+    "unverified",
+    "conflicting",
+    "rejected",
+)
+
+AcquisitionLifecycleStage = Literal[
+    "received",
+    "extracting",
+    "candidates_identified",
+    "validated",
+    "awaiting_confirmation",
+    "conflict_detected",
+    "persisted",
+    "partially_persisted",
+    "rejected",
+    "cancelled",
+    "failed",
+]
+ACQUISITION_LIFECYCLE_STAGE_VALUES: Final[tuple[AcquisitionLifecycleStage, ...]] = (
+    "received",
+    "extracting",
+    "candidates_identified",
+    "validated",
+    "awaiting_confirmation",
+    "conflict_detected",
+    "persisted",
+    "partially_persisted",
+    "rejected",
+    "cancelled",
+    "failed",
+)
+
+
+def resolve_fact_epistemic_status(
+    *,
+    verification_status: VerificationStatus,
+    metadata: Mapping[str, Any] | None = None,
+    source_type: SourceType | None = None,
+) -> EpistemicItemStatus:
+    """Resolve canonical 7-state epistemic classification for stored or acquired facts."""
+    if verification_status == "disputed":
+        return "conflicting"
+    if verification_status == "deprecated":
+        return "rejected"
+    if source_type == "rule_derived":
+        return "derived"
+    if verification_status == "verified":
+        if isinstance(metadata, Mapping) and metadata.get("epistemic_origin") == "user_confirmed":
+            return "user_confirmed"
+        return "verified"
+    if isinstance(metadata, Mapping):
+        origin = metadata.get("epistemic_origin")
+        if origin == "user_confirmed":
+            return "user_confirmed"
+        if origin == "extracted":
+            return "extracted"
+        if origin == "rejected":
+            return "rejected"
+    return "unverified"
+
 MAX_SLUG_LENGTH: Final[int] = 80
 MAX_NAME_LENGTH: Final[int] = 160
 MAX_RELATION_NAME_LENGTH: Final[int] = 120

@@ -8,6 +8,7 @@ Routes each user turn cleanly without external classifier dependencies:
   - ``document_query``: document, source, section, excerpt, or uploaded-file queries
   - ``tool_task``: explicit inspect/list/search/audit/verify requests
   - ``fact_lookup``: targeted attribute or numeric lookup questions
+  - ``knowledge_acquisition``: explicit user commands to remember, update, or forget knowledge
   - ``knowledge_query``: general domain questions grounded against stored knowledge
 """
 
@@ -38,8 +39,137 @@ TurnIntentKind = Literal[
     "document_query",
     "tool_task",
     "fact_lookup",
+    "knowledge_acquisition",
     "knowledge_query",
 ]
+
+AutonomousActionKind = Literal[
+    "none",
+    "attached_document_review",
+    "learn_statement",
+    "update_fact",
+    "forget_rule",
+    "compare_policy",
+]
+
+_QUESTION_START_RE: Final[re.Pattern[str]] = re.compile(
+    r"^\s*(?:what|who|where|when|why|how|which|is|are|can|could|does|do|should|"
+    r"explain|tell\s+me|check|show)\b",
+    re.IGNORECASE,
+)
+
+_FORGET_KNOWLEDGE_RE: Final[re.Pattern[str]] = re.compile(
+    r"^\s*(?:please\s+)?forget\s+(?:the\s+)?(?:outdated\s+|stored\s+|fact\s+about\s+)?"
+    r"(.+?)(?:\s+rule|\s+policy|\s+fact)?[.!?]*$",
+    re.IGNORECASE,
+)
+
+_COMPARE_KNOWLEDGE_RE: Final[re.Pattern[str]] = re.compile(
+    r"\bcompare\s+(?:this\s+)?(?:document|policy|file|rules?|upload)\s+"
+    r"(?:with|against|to)\s+(?:the\s+)?existing\b",
+    re.IGNORECASE,
+)
+
+_UPDATE_KNOWLEDGE_RE: Final[re.Pattern[str]] = re.compile(
+    r"^\s*(?:correction\s*:\s*.+|"
+    r"(?:please\s+)?(?:change|update|correct|revise|set)\s+"
+    r"(?!me\b|us\b|"
+    r"my\s+(?:preference|goal|objective|name|timezone|time\s+zone|favorite|preferred|"
+    r"background|style|schedule|workflow)\b|"
+    r"(?:the\s+|my\s+|a\s+|an\s+)?"
+    r"(?:tone|format|style|return\s+type|button(?:\s+label)?|label|timeout|"
+    r"intro(?:duction)?|summary|heading|title|paragraph|draft|copy|wording|"
+    r"phrasing|text|response|answer|code|function|variable|color|theme|layout|"
+    r"font|margin|padding)\b)"
+    r".+?(?:\s+to\s+|\s+using\s+this\b|\s*=\s*))",
+    re.IGNORECASE,
+)
+
+_UNDERSTAND_DOC_KNOWLEDGE_RE: Final[re.Pattern[str]] = re.compile(
+    r"^\s*(?:please\s+)?(?:understand|learn|extract|ingest|process)\s+"
+    r"(?:this\s+|the\s+)?(?:attached\s+|uploaded\s+)?"
+    r"(?:policy|document|file|rules?|handbook|spreadsheet|pdf|docx|xlsx)\b",
+    re.IGNORECASE,
+)
+
+_PREFERENCE_MEMORY_RE: Final[re.Pattern[str]] = re.compile(
+    r"^\s*(?:please\s+)?(?:remember\s+(?:that\s+|this\s*:?\s*|:\s*)?"
+    r"(?:i\s+(?:prefer|like|work|am|have|use|want|need)|"
+    r"my\s+(?:preference|goal|objective|name|timezone|time\s+zone|project|role|"
+    r"favorite|preferred|background|style|schedule|workflow|team|company)|"
+    r"prefer\s+|"
+    r"always\s+(?:respond|reply|answer|explain|use))|"
+    r"always\s+respond\s+(?:with|in|using)\b)",
+    re.IGNORECASE,
+)
+
+_EXPLICIT_ACQ_DELIMITED_RE: Final[re.Pattern[str]] = re.compile(
+    r"^\s*(?:please\s+)?(?:remember|save|store|record|note|learn)"
+    r"(?:\s*:\s*|\s+(?:the\s+fact\s+that|that|this(?:\s+fact)?)\b[:\s]*)(?P<body>.+)$",
+    re.IGNORECASE | re.DOTALL,
+)
+
+_EXPLICIT_REMEMBER_BARE_RE: Final[re.Pattern[str]] = re.compile(
+    r"^\s*(?:please\s+)?remember\s+(?!what\b|who\b|where\b|when\b|why\b|how\b|"
+    r"if\b|whether\b|to\s+)(?P<body>.+)$",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def match_explicit_knowledge_instruction(
+    user_message: str,
+    *,
+    has_attached_proposals: bool = False,
+    has_attached_sources: bool = False,
+) -> AutonomousActionKind:
+    """Detect explicit conversational knowledge acquisition, update, or forget commands."""
+    stripped = user_message.strip()
+    if not stripped:
+        return "none"
+
+    if _COMPARE_KNOWLEDGE_RE.search(stripped):
+        return "compare_policy"
+
+    if has_attached_proposals or (
+        has_attached_sources and _UNDERSTAND_DOC_KNOWLEDGE_RE.search(stripped)
+    ):
+        return "attached_document_review"
+
+    forget_match = _FORGET_KNOWLEDGE_RE.match(stripped)
+    if forget_match and not stripped.endswith("?"):
+        topic_terms = [
+            t
+            for t in re.findall(r"[A-Za-z0-9_-]{3,}", forget_match.group(1))
+            if t.lower() not in {"the", "outdated", "stored", "old", "my", "our", "fact", "about"}
+        ]
+        if topic_terms:
+            return "forget_rule"
+
+    if _UPDATE_KNOWLEDGE_RE.match(stripped) and not stripped.endswith("?"):
+        return "update_fact"
+
+    if _PREFERENCE_MEMORY_RE.match(stripped):
+        return "none"
+
+    if stripped.endswith("?"):
+        return "none"
+
+    delim_match = _EXPLICIT_ACQ_DELIMITED_RE.match(stripped)
+    if delim_match:
+        body = delim_match.group("body").strip()
+        if len(body) >= 5 and not _QUESTION_START_RE.match(body):
+            return "learn_statement"
+
+    bare_match = _EXPLICIT_REMEMBER_BARE_RE.match(stripped)
+    if bare_match:
+        body = bare_match.group("body").strip()
+        if len(body) >= 5 and not _QUESTION_START_RE.match(body):
+            return "learn_statement"
+
+    if _UNDERSTAND_DOC_KNOWLEDGE_RE.search(stripped) and not _QUESTION_START_RE.match(stripped):
+        return "learn_statement"
+
+    return "none"
 
 UNIFIED_NEXA_ASSISTANT_ID: Final[uuid.UUID] = uuid.uuid5(
     uuid.NAMESPACE_DNS,
@@ -78,6 +208,19 @@ _RULE_KEYWORDS: Final[frozenset[str]] = frozenset(
         "exceeds",
         "threshold",
         "eligible",
+        "eligibility",
+        "ineligible",
+        "qualify",
+        "qualifies",
+        "qualified",
+        "qualification",
+        "minimum",
+        "requirement",
+        "requirements",
+        "meet",
+        "meets",
+        "satisfy",
+        "satisfies",
         "compliant",
         "compliance",
         "evaluate",
@@ -121,6 +264,48 @@ _DOCUMENT_KEYWORDS: Final[frozenset[str]] = frozenset(
         "excerpt",
         "markdown",
         "csv",
+        "xlsx",
+        "spreadsheet",
+        "spreadsheets",
+        "workbook",
+        "sheet",
+        "uploaded",
+        "file",
+    }
+)
+
+_PLANNING_ROUTING_KEYWORDS: Final[frozenset[str]] = frozenset(
+    {
+        "plan",
+        "roadmap",
+        "schedule",
+        "milestone",
+        "strategy",
+        "study",
+    }
+)
+
+_MEMORY_RECALL_RE: Final[re.Pattern[str]] = re.compile(
+    r"\b(?:already\s+know|know\s+about\s+my|what\s+you\s+know\s+about|"
+    r"my\s+(?:project|deadlines?|goals?|requirements?|schedule))\b",
+    re.IGNORECASE,
+)
+
+_EXPLICIT_DOC_FILE_KEYWORDS: Final[frozenset[str]] = frozenset(
+    {
+        "document",
+        "documents",
+        "doc",
+        "docs",
+        "handbook",
+        "manual",
+        "markdown",
+        "csv",
+        "xlsx",
+        "spreadsheet",
+        "spreadsheets",
+        "workbook",
+        "sheet",
         "uploaded",
         "file",
     }
@@ -156,6 +341,7 @@ class TurnIntentRoute:
     use_reasoning: bool
     use_tools: bool
     planned_tool_names: tuple[str, ...] = ()
+    use_web_research: bool = False
     clarification_hint: str | None = None
     cognitive: CognitiveUnderstanding | None = None
 
@@ -252,20 +438,60 @@ def classify_turn_intent(
 
     has_rule = bool(tokens & _RULE_KEYWORDS)
     has_relation = bool(tokens & _RELATION_KEYWORDS)
-    has_document = bool(tokens & _DOCUMENT_KEYWORDS) or has_attached_sources
-    has_tool = bool(tokens & _TOOL_KEYWORDS)
-    has_fact = bool(
-        _FACT_QUERY_PATTERN.search(stripped) and (current_terms or has_substantive_context)
-    )
     has_math_expr = bool(re.search(r"\d+(?:\.\d+)?\s*[+\-*/^%]\s*\d+", stripped))
     has_code_block = "```" in stripped
     has_inline_doc = "[Attached Document:" in stripped
+    has_explicit_doc_file = bool(tokens & _EXPLICIT_DOC_FILE_KEYWORDS)
+    has_planning_or_memory = bool(
+        (tokens & _PLANNING_ROUTING_KEYWORDS) or _MEMORY_RECALL_RE.search(stripped)
+    )
+    has_document = bool(tokens & _DOCUMENT_KEYWORDS) or (
+        has_attached_sources
+        and not (
+            has_code_block
+            or has_computational_signal(stripped)
+            or has_planning_or_memory
+        )
+    )
+    has_tool = bool(tokens & _TOOL_KEYWORDS)
+    web_research_signal_words = frozenset(
+        {
+            "research",
+            "latest",
+            "online",
+            "web",
+            "internet",
+            "news",
+            "external",
+            "wikipedia",
+            "arxiv",
+        }
+    )
+    has_web_research_signal = bool(tokens & web_research_signal_words) and not has_code_block
+    is_pure_web_research = (
+        not (tokens & _EXPLICIT_DOC_FILE_KEYWORDS)
+        and not has_attached_sources
+        and has_web_research_signal
+        and not has_rule
+        and not has_relation
+        and not has_code_block
+    )
+    has_fact = bool(
+        _FACT_QUERY_PATTERN.search(stripped) and (current_terms or has_substantive_context)
+    )
 
-    all_signal_keywords = _RULE_KEYWORDS | _RELATION_KEYWORDS | _DOCUMENT_KEYWORDS | _TOOL_KEYWORDS
+    all_signal_keywords = (
+        _RULE_KEYWORDS
+        | _RELATION_KEYWORDS
+        | _DOCUMENT_KEYWORDS
+        | _TOOL_KEYWORDS
+        | _PLANNING_ROUTING_KEYWORDS
+    )
     if (
         not current_terms
         and not has_substantive_context
         and not (tokens & all_signal_keywords)
+        and not _MEMORY_RECALL_RE.search(stripped)
         and not has_computational_signal(stripped)
         and not has_code_block
         and not has_inline_doc
@@ -302,6 +528,7 @@ def classify_turn_intent(
         use_tools: bool,
         planned_tool_names: tuple[str, ...] = (),
         base_domain: CognitiveTaskDomain = "hybrid_knowledge",
+        allow_web_research: bool = True,
     ) -> TurnIntentRoute:
         cognitive = analyze_turn_cognition(
             stripped,
@@ -316,6 +543,7 @@ def classify_turn_intent(
             use_reasoning=use_reasoning,
             use_tools=use_tools,
             planned_tool_names=planned_tool_names,
+            use_web_research=allow_web_research and has_web_research_signal,
             cognitive=cognitive,
         )
 
@@ -345,6 +573,32 @@ def classify_turn_intent(
             ordered.append("knowledge.lookup_record")
         return tuple(ordered[:3])
 
+    explicit_acq_action = match_explicit_knowledge_instruction(
+        stripped,
+        has_attached_sources=has_attached_sources,
+    )
+    if explicit_acq_action in {"learn_statement", "update_fact", "forget_rule"}:
+        return _finish_route(
+            intent="knowledge_acquisition",
+            confidence="high",
+            use_knowledge=False,
+            use_reasoning=False,
+            use_tools=False,
+            base_domain="hybrid_knowledge",
+            allow_web_research=False,
+        )
+
+    if is_pure_web_research:
+        return _finish_route(
+            intent="knowledge_query",
+            confidence="high",
+            use_knowledge=True,
+            use_reasoning=True,
+            use_tools=True,
+            planned_tool_names=_compose_tools("knowledge.retrieve_documents"),
+            base_domain="web_research",
+        )
+
     if has_rule:
         return _finish_route(
             intent="rule_reasoning",
@@ -354,6 +608,43 @@ def classify_turn_intent(
             use_tools=True,
             planned_tool_names=_compose_tools("knowledge.run_inference"),
             base_domain="rule_inference",
+        )
+
+    if has_planning_or_memory and not has_explicit_doc_file and not has_relation:
+        plan_list: list[str] = []
+        if has_math_expr:
+            plan_list.append("math.evaluate_expression")
+        if has_code_block:
+            plan_list.append("code.analyze_snippet")
+        for candidate_tool in (
+            "memory.lookup",
+            "knowledge.search_entities",
+            "knowledge.run_inference",
+        ):
+            if candidate_tool not in plan_list:
+                plan_list.append(candidate_tool)
+        needs_inference = bool(
+            has_math_expr
+            or has_code_block
+            or (tokens & {"milestone", "project", "deadlines", "requirements"})
+        )
+        plan_tools = tuple(
+            plan_list[:3]
+            if needs_inference
+            else [t for t in plan_list if t != "knowledge.run_inference"][:3]
+        )
+        return _finish_route(
+            intent="knowledge_query",
+            confidence="high",
+            use_knowledge=True,
+            use_reasoning=True,
+            use_tools=True,
+            planned_tool_names=plan_tools,
+            base_domain=(
+                "multi_step_planning"
+                if (tokens & _PLANNING_ROUTING_KEYWORDS)
+                else "hybrid_knowledge"
+            ),
         )
 
     if has_relation:
@@ -438,7 +729,12 @@ def classify_turn_intent(
 
     if has_computational_signal(stripped):
         has_inline_math = bool(re.search(r"\d+(?:\.\d+)?\s*[+\-*/^%]\s*\d+", stripped))
-        math_tools_list: list[str] = ["math.evaluate_expression"] if has_inline_math else []
+        has_labeled_numbers = len(re.findall(r"\b\d[\d,]*(?:\.\d+)?\b", stripped)) >= 2
+        math_tools_list: list[str] = (
+            ["math.evaluate_expression"]
+            if (has_inline_math or has_labeled_numbers)
+            else []
+        )
         if terms or has_substantive_context:
             for candidate_tool in _compose_tools("knowledge.lookup_record"):
                 if candidate_tool not in math_tools_list:

@@ -21,7 +21,16 @@ from nexa_ai.knowledge.acquisition import (
     segment_markdown,
     segment_plain_text,
 )
+from nexa_ai.knowledge.autonomous_service import (
+    PROPOSAL_RESOLUTION_ACTIONS,
+    AutonomousKnowledgeService,
+    AutonomousProposalSpec,
+    DetectedConflict,
+    ProposalResolutionAction,
+)
 from nexa_ai.knowledge.contracts import (
+    ACQUISITION_LIFECYCLE_STAGE_VALUES,
+    EPISTEMIC_ITEM_STATUS_VALUES,
     FACT_POLARITY_VALUES,
     KNOWLEDGE_SCOPE_VALUES,
     KNOWLEDGE_STATUS_VALUES,
@@ -39,6 +48,8 @@ from nexa_ai.knowledge.contracts import (
     OBJECT_DATATYPE_VALUES,
     SOURCE_TYPE_VALUES,
     VERIFICATION_STATUS_VALUES,
+    AcquisitionLifecycleStage,
+    EpistemicItemStatus,
     EvidenceInput,
     FactPolarity,
     KnowledgeEntitySpec,
@@ -51,7 +62,16 @@ from nexa_ai.knowledge.contracts import (
     ObjectDatatype,
     SourceType,
     VerificationStatus,
+    resolve_fact_epistemic_status,
     thaw_json_value,
+)
+from nexa_ai.knowledge.document_parser import (
+    SUPPORTED_UPLOAD_FORMATS,
+    ExtractedTable,
+    ParsedDocumentResult,
+    SupportedUploadFormat,
+    detect_upload_format,
+    parse_uploaded_document,
 )
 from nexa_ai.knowledge.embeddings import (
     DEFAULT_EMBEDDING_DIMENSIONS,
@@ -104,6 +124,7 @@ from nexa_ai.knowledge.inference import (
 )
 from nexa_ai.knowledge.inference_service import KnowledgeInferenceService
 from nexa_ai.knowledge.models import (
+    KnowledgeAcquisitionProposal,
     KnowledgeDocumentSegment,
     KnowledgeEntity,
     KnowledgeFact,
@@ -220,7 +241,26 @@ MODULE_STATUS = "active"
 
 __all__ = [
     "ACQUISITION_FORMAT_VALUES",
+    "ACQUISITION_LIFECYCLE_STAGE_VALUES",
+    "AcquisitionFormat",
+    "AcquisitionLifecycleStage",
+    "AcquisitionResult",
+    "AutonomousKnowledgeService",
+    "AutonomousProposalSpec",
     "COMPARISON_OPERATOR_VALUES",
+    "DetectedConflict",
+    "EPISTEMIC_ITEM_STATUS_VALUES",
+    "EpistemicItemStatus",
+    "ExtractedTable",
+    "KnowledgeAcquisitionProposal",
+    "PROPOSAL_RESOLUTION_ACTIONS",
+    "ParsedDocumentResult",
+    "ProposalResolutionAction",
+    "SUPPORTED_UPLOAD_FORMATS",
+    "SupportedUploadFormat",
+    "detect_upload_format",
+    "parse_uploaded_document",
+    "resolve_fact_epistemic_status",
     "CONFLICT_RESOLUTION_POLICY_VALUES",
     "DEFAULT_EMBEDDING_DIMENSIONS",
     "DEFAULT_FACT_VERIFICATION_STATUSES",

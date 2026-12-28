@@ -903,3 +903,138 @@ class KnowledgeRule(EntityBase):
         DateTime(timezone=True),
         nullable=True,
     )
+
+
+class KnowledgeAcquisitionProposal(EntityBase):
+    """Durable lifecycle and confirmation staging record for autonomous acquisition."""
+
+    __tablename__ = "knowledge_acquisition_proposals"
+    __table_args__ = (
+        CheckConstraint("scope IN ('system', 'user')", name="scope_valid"),
+        CheckConstraint(
+            "(scope = 'system' AND owner_id IS NULL) OR (scope = 'user' AND owner_id IS NOT NULL)",
+            name="scope_owner_consistent",
+        ),
+        CheckConstraint(
+            "lifecycle_stage IN ("
+            "'received', 'extracting', 'candidates_identified', 'validated', "
+            "'awaiting_confirmation', 'conflict_detected', 'persisted', "
+            "'partially_persisted', 'rejected', 'cancelled', 'failed'"
+            ")",
+            name="lifecycle_stage_valid",
+        ),
+        CheckConstraint(
+            "length(trim(title)) > 0 AND length(title) <= 200",
+            name="title_valid",
+        ),
+        CheckConstraint(
+            "content_hash IS NULL OR length(content_hash) = 64",
+            name="content_hash_length",
+        ),
+        CheckConstraint("version >= 1", name="version_positive"),
+        Index(None, "owner_id", "lifecycle_stage"),
+        Index(None, "conversation_id", "created_at"),
+        Index(None, "source_id"),
+        Index(
+            "uq_knowledge_acq_proposals_owner_active_hash",
+            "owner_id",
+            "content_hash",
+            unique=True,
+            postgresql_where=text(
+                "scope = 'user' AND owner_id IS NOT NULL AND content_hash IS NOT NULL "
+                "AND deleted_at IS NULL "
+                "AND lifecycle_stage NOT IN ('rejected', 'cancelled', 'failed')"
+            ),
+            sqlite_where=text(
+                "scope = 'user' AND owner_id IS NOT NULL AND content_hash IS NOT NULL "
+                "AND deleted_at IS NULL "
+                "AND lifecycle_stage NOT IN ('rejected', 'cancelled', 'failed')"
+            ),
+        ),
+    )
+
+    scope: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default="user",
+        server_default="user",
+    )
+    owner_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=True,
+    )
+    source_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("knowledge_sources.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    conversation_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("conversations.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    source_message_id: Mapped[uuid.UUID | None] = mapped_column(nullable=True)
+    title: Mapped[str] = mapped_column(String(200), nullable=False)
+    input_mode: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+        default="document",
+        server_default="document",
+    )
+    original_filename: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    original_format: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+        default="plain_text",
+        server_default="plain_text",
+    )
+    content_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    raw_excerpt: Mapped[str] = mapped_column(
+        String(2000),
+        nullable=False,
+        default="",
+        server_default="",
+    )
+    lifecycle_stage: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+        default="received",
+        server_default="received",
+    )
+    candidates_json: Mapped[dict[str, Any]] = mapped_column(
+        "candidates",
+        _METADATA_JSON_TYPE,
+        nullable=False,
+        default=dict,
+        server_default=text("'{}'"),
+    )
+    epistemic_summary_json: Mapped[dict[str, Any]] = mapped_column(
+        "epistemic_summary",
+        _METADATA_JSON_TYPE,
+        nullable=False,
+        default=dict,
+        server_default=text("'{}'"),
+    )
+    persisted_fact_ids_json: Mapped[list[str]] = mapped_column(
+        "persisted_fact_ids",
+        _METADATA_JSON_TYPE,
+        nullable=False,
+        default=list,
+        server_default=text("'[]'"),
+    )
+    persisted_rule_ids_json: Mapped[list[str]] = mapped_column(
+        "persisted_rule_ids",
+        _METADATA_JSON_TYPE,
+        nullable=False,
+        default=list,
+        server_default=text("'[]'"),
+    )
+    error_detail: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    version: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=1,
+        server_default="1",
+    )
+    deleted_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )

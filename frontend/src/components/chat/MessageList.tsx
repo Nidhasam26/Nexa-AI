@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { NexaMascot } from "@/components/brand/NexaMascot";
+import { type MascotMood, NexaMascot } from "@/components/brand/NexaMascot";
 import {
   MessageBubble,
   type StreamingActivityPhase,
@@ -70,6 +70,9 @@ interface MessageListProps {
   isArchived?: boolean;
   groundingEnabled?: boolean;
   toolsEnabled?: boolean;
+  welcomeMascotMood?: MascotMood;
+  streamingMascotMood?: MascotMood;
+  typingGazeHint?: number;
 }
 
 export function MessageList({
@@ -91,6 +94,9 @@ export function MessageList({
   isArchived = false,
   groundingEnabled = true,
   toolsEnabled = true,
+  welcomeMascotMood = "idle",
+  streamingMascotMood,
+  typingGazeHint = 0,
 }: MessageListProps) {
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const bottomAnchorRef = useRef<HTMLDivElement | null>(null);
@@ -162,15 +168,26 @@ export function MessageList({
               <div className="mb-3 flex flex-col items-center gap-2">
                 <NexaMascot
                   size="compact"
-                  mood={turnError ? "error" : "idle"}
+                  mood={turnError ? "error" : welcomeMascotMood}
+                  gazeHint={typingGazeHint}
                   floating={false}
                 />
                 <span
                   data-testid="assistant-ready-status"
                   className="inline-flex items-center gap-1.5 rounded-md border border-slate-700/80 bg-slate-900/70 px-2.5 py-0.5 text-[11px] font-medium text-cyan-200"
                 >
-                  <span className="h-1.5 w-1.5 rounded-full bg-cyan-400" />
-                  Ready
+                  <span
+                    className={`h-1.5 w-1.5 rounded-full ${
+                      turnError ? "bg-amber-400" : "bg-cyan-400"
+                    }`}
+                  />
+                  {turnError
+                    ? "Attention"
+                    : welcomeMascotMood === "retrieving"
+                      ? "Indexing knowledge..."
+                      : welcomeMascotMood === "typing"
+                        ? "Listening..."
+                        : "Ready"}
                 </span>
               </div>
 
@@ -252,6 +269,7 @@ export function MessageList({
               text={streamingDraft.text}
               stopping={streamingDraft.stopping}
               phase={streamingDraft.phase}
+              mascotMood={streamingMascotMood}
               providerModel={streamingDraft.providerModel}
               agentName="Nexa-AI Assistant"
               groundingEnabled={groundingEnabled}

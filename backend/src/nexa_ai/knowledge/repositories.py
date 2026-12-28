@@ -781,6 +781,7 @@ class KnowledgeFactRepository:
             KnowledgeFact.relation_id == relation_id,
             KnowledgeFact.scope == scope,
             KnowledgeFact.status == "active",
+            KnowledgeFact.verification_status != "deprecated",
         )
         if scope == "system":
             stmt = stmt.where(KnowledgeFact.owner_id.is_(None))
@@ -908,6 +909,7 @@ class KnowledgeFactRepository:
                 include_system=include_system,
             ),
             KnowledgeFact.status == "active",
+            KnowledgeFact.verification_status != "deprecated",
             KnowledgeRelation.status == "active",
             _visibility_clause(
                 KnowledgeRelation,
@@ -1081,6 +1083,7 @@ class KnowledgeFactRepository:
         filters: list[AnyClause] = [
             fact_vis,
             KnowledgeFact.status == "active",
+            KnowledgeFact.verification_status != "deprecated",
             KnowledgeRelation.status == "active",
             rel_vis,
             subject_ent.status == "active",

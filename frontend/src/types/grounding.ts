@@ -110,6 +110,7 @@ export type TurnIntentKind =
   | "document_query"
   | "tool_task"
   | "fact_lookup"
+  | "knowledge_acquisition"
   | "knowledge_query";
 
 export interface IntentRouteSummary {
@@ -193,4 +194,36 @@ export interface VerificationSummary {
   corrected: boolean;
   attempts: number;
   issueCodes: string[];
+}
+
+export interface AutonomousAcquisitionSummary {
+  intent: string;
+  proposalId: string | null;
+  version: number | null;
+  sourceId: string | null;
+  title: string;
+  originalFormat: string;
+  lifecycleStage: string;
+  deduplicated: boolean;
+  actionRequired: boolean;
+  sensitiveBlocked: boolean;
+  counts: {
+    factsExtracted: number;
+    factsPersisted: number;
+    rulesIdentified: number;
+    rulesActivated: number;
+    conflicts: number;
+    ambiguities: number;
+    segments: number;
+  };
+  epistemicSummary: Record<string, number>;
+  factSummaries: string[];
+  ruleSummaries: string[];
+  conflictSummaries: string[];
+  ambiguityMessages: string[];
+  injectionWarnings: string[];
+  derivedPreviews: string[];
+  archivedRules: Array<{ id: string; slug: string; name: string }>;
+  archivedFacts?: string[];
+  summaryText: string;
 }

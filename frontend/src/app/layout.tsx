@@ -4,9 +4,9 @@ import { AppShell } from "@/components/AppShell";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "Nexa-AI | Unified Knowledge-Based Intelligent Assistant",
+  title: "NEXA-AI | Beyond Artificial Conversation",
   description:
-    "One intelligent assistant powered by structured knowledge, deterministic rules, memory, and verifiable provenance.",
+    "NEXA-AI should not merely know answers — it builds understanding through structured knowledge, deterministic rules, memory, and verifiable provenance.",
 };
 
 export default async function RootLayout({

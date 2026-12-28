@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { NexaMascot } from "@/components/brand/NexaMascot";
 import { AuthForm } from "@/components/auth/AuthForm";
 import { AgentContextDrawer } from "@/components/chat/AgentContextDrawer";
 import { ConversationHeader } from "@/components/chat/ConversationHeader";
@@ -26,6 +27,14 @@ import {
   updateConversationTitle,
 } from "@/lib/chatApi";
 import { streamConversationTurn } from "@/lib/sseClient";
+import {
+  CANCELLED_SETTLE_MS,
+  deriveChatMascotState,
+  type MascotStatusTone,
+  SUCCESS_DISPLAY_MS,
+  TYPING_IDLE_DELAY_MS,
+  WELCOME_GREETING_MS,
+} from "@/lib/mascotState";
 import type {
   Conversation,
   ListableConversationStatus,
@@ -36,6 +45,31 @@ import type {
 const CONVERSATION_PAGE_SIZE = 30;
 const MESSAGE_PAGE_SIZE = 100;
 const DEFAULT_TITLE = "New conversation";
+
+const COMPANION_TONE_CLASSES: Readonly<
+  Record<MascotStatusTone, { dot: string; badge: string }>
+> = {
+  cyan: {
+    dot: "bg-cyan-400",
+    badge: "border-cyan-400/25 bg-cyan-400/10 text-cyan-200",
+  },
+  emerald: {
+    dot: "bg-emerald-400",
+    badge: "border-emerald-400/30 bg-emerald-500/10 text-emerald-200",
+  },
+  indigo: {
+    dot: "bg-indigo-400",
+    badge: "border-indigo-400/30 bg-indigo-500/10 text-indigo-200",
+  },
+  amber: {
+    dot: "bg-amber-400",
+    badge: "border-amber-400/35 bg-amber-500/10 text-amber-200",
+  },
+  slate: {
+    dot: "bg-slate-400",
+    badge: "border-slate-600/60 bg-slate-900/75 text-slate-300",
+  },
+};
 
 function deriveTitleFromPrompt(prompt: string): string {
   const firstLine = prompt.trim().split(/\r?\n/)[0]?.trim() ?? "";
@@ -124,6 +158,18 @@ export function ChatWorkspace() {
   const [contextPanelOpen, setContextPanelOpen] = useState(false);
   const [attachmentResetSeq, setAttachmentResetSeq] = useState(0);
 
+  // Interactive mascot companion state
+  const [welcomeActive, setWelcomeActive] = useState(true);
+  const [isTyping, setIsTyping] = useState(false);
+  const [typingCursorRatio, setTypingCursorRatio] = useState(0.5);
+  const [attachingKnowledgeFile, setAttachingKnowledgeFile] = useState(false);
+  const [activeToolName, setActiveToolName] = useState<string | null>(null);
+  const [hasAttachedSourcesDuringTurn, setHasAttachedSourcesDuringTurn] =
+    useState(false);
+  const [transientOutcome, setTransientOutcome] = useState<
+    "success" | "cancelled" | null
+  >(null);
+
   // Refs for cancellation & async safety
   const selectedConversationIdRef = useRef<string | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
@@ -132,12 +178,89 @@ export function ChatWorkspace() {
   const stopFallbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
     null
   );
+  const welcomeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const typingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const outcomeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const messageLoadSeqRef = useRef(0);
   const conversationLoadSeqRef = useRef(0);
   const pendingAttachedSourceIdsRef = useRef<string[]>([]);
+  const pendingAttachedProposalIdsRef = useRef<string[]>([]);
+
+  const clearMascotTimers = useCallback(() => {
+    if (welcomeTimerRef.current !== null) {
+      clearTimeout(welcomeTimerRef.current);
+      welcomeTimerRef.current = null;
+    }
+    if (typingTimerRef.current !== null) {
+      clearTimeout(typingTimerRef.current);
+      typingTimerRef.current = null;
+    }
+    if (outcomeTimerRef.current !== null) {
+      clearTimeout(outcomeTimerRef.current);
+      outcomeTimerRef.current = null;
+    }
+  }, []);
+
+  const triggerWelcomeGreeting = useCallback(() => {
+    if (welcomeTimerRef.current !== null) {
+      clearTimeout(welcomeTimerRef.current);
+      welcomeTimerRef.current = null;
+    }
+    setWelcomeActive(true);
+    welcomeTimerRef.current = setTimeout(() => {
+      welcomeTimerRef.current = null;
+      setWelcomeActive(false);
+    }, WELCOME_GREETING_MS);
+  }, []);
+
+  const triggerTransientOutcome = useCallback(
+    (outcome: "success" | "cancelled") => {
+      if (outcomeTimerRef.current !== null) {
+        clearTimeout(outcomeTimerRef.current);
+        outcomeTimerRef.current = null;
+      }
+      setTransientOutcome(outcome);
+      outcomeTimerRef.current = setTimeout(
+        () => {
+          outcomeTimerRef.current = null;
+          setTransientOutcome(null);
+        },
+        outcome === "success" ? SUCCESS_DISPLAY_MS : CANCELLED_SETTLE_MS
+      );
+    },
+    []
+  );
+
+  const handleTypingActivity = useCallback((typing: boolean, ratio: number) => {
+    if (typingTimerRef.current !== null) {
+      clearTimeout(typingTimerRef.current);
+      typingTimerRef.current = null;
+    }
+    if (!typing) {
+      setIsTyping(false);
+      return;
+    }
+    setIsTyping(true);
+    setTypingCursorRatio(ratio);
+    typingTimerRef.current = setTimeout(() => {
+      typingTimerRef.current = null;
+      setIsTyping(false);
+    }, TYPING_IDLE_DELAY_MS);
+  }, []);
+
+  const handleToolActivityChange = useCallback(
+    (activity: { toolName: string | null; outcome?: "success" | "error" | null }) => {
+      setActiveToolName(activity.toolName);
+      if (!activity.toolName && activity.outcome === "success") {
+        triggerTransientOutcome("success");
+      }
+    },
+    [triggerTransientOutcome]
+  );
 
   const resetPendingAttachments = useCallback(() => {
     pendingAttachedSourceIdsRef.current = [];
+    pendingAttachedProposalIdsRef.current = [];
     setAttachmentResetSeq((seq) => seq + 1);
   }, []);
 
@@ -200,20 +323,24 @@ export function ChatWorkspace() {
       submitLockRef.current = false;
       setStreamingConversationId(null);
       setStreamingDraft(null);
+      setHasAttachedSourcesDuringTurn(false);
       setIsSubmitting(false);
     },
     [clearStopFallbackTimer]
   );
 
-  // Cleanup active stream on unmount
+  // Cleanup active stream and mascot timers on unmount
   useEffect(() => {
+    triggerWelcomeGreeting();
     return () => {
+      clearMascotTimers();
       abortActiveStreamImmediately(true);
     };
-  }, [abortActiveStreamImmediately]);
+  }, [abortActiveStreamImmediately, clearMascotTimers, triggerWelcomeGreeting]);
 
   // Reset workspace state cleanly on logout or user switch
   useEffect(() => {
+    clearMascotTimers();
     userExplicitlyClearedRef.current = false;
     selectConversationId(null);
     abortActiveStreamImmediately(false);
@@ -229,9 +356,23 @@ export function ChatWorkspace() {
     setStatusFilter("active");
     setUnarchiving(false);
     setContextPanelOpen(false);
+    setIsTyping(false);
+    setAttachingKnowledgeFile(false);
+    setActiveToolName(null);
+    setHasAttachedSourcesDuringTurn(false);
+    setTransientOutcome(null);
+    triggerWelcomeGreeting();
     pendingAttachedSourceIdsRef.current = [];
+    pendingAttachedProposalIdsRef.current = [];
     setAttachmentResetSeq((seq) => seq + 1);
-  }, [authStatus, user?.id, abortActiveStreamImmediately, selectConversationId]);
+  }, [
+    authStatus,
+    user?.id,
+    abortActiveStreamImmediately,
+    selectConversationId,
+    clearMascotTimers,
+    triggerWelcomeGreeting,
+  ]);
 
   const loadMessagesForConversation = useCallback(
     async (
@@ -442,7 +583,10 @@ export function ChatWorkspace() {
     setCancelledNotice(null);
     setMutationError(null);
     setLastSubmittedPrompt(null);
+    setTransientOutcome(null);
+    setIsTyping(false);
     pendingAttachedSourceIdsRef.current = [];
+    pendingAttachedProposalIdsRef.current = [];
     setAttachmentResetSeq((seq) => seq + 1);
   };
 
@@ -463,7 +607,11 @@ export function ChatWorkspace() {
     setMutationError(null);
     setLastSubmittedPrompt(null);
     setComposerText("");
+    setTransientOutcome(null);
+    setIsTyping(false);
+    triggerWelcomeGreeting();
     pendingAttachedSourceIdsRef.current = [];
+    pendingAttachedProposalIdsRef.current = [];
     setAttachmentResetSeq((seq) => seq + 1);
   };
 
@@ -604,6 +752,12 @@ export function ChatWorkspace() {
       setIsSubmitting(true);
       setTurnError(null);
       setCancelledNotice(null);
+      setTransientOutcome(null);
+      setIsTyping(false);
+      if (typingTimerRef.current !== null) {
+        clearTimeout(typingTimerRef.current);
+        typingTimerRef.current = null;
+      }
       setLastSubmittedPrompt(rawPrompt);
 
       let targetConversation = selectedConversation;
@@ -649,10 +803,13 @@ export function ChatWorkspace() {
       const optimisticId = `optimistic-${Date.now()}`;
       const nowIso = new Date().toISOString();
       const attachedSourceIds = pendingAttachedSourceIdsRef.current.slice(0, 3);
-      const userTurnMetadata: Record<string, unknown> =
-        attachedSourceIds.length > 0
-          ? { attached_source_ids: attachedSourceIds }
-          : {};
+      const attachedProposalIds = pendingAttachedProposalIdsRef.current.slice(0, 3);
+      const userTurnMetadata: Record<string, unknown> = {
+        ...(attachedSourceIds.length > 0 ? { attached_source_ids: attachedSourceIds } : {}),
+        ...(attachedProposalIds.length > 0 ? { attached_proposal_ids: attachedProposalIds } : {}),
+      };
+      const hasTurnMeta =
+        attachedSourceIds.length > 0 || attachedProposalIds.length > 0;
       const optimisticUserMessage: Message = {
         id: optimisticId,
         conversation_id: conversationId,
@@ -669,8 +826,10 @@ export function ChatWorkspace() {
       };
 
       pendingAttachedSourceIdsRef.current = [];
+      pendingAttachedProposalIdsRef.current = [];
       setAttachmentResetSeq((seq) => seq + 1);
       setComposerText("");
+      setHasAttachedSourcesDuringTurn(hasTurnMeta);
       setMessages((prev) => [...prev, optimisticUserMessage]);
       setOptimisticMessageId(optimisticId);
       setStreamingConversationId(conversationId);
@@ -690,10 +849,9 @@ export function ChatWorkspace() {
       try {
         const result = await streamConversationTurn({
           conversationId,
-          payload:
-            attachedSourceIds.length > 0
-              ? { content: rawPrompt, metadata: userTurnMetadata }
-              : { content: rawPrompt },
+          payload: hasTurnMeta
+            ? { content: rawPrompt, metadata: userTurnMetadata }
+            : { content: rawPrompt },
           signal: controller.signal,
           onEvent: (event) => {
             if (
@@ -715,7 +873,11 @@ export function ChatWorkspace() {
                   prev
                     ? {
                         ...prev,
-                        phase: prev.text ? "generating" : "orchestrating",
+                        phase: prev.stopping
+                          ? "stopping"
+                          : prev.text
+                            ? "generating"
+                            : "orchestrating",
                         providerModel: nextMeta,
                       }
                     : {
@@ -773,7 +935,7 @@ export function ChatWorkspace() {
                     prev
                       ? {
                           ...prev,
-                          phase: "generating",
+                          phase: prev.stopping ? "stopping" : "generating",
                           text: prev.text + event.delta,
                         }
                       : {
@@ -808,6 +970,7 @@ export function ChatWorkspace() {
                 });
                 setOptimisticMessageId(null);
                 setStreamingDraft(null);
+                triggerTransientOutcome("success");
                 setConversations((prev) =>
                   prev.map((c) =>
                     c.id === conversationId
@@ -824,6 +987,7 @@ export function ChatWorkspace() {
 
               case "turn.cancelled": {
                 setStreamingDraft(null);
+                triggerTransientOutcome("cancelled");
                 setCancelledNotice(
                   event.reason === "server_shutdown"
                     ? "Generation stopped because the server is shutting down. Your message was saved; no partial reply was stored."
@@ -879,6 +1043,7 @@ export function ChatWorkspace() {
 
         if (isAbort) {
           setStreamingDraft(null);
+          triggerTransientOutcome("cancelled");
           if (persistedUserMessageReceived) {
             setCancelledNotice(
               "Generation stopped. Syncing conversation with server state."
@@ -899,6 +1064,9 @@ export function ChatWorkspace() {
             setComposerText(rawPrompt);
             if (attachedSourceIds.length > 0) {
               pendingAttachedSourceIdsRef.current = attachedSourceIds;
+            }
+            if (attachedProposalIds.length > 0) {
+              pendingAttachedProposalIdsRef.current = attachedProposalIds;
             }
           }
           const friendlyMessage =
@@ -931,6 +1099,9 @@ export function ChatWorkspace() {
             if (attachedSourceIds.length > 0) {
               pendingAttachedSourceIdsRef.current = attachedSourceIds;
             }
+            if (attachedProposalIds.length > 0) {
+              pendingAttachedProposalIdsRef.current = attachedProposalIds;
+            }
           }
           setTurnError({
             message:
@@ -953,6 +1124,7 @@ export function ChatWorkspace() {
         if (isActiveController || isCurrentConversation()) {
           submitLockRef.current = false;
           setStreamingDraft(null);
+          setHasAttachedSourcesDuringTurn(false);
           setIsSubmitting(false);
         }
         submitLockRef.current = false;
@@ -967,6 +1139,7 @@ export function ChatWorkspace() {
       clearStopFallbackTimer,
       loadMessagesForConversation,
       selectConversationId,
+      triggerTransientOutcome,
     ]
   );
 
@@ -988,6 +1161,43 @@ export function ChatWorkspace() {
       }
     }, 1800);
   }, [clearStopFallbackTimer]);
+
+  const isUnifiedMode =
+    !selectedConversation ||
+    selectedConversation.metadata?.unified_assistant === true;
+  const isConversationEmpty = messages.length === 0 && !streamingDraft;
+  const companionState = useMemo(
+    () =>
+      deriveChatMascotState({
+        isEmptyConversation: isConversationEmpty,
+        welcomeActive,
+        isTyping,
+        typingCursorRatio,
+        streamingPhase: streamingDraft
+          ? streamingDraft.stopping
+            ? "stopping"
+            : streamingDraft.phase
+          : null,
+        hasAttachedSourcesDuringTurn,
+        activeToolName,
+        attachingKnowledgeFile,
+        hasTurnError: turnError !== null,
+        transientOutcome,
+      }),
+    [
+      isConversationEmpty,
+      welcomeActive,
+      isTyping,
+      typingCursorRatio,
+      streamingDraft,
+      hasAttachedSourcesDuringTurn,
+      activeToolName,
+      attachingKnowledgeFile,
+      turnError,
+      transientOutcome,
+    ]
+  );
+  const companionTone = COMPANION_TONE_CLASSES[companionState.tone];
 
   if (authStatus === "loading") {
     return (
@@ -1013,10 +1223,6 @@ export function ChatWorkspace() {
       </div>
     );
   }
-
-  const isUnifiedMode =
-    !selectedConversation ||
-    selectedConversation.metadata?.unified_assistant === true;
 
   return (
     <div className="flex h-full min-h-0 flex-1 overflow-hidden">
@@ -1120,7 +1326,45 @@ export function ChatWorkspace() {
           isArchived={selectedConversation?.status === "archived"}
           groundingEnabled={isUnifiedMode}
           toolsEnabled={isUnifiedMode}
+          welcomeMascotMood={companionState.mood}
+          streamingMascotMood={companionState.mood}
+          typingGazeHint={companionState.gazeHint}
         />
+
+        {!isConversationEmpty && (
+          <div
+            data-testid="nexa-companion-dock"
+            className="border-t border-slate-400/[0.1] bg-[#070d1d]/90 px-4 py-2 backdrop-blur-sm sm:px-6"
+          >
+            <div className="mx-auto flex max-w-3xl items-center justify-between gap-3">
+              <div className="flex min-w-0 items-center gap-2.5">
+                <NexaMascot
+                  size="companion"
+                  mood={companionState.mood}
+                  floating={companionState.mood === "idle"}
+                  gazeHint={companionState.gazeHint}
+                  animate={true}
+                  className="shrink-0"
+                />
+                <div className="flex min-w-0 flex-wrap items-center gap-2">
+                  <span className="text-[11px] font-semibold tracking-tight text-slate-200">
+                    NEXA-AI
+                  </span>
+                  <span
+                    data-testid="nexa-companion-status"
+                    className={`inline-flex max-w-full items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${companionTone.badge}`}
+                  >
+                    <span
+                      aria-hidden="true"
+                      className={`h-1.5 w-1.5 shrink-0 rounded-full ${companionTone.dot}`}
+                    />
+                    <span className="truncate">{companionState.label}</span>
+                  </span>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
 
         <MessageComposer
           value={composerText}
@@ -1135,15 +1379,27 @@ export function ChatWorkspace() {
           unifiedMode={isUnifiedMode}
           legacyAgentName={selectedConversation?.agent?.name ?? null}
           attachmentResetSeq={attachmentResetSeq}
+          onTypingActivity={handleTypingActivity}
+          onAttachmentBusyChange={setAttachingKnowledgeFile}
           onAttachedSource={(source) => {
-            const next = [
+            const nextSources = [
               source.id,
               ...pendingAttachedSourceIdsRef.current.filter((id) => id !== source.id),
             ].slice(0, 3);
-            pendingAttachedSourceIdsRef.current = next;
+            pendingAttachedSourceIdsRef.current = nextSources;
+            if (source.proposalId) {
+              const nextProposals = [
+                source.proposalId,
+                ...pendingAttachedProposalIdsRef.current.filter(
+                  (id) => id !== source.proposalId
+                ),
+              ].slice(0, 3);
+              pendingAttachedProposalIdsRef.current = nextProposals;
+            }
           }}
           onClearAttachedSources={() => {
             pendingAttachedSourceIdsRef.current = [];
+            pendingAttachedProposalIdsRef.current = [];
           }}
           onUnarchive={() => {
             if (selectedConversation) {
@@ -1160,6 +1416,7 @@ export function ChatWorkspace() {
         legacyAgentSummary={selectedConversation?.agent ?? null}
         messages={messages}
         onClose={() => setContextPanelOpen(false)}
+        onToolActivityChange={handleToolActivityChange}
       />
     </div>
   );

@@ -1,6 +1,6 @@
 # NEXA-AI User Guide
 
-NEXA-AI is a **Knowledge-Based Intelligent AI Agent** web application (`http://127.0.0.1:3000`). Instead of relying only on a language model's training memory, NEXA-AI stores your structured knowledge in PostgreSQL, evaluates deterministic rules to derive verified conclusions, runs authorized read-only tools when enabled, and lets you inspect the exact evidence behind every grounded answer.
+**NEXA-AI — Beyond Artificial Conversation** (`http://127.0.0.1:3000`). NEXA-AI is built so it does not merely know answers — it knows how to build understanding. Structured facts live in PostgreSQL, declarative rules execute deterministically, read-only tools run under authorization gates, and every grounded reply lets you inspect its exact evidence and provenance.
 
 ---
 
@@ -17,10 +17,13 @@ NEXA-AI is a **Knowledge-Based Intelligent AI Agent** web application (`http://1
 
 1. Open `http://127.0.0.1:3000/login` (or click **Sign in** in the header).
 2. Switch to the **Create account** tab to register (display name, email, password of at least 12 characters), or sign in with an existing account.
-3. After signing in, you arrive at `/chat`. Use the top navigation bar to move between **Overview** (`/`), **Chat** (`/chat`), **Knowledge Base** (`/knowledge`), **Rules** (`/rules`), **Activity** (`/activity`), and **Account** (`/account`).
-   - **Overview** (`/`) displays real counts for **Knowledge Sources**, **Structured Facts**, **Reasoning Rules**, and **Conversations**, plus the **Unified Intelligent Workflow** (`1. Add Knowledge`, `2. Define Rules`, `3. Ask Nexa-AI`).
-4. Use the top-right avatar menu to open **Account & Profile** (`/account`) to update your display name or sign out (this device or all devices).
-5. **Admin Dashboard (`/admin`):** Hidden from ordinary user navigation; direct navigation by non-administrators shows an access-denied notice without admin controls or privileged diagnostics.
+3. After signing in, you land directly inside **Chat** (`/chat`), the unified home experience. The minimalist primary header keeps focus on **Chat** while the **Profile Menu** (top-right avatar) opens **Account & Settings** (`/account`), where you can reach:
+   - **Knowledge Management** (`/knowledge`) — Sources, facts, entities, and relations.
+   - **Rules & Reasoning** (`/rules`) — Guided IF/THEN rule builder, AST editor, forward preview, and goal proof check.
+   - **Activity & History** (`/activity`) — Chronological workspace feed across conversations, sources, and rules.
+   - **Workspace Overview** (`/`) — Live metrics (**Knowledge Sources**, **Structured Facts**, **Reasoning Rules**, **Conversations**) and the **3-step Unified Intelligent Workflow** (`1. Add Knowledge`, `2. Define Rules`, `3. Ask Nexa-AI`).
+   - **Assistant Memory Controls** and session security (**Sign out** / **Sign out all devices**).
+4. **Admin Dashboard (`/admin`):** Hidden from ordinary user navigation; direct navigation by non-administrators shows an access-denied notice without admin controls or privileged diagnostics.
 
 ---
 
@@ -66,22 +69,19 @@ Open **Declarative Knowledge Rules** (`/rules`):
 
 ---
 
-## 5. Chat, Activity Transparency & Evidence Inspection (`/chat`)
+## 5. Chat, Living Companion & Evidence Inspection (`/chat`)
 
 1. Open **Chat** (`/chat`) and click **New chat**.
-2. Click one of the suggested **Starter prompts** or type your own question and press **Enter** (press **Stop** while streaming to cancel cleanly). No manual agent selection is needed.
-3. Click **Intelligence & Evidence** in the header at any time to open the context drawer showing:
-   - Active **Nexa-AI Unified Core** capabilities (Intent Routing, Knowledge Grounding, Deterministic Rules, Controlled Read-Only Tools).
-   - Live counts from your Knowledge Base (**Sources**, **Facts**, **Rules**).
-   - Latest answer intent route, activity trace, and tool execution statuses.
-4. Beneath any grounded assistant reply:
-   - Check the **`Intent`** category badge, **`Knowledge grounded`** toggle badge (`derived`, `flags`, `conflicts`, `truncated`), and **`Tools used:`** pills.
-   - Click **`How it reasoned`** to inspect:
-     - **What Nexa-AI did on this turn** (honest step-by-step activity log matching actual backend operations).
-     - Derived conclusions, insight flags, and unresolved conflict warnings.
-     - Verified/unverified facts and backing source titles resolved securely from PostgreSQL.
-     - Optional technical provenance IDs and rule references.
-5. Open **Activity** (`/activity`) to filter and jump straight into any conversation, source, or rule, and reload `/chat` to confirm persistent history in PostgreSQL.
+2. Click one of the suggested **Starter prompts**, attach a file via the paperclip button (`.md`, `.txt`, `.csv`, `.json` files ingest into your Knowledge Base; `.py`, `.ts`, `.tsx`, `.js`, `.sql` snippets attach for analysis), or type a question and press **Enter** (press **Stop** while streaming to cancel cleanly).
+3. Watch the integrated **Living Robot companion** above the composer reflect real application states: friendly wave on arrival, gentle float/blink in idle, subtle eye tracking while typing, glowing antenna during thinking, cyan visor scan during knowledge retrieval/indexing, glowing torso conduits during deterministic inference, conversational hand gestures while streaming tokens, happy expression on completion, concerned amber expression on errors, and calm settle on cancel (all animations pause cleanly when OS `prefers-reduced-motion: reduce` is enabled).
+4. Click **Intelligence & Evidence** in the header to open the context drawer showing:
+   - Active **Nexa-AI Unified Core** capabilities (Intent Routing, Knowledge Grounding, Deterministic Rules, Controlled Read-Only Tools, Memory).
+   - **Authorized Tools** console where you can run read-only tools directly (including approval prompts for write-scoped tools such as `memory.propose_save`).
+   - Live counts from your Knowledge Base (**Sources**, **Facts**, **Rules**) and latest answer trace.
+5. Beneath any grounded assistant reply:
+   - Review inline epistemic pills (**`Stored Fact`**, **`Inferred Conclusion`**, **`Rule Activated`**, **`Conflicting Knowledge`**, **`Insufficient Evidence`**) plus **`Intent`**, **`Knowledge grounded`**, verification badge, and **`Tools used:`** pills.
+   - Click **`How it reasoned`** (or click any epistemic pill) to inspect **A. Knowledge Retrieved**, **B. Reasoning Process** (**Derivation & execution trace**), **C. Evidence & Provenance**, derived conclusions, flags, unresolved conflicts, verified/unverified facts, and backing source excerpts resolved from PostgreSQL (or open **Latest Answer Trace** inside the **Intelligence & Evidence** drawer).
+6. Open **Activity** (`/activity`) via **Profile Menu → Account & Settings** to filter and jump straight into any conversation, source, or rule.
 
 ---
 

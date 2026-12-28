@@ -18,10 +18,10 @@ This guide provides a reproducible live demonstration using the **Company Depart
 
 ## Prerequisites Before Presentation
 
-1. Start PostgreSQL and verify Alembic migrations are at head (`e1f2a3b4c5d6`):
+1. Start PostgreSQL and verify Alembic migrations are at head (`f2a3b4c5d6e7`):
    ```powershell
    docker compose --profile db up -d
-   Set-Location c:\Users\nihall\Desktop\NEXA-AI\backend
+   cd backend
    .\.venv\Scripts\python.exe -m alembic upgrade head
    .\.venv\Scripts\python.exe -m alembic current
    ```
@@ -32,12 +32,12 @@ This guide provides a reproducible live demonstration using the **Company Depart
    - **Optional Qdrant:** Leave `NEXA_QDRANT_URL=` blank unless starting `docker compose --profile vector up -d` (otherwise `/api/v1/health` and `/admin` mark the optional Qdrant probe as `degraded`, while chat, rules, and keyword/graph knowledge continue working cleanly).
 3. Start the backend from the repository root so `.env` loads automatically:
    ```powershell
-   Set-Location c:\Users\nihall\Desktop\NEXA-AI
+   # From repository root (NEXA-AI/)
    backend\.venv\Scripts\python.exe -m uvicorn nexa_ai.main:app --app-dir backend/src --host 127.0.0.1 --port 8000
    ```
 4. Build and start the frontend *(note: `frontend/next.config.ts` sets `output: "standalone"`, so `npm run start` prints a standalone warning locally while serving `/`; `npm run dev` can also be used for local hot-reload development)*:
    ```powershell
-   Set-Location c:\Users\nihall\Desktop\NEXA-AI\frontend
+   cd frontend
    npm run build
    npm run start
    ```
@@ -52,11 +52,11 @@ This guide provides a reproducible live demonstration using the **Company Depart
 - **Expected outcome:** Account is created and navigates cleanly to `/chat`.
 
 ### Step 2 — Inspect the Live Overview & Unified Workflow (`/`)
-- Click **Overview** in the top navigation bar.
+- Open the top-right **Profile Menu → Account & Settings → Workspace Overview**.
 - **Expected outcome:** Displays `0` **Knowledge Sources**, `0` **Structured Facts**, `0` **Reasoning Rules**, and `0` **Conversations** alongside the **3-step Unified Intelligent Workflow** (`1. Add Knowledge`, `2. Define Rules`, `3. Ask Nexa-AI`). **Admin** is hidden from ordinary users.
 
 ### Step 3 — Acquire Company Departments Knowledge (`/knowledge`)
-- Click **Knowledge Base**. Keep **JSON Bundle** selected.
+- Navigate to **Knowledge Management** via **Profile Menu → Account & Settings → Knowledge Management** (or the `Add Knowledge` button on `/`). Keep **JSON Bundle** selected.
 - **Source Title:** `Company Organization Handbook`
 - Paste this JSON bundle:
   ```json
@@ -127,7 +127,7 @@ This guide provides a reproducible live demonstration using the **Company Depart
 - **Expected outcome:**
   - Assistant reply streams cleanly (`[mock:nexa-mock-v1:turn=1] ...` in mock mode, or live Gemini prose in live mode), tagged **`Intent: Rule Reasoning`**.
   - **`Knowledge grounded`** toggle reports `1 derived` and `1 flag`, and **`Tools used:`** pills show `knowledge.search_entities · succeeded` and `knowledge.run_inference · succeeded`.
-  - Clicking **`How it reasoned`** reveals **What Nexa-AI did on this turn**, `Engineering (engineering) --[classified-as]--> Large (large)`, `large-department`, verified fact `Engineering — employee-count → 25`, and source `Company Organization Handbook`.
+  - Clicking **`How it reasoned`** reveals **B. Reasoning Process** (**Derivation & execution trace**), `Engineering (engineering) --[classified-as]--> Large (large)`, `large-department`, verified fact `Engineering — employee-count → 25`, and source `Company Organization Handbook`.
   - Clicking **Intelligence & Evidence** in the header shows **Nexa-AI Intelligent Assistant** capabilities, live KB totals (`1` source, `3` facts, `1` rule), and latest turn reasoning trail.
 
 ### Step 7 — Demonstrate Honest Insufficient-Knowledge Handling (`/chat` & `/rules`)
@@ -136,14 +136,14 @@ This guide provides a reproducible live demonstration using the **Company Depart
   2. Return to **Chat** (`/chat`) and ask: `What is Marketing's employee count?`
 - **Expected outcome:**
   - The grounding badge displays **`No KB match`** (`0` verified facts, `0` derived facts, `0` sources).
-  - Clicking **`How it reasoned`** explicitly states: *"Checked your active knowledge base and rules, and found no directly matching structured facts for this question."*
+  - Clicking **`How it reasoned`** explicitly states: *"Insufficient evidence: checked the Knowledge Base and active rules, and found no directly matching structured facts for this question."*
   - *(Note: When running with `NEXA_INFERENCE_PROVIDER=mock`, mock output echoes `[mock:nexa-mock-v1:turn=...] What is Marketing's employee count?`, whereas live `gemini` narrates the lack of stored facts directly in prose.)*
   - Re-enable `Large Department Classification` in **Rules** if you want the rule active again afterward.
 
 ### Step 8 — Verify Persistence, Activity Timeline & Dashboard Metrics
 - Reload `/chat` (`F5`) -> confirm messages, intent badge, grounding panel, and tool execution pills persist in PostgreSQL.
-- Open **Activity** (`/activity`) -> confirm your conversation, handbook source, and classification rule appear chronologically with direct deep links.
-- Return to **Overview** (`/`) -> confirm stats show `1` **Knowledge Source**, `3` **Structured Facts**, `1` **Reasoning Rule**, and `1`+ **Conversation**.
+- Open **Activity & History** via **Profile Menu → Account & Settings → Activity & History** -> confirm your conversation, handbook source, and classification rule appear chronologically with direct deep links.
+- Open **Workspace Overview** via **Account & Settings** -> confirm stats show `1` **Knowledge Source**, `3` **Structured Facts**, `1` **Reasoning Rule**, and `1`+ **Conversation**.
 
 ---
 
@@ -151,10 +151,10 @@ This guide provides a reproducible live demonstration using the **Company Depart
 
 ```powershell
 # Backend PostgreSQL Scenario Test
-Set-Location c:\Users\nihall\Desktop\NEXA-AI\backend
+cd backend
 .\.venv\Scripts\python.exe -m pytest tests/integration/test_day1_demo_workflow.py -q
 
 # Full UI Playwright Scenario Tests (requires live backend with NEXA_INFERENCE_PROVIDER=mock & NEXA_SECURITY_SHARED_BFF_PROXIES=127.0.0.1,::1 + Next.js on 127.0.0.1:3000)
-Set-Location c:\Users\nihall\Desktop\NEXA-AI\frontend
+cd frontend
 npx playwright test tests/e2e/knowledge-and-rules-ui.spec.ts tests/e2e/knowledge-grounding.spec.ts
 ```

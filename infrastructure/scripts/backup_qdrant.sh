@@ -39,6 +39,12 @@ fi
 mkdir -p -m 700 "$BACKUP_DIR"
 chmod 700 "$BACKUP_DIR"
 
+QDRANT_KEY="${NEXA_QDRANT_API_KEY:-}"
+if [[ -z "$QDRANT_KEY" && -f "$ENV_FILE" ]]; then
+  QDRANT_KEY="$(awk -F= '/^NEXA_QDRANT_API_KEY=/{sub(/^[^=]*=/,""); print; exit}' "$ENV_FILE" | tr -d '\r')"
+fi
+export NEXA_QDRANT_API_KEY="$QDRANT_KEY"
+
 NET_ARG=()
 if [[ -n "$COMPOSE_NETWORK" ]]; then
   NET_ARG=(--network "$COMPOSE_NETWORK")
@@ -53,8 +59,9 @@ cleanup() {
 trap cleanup EXIT
 
 mapfile -t COLLECTIONS < <(
-  docker run --rm --env-file "$ENV_FILE" "${NET_ARG[@]}" \
+  docker run --rm "${NET_ARG[@]}" \
     -e "NEXA_QDRANT_URL=${QDRANT_URL}" \
+    -e NEXA_QDRANT_API_KEY \
     "$BACKEND_IMAGE" python -c '
 import os, httpx
 url = os.environ["NEXA_QDRANT_URL"].rstrip("/")
@@ -71,8 +78,9 @@ COUNT=0
 for COL in "${COLLECTIONS[@]}"; do
   [[ -n "$COL" ]] || continue
   SNAP_NAME="$(
-    docker run --rm --env-file "$ENV_FILE" "${NET_ARG[@]}" \
+    docker run --rm "${NET_ARG[@]}" \
       -e "NEXA_QDRANT_URL=${QDRANT_URL}" \
+      -e NEXA_QDRANT_API_KEY \
       -e "NEXA_QDRANT_COL=${COL}" \
       "$BACKEND_IMAGE" python -c '
 import os, httpx
@@ -90,8 +98,9 @@ with httpx.Client(base_url=url, headers=headers, timeout=60.0) as c:
   CURRENT_RAW="${BACKUP_DIR}/${BASE_NAME}"
   ENC_FILE="${CURRENT_RAW}.enc"
 
-  docker run --rm --env-file "$ENV_FILE" "${NET_ARG[@]}" \
+  docker run --rm "${NET_ARG[@]}" \
     -e "NEXA_QDRANT_URL=${QDRANT_URL}" \
+    -e NEXA_QDRANT_API_KEY \
     -e "NEXA_QDRANT_COL=${COL}" \
     -e "NEXA_QDRANT_SNAP=${SNAP_NAME}" \
     "$BACKEND_IMAGE" python -c '

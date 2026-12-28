@@ -7,6 +7,7 @@ introducing circular package imports.
 
 from __future__ import annotations
 
+import math
 import re
 import unicodedata
 from collections.abc import Sequence
@@ -336,7 +337,104 @@ def extract_perception_terms(
     return tuple(candidates[:_MAX_PERCEPTION_TERMS])
 
 
+_SUMMARY_ROW_LABELS: Final[frozenset[str]] = frozenset(
+    {"total", "subtotal", "sum", "grand total", "average", "mean", "median"}
+)
+_MAX_TABULAR_MAGNITUDE: Final[float] = 1e150
+
+
+def compute_tabular_highlights(lines: Sequence[str]) -> list[str]:
+    """Deterministically summarize numeric rows, shares, trends, and outliers when present."""
+    labeled_vals: list[tuple[str, float]] = []
+    for raw_line in lines[:200]:
+        line = raw_line[:512]
+        if re.fullmatch(r"[\s|:-]+", line):
+            continue
+        cells = (
+            [c.strip() for c in line.strip("|").split("|")]
+            if "|" in line
+            else [c.strip() for c in line.split(",")]
+        )
+        if len(cells) >= 2:
+            label = cells[0].strip()
+            if label.lower() in _SUMMARY_ROW_LABELS:
+                continue
+            for cell in cells[1:]:
+                cleaned = cell.lstrip("$").replace(",", "").rstrip("%")
+                if re.fullmatch(r"-?\d+(?:\.\d+)?", cleaned):
+                    try:
+                        val = float(cleaned)
+                        if math.isfinite(val) and abs(val) <= _MAX_TABULAR_MAGNITUDE:
+                            labeled_vals.append((label[:40] or f"Row{len(labeled_vals) + 1}", val))
+                            break
+                    except ValueError:
+                        pass
+            continue
+        kv = re.match(r"^([A-Za-z0-9 _-]{2,40}?)\s*[:=]\s*\$?(-?\d[\d,]*(?:\.\d+)?)\b", line)
+        if kv:
+            kv_label = kv.group(1).strip()
+            if kv_label.lower() in _SUMMARY_ROW_LABELS:
+                continue
+            try:
+                val = float(kv.group(2).replace(",", ""))
+                if math.isfinite(val) and abs(val) <= _MAX_TABULAR_MAGNITUDE:
+                    labeled_vals.append((kv_label, val))
+            except ValueError:
+                pass
+
+    if len(labeled_vals) < 2:
+        return []
+
+    values = [v for _, v in labeled_vals]
+    total = sum(values)
+    if not math.isfinite(total):
+        return []
+    mean_val = total / len(values)
+    sorted_vals = sorted(values)
+    mid = len(sorted_vals) // 2
+    median_val = (
+        sorted_vals[mid]
+        if len(sorted_vals) % 2 == 1
+        else (sorted_vals[mid - 1] + sorted_vals[mid]) / 2.0
+    )
+    try:
+        variance = sum((v - mean_val) ** 2 for v in values) / len(values)
+        stdev = math.sqrt(variance) if math.isfinite(variance) else 0.0
+    except OverflowError:
+        stdev = 0.0
+
+    top_label, top_val = max(labeled_vals, key=lambda item: item[1])
+    low_label, low_val = min(labeled_vals, key=lambda item: item[1])
+    top_share = f" ({(top_val / total) * 100:.1f}% share)" if total > 0 else ""
+
+    summary = [
+        f"Numeric analysis ({len(labeled_vals)} items): sum={total:.4g}, "
+        f"mean={mean_val:.4g}, min={low_label} ({low_val:.4g}), "
+        f"max={top_label} ({top_val:.4g}{top_share})."
+    ]
+    if len(values) >= 3:
+        if all(values[i] <= values[i + 1] for i in range(len(values) - 1)):
+            trend = "monotonically increasing"
+        elif all(values[i] >= values[i + 1] for i in range(len(values) - 1)):
+            trend = "monotonically decreasing"
+        else:
+            delta = values[-1] - values[0]
+            trend = f"net change {delta:+.4g} ({labeled_vals[0][0]} -> {labeled_vals[-1][0]})"
+        summary.append(f"Sequence trend: {trend}.")
+
+    anomalies = [
+        f"{lbl} ({val:.4g})"
+        for lbl, val in labeled_vals
+        if (stdev > 0 and abs(val - mean_val) > 1.5 * stdev)
+        or (median_val > 0 and val >= 2.0 * median_val)
+    ]
+    if anomalies:
+        summary.append(f"Potential outliers: {', '.join(anomalies[:4])}.")
+    return [sanitize_prompt_text(item, max_chars=240) for item in summary]
+
+
 __all__ = [
+    "compute_tabular_highlights",
     "extract_perception_terms",
     "sanitize_prompt_text",
 ]

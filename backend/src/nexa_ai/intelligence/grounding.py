@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from typing import Any, Final, Literal, cast
 
 from nexa_ai.agents.contracts import AgentExecutionSnapshot
+from nexa_ai.core.text import compute_tabular_highlights
 from nexa_ai.core.text import extract_perception_terms as extract_perception_terms
 from nexa_ai.core.text import sanitize_prompt_text as _sanitize_text
 from nexa_ai.inference.contracts import GenerationConfig
@@ -87,6 +88,9 @@ _GROUNDING_INSTRUCTIONS: Final[str] = (
     "or excerpts.\n"
     "- Do not invent evidence, sources, facts, or rules that are not present below.\n"
     "- If unresolved conflicts exist, explicitly disclose them instead of silently choosing one.\n"
+    "- When active structured facts already provide a current value and NO conflicts are listed, "
+    "treat older conversational excerpts mentioning a prior value for the same metric as "
+    "superseded history rather than claiming a conflict.\n"
     "- If reasoning or retrieval is marked incomplete/truncated, explicitly state that "
     "conclusions were not exhaustively proven."
 )
@@ -589,11 +593,9 @@ class KnowledgeGroundingService:
         intent_name = snapshot_meta.get("intent")
         should_run_rules = policy.enable_rule_inference and (
             not is_unified
+            or intent_name is None
             or intent_name in {"rule_reasoning", "tool_task"}
-            or (
-                intent_name not in {"document_query", "general_chat", "clarification"}
-                and bool(structured.entities)
-            )
+            or (bool(structured.entities) and intent_name in {"knowledge_query", "fact_lookup"})
         )
 
         forward_result: ForwardChainResult | None = None
@@ -876,37 +878,75 @@ class KnowledgeGroundingService:
         # Retrieve matching active document segments directly from authoritative PostgreSQL storage.
         combined_hits: list[DocumentSegmentSearchHit] = []
         seen_seg_ids: set[uuid.UUID] = set()
+        effective_doc_limit = (
+            max(policy.max_semantic_hits, min(12, len(priority_source_ids) * 3))
+            if len(priority_source_ids) >= 2
+            else policy.max_semantic_hits
+        )
         priority_docs_fn = getattr(
             self._knowledge_service,
             "list_visible_segments_for_sources",
             None,
         )
         if priority_source_ids and callable(priority_docs_fn) and not cancel_check():
-            for hit in priority_docs_fn(
-                priority_source_ids,
-                actor_user_id=owner_id,
-                include_system=policy.include_system,
-                limit=policy.max_semantic_hits,
-            ):
-                if hit.segment_id not in seen_seg_ids:
-                    seen_seg_ids.add(hit.segment_id)
-                    combined_hits.append(hit)
+            if len(priority_source_ids) >= 2:
+                per_source_limit = max(2, effective_doc_limit // len(priority_source_ids))
+                per_source_buckets: list[list[DocumentSegmentSearchHit]] = []
+                for sid in priority_source_ids:
+                    if cancel_check():
+                        break
+                    bucket = list(
+                        priority_docs_fn(
+                            (sid,),
+                            actor_user_id=owner_id,
+                            include_system=policy.include_system,
+                            limit=per_source_limit,
+                        )
+                    )
+                    if bucket:
+                        per_source_buckets.append(bucket)
+                # Interleave segments across attached sources so multi-document comparison sees all.
+                idx_pos = 0
+                while len(combined_hits) < effective_doc_limit:
+                    added_any = False
+                    for bucket in per_source_buckets:
+                        if idx_pos < len(bucket):
+                            hit = bucket[idx_pos]
+                            if hit.segment_id not in seen_seg_ids:
+                                seen_seg_ids.add(hit.segment_id)
+                                combined_hits.append(hit)
+                            added_any = True
+                            if len(combined_hits) >= effective_doc_limit:
+                                break
+                    if not added_any:
+                        break
+                    idx_pos += 1
+            else:
+                for hit in priority_docs_fn(
+                    priority_source_ids,
+                    actor_user_id=owner_id,
+                    include_system=policy.include_system,
+                    limit=effective_doc_limit,
+                ):
+                    if hit.segment_id not in seen_seg_ids:
+                        seen_seg_ids.add(hit.segment_id)
+                        combined_hits.append(hit)
         search_docs_fn = getattr(self._knowledge_service, "search_document_segments", None)
         if terms and callable(search_docs_fn) and not cancel_check():
             for hit in search_docs_fn(
                 terms,
                 actor_user_id=owner_id,
                 include_system=policy.include_system,
-                limit=policy.max_semantic_hits,
+                limit=effective_doc_limit,
             ):
                 if (
                     hit.segment_id not in seen_seg_ids
-                    and len(combined_hits) < policy.max_semantic_hits
+                    and len(combined_hits) < effective_doc_limit
                 ):
                     seen_seg_ids.add(hit.segment_id)
                     combined_hits.append(hit)
         document_hits: tuple[DocumentSegmentSearchHit, ...] = tuple(
-            combined_hits[: policy.max_semantic_hits]
+            combined_hits[:effective_doc_limit]
         )
 
         return GroundedStructuredData(
@@ -1293,11 +1333,16 @@ class KnowledgeGroundingService:
 
         selected_hits = tuple(semantic_result.hits[: policy.max_semantic_hits])
         semantic_seg_ids = {hit.segment.id for hit in selected_hits}
+        doc_cap = (
+            max(policy.max_semantic_hits, 12)
+            if len({d.source.id for d in structured.document_hits}) >= 2
+            else policy.max_semantic_hits
+        )
         selected_document_hits = tuple(
             dhit
             for dhit in structured.document_hits
             if dhit.segment_id not in semantic_seg_ids
-        )[: policy.max_semantic_hits]
+        )[:doc_cap]
 
         # Collect bounded provenance identifiers.
         fact_ids_ordered: list[str] = []
@@ -1759,6 +1804,32 @@ class KnowledgeGroundingService:
                     f"- [source='{title}', source_id={dhit.source.id}, locator={loc}, "
                     f"match_score={dhit.score:.2f}] {excerpt}"
                 )
+            source_lines_map: dict[str, tuple[str, list[str]]] = {}
+            for dhit in document_hits:
+                sid_key = str(dhit.source.id)
+                stitle = _sanitize_text(dhit.source.title, max_chars=80)
+                bucket = source_lines_map.setdefault(sid_key, (stitle, []))
+                bucket[1].extend(ln.strip() for ln in dhit.content.splitlines() if ln.strip())
+            if not document_hits and semantic_hits:
+                for hit in semantic_hits:
+                    sid_key = str(hit.source.id)
+                    stitle = _sanitize_text(hit.source.title, max_chars=80)
+                    bucket = source_lines_map.setdefault(sid_key, (stitle, []))
+                    bucket[1].extend(
+                        ln.strip() for ln in hit.segment.content.splitlines() if ln.strip()
+                    )
+            emitted_quant_sources = 0
+            for _sid, (stitle, s_lines) in source_lines_map.items():
+                tabular_stats = compute_tabular_highlights(s_lines)
+                if tabular_stats:
+                    body_lines.append(
+                        f"Deterministic Quantitative Summary for '{stitle}':"
+                    )
+                    for stat_line in tabular_stats:
+                        body_lines.append(f"- {stat_line}")
+                    emitted_quant_sources += 1
+                    if emitted_quant_sources >= 2:
+                        break
 
         if not (
             verified_facts
