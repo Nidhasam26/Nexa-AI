@@ -221,7 +221,7 @@ export function ConversationSidebar({
 
   const sidebarBody = (
     <div className="nexa-rail flex h-full w-full flex-col overflow-hidden">
-      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-slate-800 px-4 pt-3 pb-2.5">
+      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--nexa-border)] px-4 pt-3 pb-2.5">
         <NexaLogo size="sm" showTag={false} />
         <div className="flex items-center gap-1.5">
           {onToggleDesktopCollapse && (
@@ -231,7 +231,7 @@ export function ConversationSidebar({
               onClick={onToggleDesktopCollapse}
               aria-label="Collapse conversations sidebar"
               title="Collapse sidebar"
-              className="hidden h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-white/[0.1] bg-white/[0.04] text-slate-400 transition hover:border-cyan-400/35 hover:text-white lg:inline-flex"
+              className="hidden h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[var(--nexa-border)] bg-[var(--nexa-surface)] text-[var(--nexa-text-muted)] transition hover:border-[var(--nexa-border-accent)] hover:text-[var(--nexa-text-heading)] lg:inline-flex"
             >
               <svg
                 className="h-4 w-4"
@@ -253,7 +253,7 @@ export function ConversationSidebar({
             type="button"
             onClick={onCloseMobile}
             aria-label="Close conversations"
-            className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-white/[0.1] bg-white/[0.04] text-zinc-400 hover:text-white lg:hidden"
+            className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-[var(--nexa-border)] bg-[var(--nexa-surface)] text-[var(--nexa-text-muted)] hover:text-[var(--nexa-text-heading)] lg:hidden"
           >
             <svg
               className="h-4 w-4"
@@ -297,14 +297,14 @@ export function ConversationSidebar({
             placeholder="Search conversations..."
             aria-label="Search conversations"
             data-testid="conversation-search-input"
-            className="w-full rounded-lg border border-slate-400/[0.16] bg-[#070c1a] py-1.5 pr-7 pl-2.5 text-xs text-slate-100 placeholder:text-slate-500 focus:border-cyan-400/60 focus:outline-none"
+            className="w-full rounded-lg border border-[var(--nexa-border)] bg-[var(--nexa-surface)] py-1.5 pr-7 pl-2.5 text-xs text-[var(--nexa-text)] placeholder:text-[var(--nexa-text-muted)] focus:border-[var(--nexa-accent)] focus:outline-none"
           />
           {searchQuery && (
             <button
               type="button"
               onClick={() => setSearchQuery("")}
               aria-label="Clear conversation search"
-              className="absolute top-1/2 right-2 -translate-y-1/2 text-xs text-slate-400 hover:text-slate-100"
+              className="absolute top-1/2 right-2 -translate-y-1/2 text-xs text-[var(--nexa-text-muted)] hover:text-[var(--nexa-text-heading)]"
             >
               ×
             </button>
@@ -322,8 +322,8 @@ export function ConversationSidebar({
             onClick={() => onChangeFilter("active")}
             className={
               statusFilter === "active"
-                ? "rounded-md bg-white/[0.1] py-1.5 text-xs font-medium text-white"
-                : "rounded-md py-1.5 text-xs font-medium text-zinc-400 hover:text-zinc-200"
+                ? "rounded-md bg-[var(--nexa-surface)] py-1.5 text-xs font-medium text-[var(--nexa-text-heading)] shadow-xs"
+                : "rounded-md py-1.5 text-xs font-medium text-[var(--nexa-text-muted)] hover:text-[var(--nexa-text)]"
             }
           >
             Active
@@ -335,8 +335,8 @@ export function ConversationSidebar({
             onClick={() => onChangeFilter("archived")}
             className={
               statusFilter === "archived"
-                ? "rounded-md bg-white/[0.1] py-1.5 text-xs font-medium text-white"
-                : "rounded-md py-1.5 text-xs font-medium text-zinc-400 hover:text-zinc-200"
+                ? "rounded-md bg-[var(--nexa-surface)] py-1.5 text-xs font-medium text-[var(--nexa-text-heading)] shadow-xs"
+                : "rounded-md py-1.5 text-xs font-medium text-[var(--nexa-text-muted)] hover:text-[var(--nexa-text)]"
             }
           >
             Archived
@@ -345,7 +345,7 @@ export function ConversationSidebar({
       </div>
 
       <div className="nexa-scroll min-w-0 flex-1 overflow-y-auto px-3.5 py-2.5">
-        <p className="pb-2 font-mono text-[10px] font-semibold uppercase tracking-[0.12em] text-slate-400">
+        <p className="pb-2 font-mono text-[10px] font-semibold uppercase tracking-[0.12em] text-[var(--nexa-text-muted)]">
           {statusFilter === "archived"
             ? "Conversation History"
             : "Recent Conversations"}
@@ -355,19 +355,19 @@ export function ConversationSidebar({
             {[1, 2, 3].map((item) => (
               <div
                 key={item}
-                className="h-12 animate-pulse rounded-lg bg-white/[0.04]"
+                className="h-12 animate-pulse rounded-lg bg-slate-200/70 dark:bg-white/[0.04]"
               />
             ))}
           </div>
         )}
 
         {!loading && error && (
-          <div className="rounded-xl border border-rose-500/30 bg-rose-950/25 p-3 text-xs text-rose-200">
+          <div className="rounded-xl border border-rose-500/30 bg-rose-50 p-3 text-xs text-rose-800 dark:bg-rose-950/25 dark:text-rose-200">
             <p>{error}</p>
             <button
               type="button"
               onClick={onRetryLoad}
-              className="mt-2 font-semibold text-rose-300 underline-offset-2 hover:underline"
+              className="mt-2 font-semibold text-rose-700 underline-offset-2 hover:underline dark:text-rose-300"
             >
               Retry
             </button>
@@ -375,7 +375,7 @@ export function ConversationSidebar({
         )}
 
         {!loading && !error && visibleConversations.length === 0 && (
-          <div className="px-1 py-8 text-center text-xs text-zinc-500">
+          <div className="px-1 py-8 text-center text-xs text-[var(--nexa-text-muted)]">
             {normalizedSearch
               ? `No conversations match "${searchQuery.trim()}".`
               : statusFilter === "active"
@@ -398,14 +398,14 @@ export function ConversationSidebar({
                   <div
                     className={
                       isSelected
-                        ? "group relative min-w-0 rounded-lg border border-cyan-400/35 bg-blue-500/12 p-2.5 pl-3 transition"
-                        : "group min-w-0 rounded-lg border border-transparent p-2.5 transition hover:border-slate-400/15 hover:bg-slate-800/40"
+                        ? "group relative min-w-0 rounded-lg border border-[var(--nexa-border-accent)] bg-[var(--nexa-surface-active)] p-2.5 pl-3 transition"
+                        : "group min-w-0 rounded-lg border border-transparent p-2.5 transition hover:border-[var(--nexa-border)] hover:bg-[var(--nexa-surface-hover)]"
                     }
                   >
                     {isSelected && (
                       <span
                         aria-hidden="true"
-                        className="absolute inset-y-2 left-1 w-0.5 rounded-full bg-cyan-400"
+                        className="absolute inset-y-2 left-1 w-0.5 rounded-full bg-[var(--nexa-accent)]"
                       />
                     )}
                     {isRenaming ? (
@@ -429,20 +429,20 @@ export function ConversationSidebar({
                               setRenamingId(null);
                             }
                           }}
-                          className="w-full rounded-lg border border-sky-500/60 bg-slate-950 px-2.5 py-1.5 text-xs text-white focus:outline-none"
+                          className="w-full rounded-lg border border-[var(--nexa-accent)] bg-[var(--nexa-surface)] px-2.5 py-1.5 text-xs text-[var(--nexa-text-heading)] focus:outline-none"
                         />
                         <div className="flex items-center gap-1.5">
                           <button
                             type="submit"
                             disabled={isBusy || !renameDraft.trim()}
-                            className="rounded-md bg-sky-500 px-2.5 py-1 text-[11px] font-semibold text-slate-950 hover:bg-sky-400 disabled:opacity-50"
+                            className="nexa-btn-primary rounded-md px-2.5 py-1 text-[11px] disabled:opacity-50"
                           >
                             Save
                           </button>
                           <button
                             type="button"
                             onClick={() => setRenamingId(null)}
-                            className="rounded-md px-2 py-1 text-[11px] text-slate-400 hover:text-slate-200"
+                            className="rounded-md px-2 py-1 text-[11px] text-[var(--nexa-text-muted)] hover:text-[var(--nexa-text)]"
                           >
                             Cancel
                           </button>
@@ -458,19 +458,19 @@ export function ConversationSidebar({
                           }}
                           className="flex w-full items-start justify-between gap-2 text-left"
                         >
-                          <span className="line-clamp-1 flex-1 text-xs font-medium text-slate-100">
+                          <span className="line-clamp-1 flex-1 text-xs font-medium text-[var(--nexa-text-heading)]">
                             {conversation.title}
                           </span>
                           {isLive && (
                             <span
                               title="Streaming in progress"
-                              className="mt-1 h-2 w-2 shrink-0 animate-pulse rounded-full bg-sky-400"
+                              className="mt-1 h-2 w-2 shrink-0 animate-pulse rounded-full bg-[var(--nexa-accent)]"
                             />
                           )}
                         </button>
 
                         <div className="mt-1.5 flex items-center justify-between gap-2">
-                          <span className="truncate text-[11px] text-slate-500">
+                          <span className="truncate text-[11px] text-[var(--nexa-text-muted)]">
                             {formatRelativeDate(
                               conversation.last_message_at ||
                                 conversation.updated_at
@@ -490,14 +490,14 @@ export function ConversationSidebar({
                                 onClick={() =>
                                   void handleConfirmDelete(conversation.id)
                                 }
-                                className="rounded bg-rose-500/20 px-2 py-0.5 text-[11px] font-semibold text-rose-300 hover:bg-rose-500/30"
+                                className="rounded bg-rose-500/15 px-2 py-0.5 text-[11px] font-semibold text-rose-700 hover:bg-rose-500/25 dark:text-rose-300"
                               >
                                 Delete
                               </button>
                               <button
                                 type="button"
                                 onClick={() => setConfirmDeleteId(null)}
-                                className="rounded px-1.5 py-0.5 text-[11px] text-slate-400 hover:text-slate-200"
+                                className="rounded px-1.5 py-0.5 text-[11px] text-[var(--nexa-text-muted)] hover:text-[var(--nexa-text)]"
                               >
                                 Cancel
                               </button>
@@ -516,7 +516,7 @@ export function ConversationSidebar({
                                 onClick={() => startRename(conversation)}
                                 title="Rename"
                                 aria-label={`Rename ${conversation.title}`}
-                                className="rounded px-1.5 py-0.5 text-[11px] text-slate-400 hover:bg-slate-800 hover:text-slate-100"
+                                className="rounded px-1.5 py-0.5 text-[11px] text-[var(--nexa-text-muted)] hover:bg-[var(--nexa-surface-hover)] hover:text-[var(--nexa-text-heading)]"
                               >
                                 Rename
                               </button>
@@ -532,7 +532,7 @@ export function ConversationSidebar({
                                     : "Archive"
                                 }
                                 aria-label={`${conversation.status === "archived" ? "Unarchive" : "Archive"} ${conversation.title}`}
-                                className="rounded px-1.5 py-0.5 text-[11px] text-slate-400 hover:bg-slate-800 hover:text-slate-100"
+                                className="rounded px-1.5 py-0.5 text-[11px] text-[var(--nexa-text-muted)] hover:bg-[var(--nexa-surface-hover)] hover:text-[var(--nexa-text-heading)]"
                               >
                                 {conversation.status === "archived"
                                   ? "Restore"
@@ -546,7 +546,7 @@ export function ConversationSidebar({
                                 }
                                 title="Delete"
                                 aria-label={`Delete ${conversation.title}`}
-                                className="rounded px-1.5 py-0.5 text-[11px] text-slate-400 hover:bg-rose-950/60 hover:text-rose-300"
+                                className="rounded px-1.5 py-0.5 text-[11px] text-[var(--nexa-text-muted)] hover:bg-rose-500/15 hover:text-rose-700 dark:hover:text-rose-300"
                               >
                                 Delete
                               </button>
@@ -568,7 +568,7 @@ export function ConversationSidebar({
               type="button"
               onClick={onLoadMore}
               disabled={loadingMore}
-              className="w-full rounded-lg border border-slate-800 bg-slate-900/70 py-1.5 text-xs font-medium text-slate-300 transition hover:bg-slate-800 disabled:opacity-50"
+              className="nexa-btn-secondary w-full rounded-lg py-1.5 text-xs disabled:opacity-50"
             >
               {loadingMore ? "Loading..." : "Load more"}
             </button>
@@ -576,10 +576,10 @@ export function ConversationSidebar({
         )}
       </div>
 
-      <div className="shrink-0 border-t border-slate-800 px-4 py-3">
-        <div className="flex items-center justify-between gap-2 text-[11px] font-medium tracking-wide text-slate-400">
+      <div className="shrink-0 border-t border-[var(--nexa-border)] px-4 py-3">
+        <div className="flex items-center justify-between gap-2 text-[11px] font-medium tracking-wide text-[var(--nexa-text-muted)]">
           <span className="inline-flex min-w-0 items-center gap-2 truncate">
-            <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-cyan-400" />
+            <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--nexa-accent)]" />
             <span className="truncate">NEXA-AI · Ready</span>
           </span>
         </div>
@@ -593,7 +593,7 @@ export function ConversationSidebar({
       {!desktopCollapsed && (
         <aside
           aria-label="Conversation history"
-          className="hidden h-full w-72 shrink-0 border-r border-slate-400/[0.14] lg:block"
+          className="hidden h-full w-72 shrink-0 border-r border-[var(--nexa-border)] lg:block"
         >
           {sidebarBody}
         </aside>
@@ -608,12 +608,12 @@ export function ConversationSidebar({
           aria-label="Conversation history"
         >
           <div
-            className="fixed inset-0 bg-black/75 backdrop-blur-xs"
+            className="fixed inset-0 bg-black/50 backdrop-blur-xs dark:bg-black/75"
             onClick={onCloseMobile}
           />
           <aside
             ref={mobileDrawerRef}
-            className="relative z-10 h-full w-80 max-w-[85vw] border-r border-slate-400/20 shadow-2xl"
+            className="relative z-10 h-full w-80 max-w-[85vw] border-r border-[var(--nexa-border-strong)] shadow-2xl"
           >
             {sidebarBody}
           </aside>

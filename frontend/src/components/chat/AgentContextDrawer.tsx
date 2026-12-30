@@ -363,7 +363,7 @@ export function AgentContextDrawer({
       <div
         aria-hidden="true"
         onClick={onClose}
-        className="fixed inset-0 z-30 bg-slate-950/65 backdrop-blur-xs xl:hidden"
+        className="fixed inset-0 z-30 bg-slate-950/45 backdrop-blur-xs dark:bg-slate-950/65 xl:hidden"
       />
       <aside
         ref={drawerRef}
@@ -371,14 +371,14 @@ export function AgentContextDrawer({
         aria-modal={isOverlayViewport ? true : undefined}
         aria-label="Intelligence and evidence context"
         data-testid="agent-context-drawer"
-        className="nexa-rail fixed inset-y-0 right-0 z-40 flex w-80 max-w-[92vw] shrink-0 flex-col border-l border-slate-400/[0.14] shadow-2xl xl:static xl:z-auto xl:w-80 xl:shadow-none"
+        className="nexa-rail fixed inset-y-0 right-0 z-40 flex w-80 max-w-[92vw] shrink-0 flex-col border-l border-[var(--nexa-border)] shadow-2xl xl:static xl:z-auto xl:w-80 xl:shadow-none"
       >
-        <div className="flex items-center justify-between gap-2 border-b border-slate-400/[0.14] px-4 py-3.5">
+        <div className="flex items-center justify-between gap-2 border-b border-[var(--nexa-border)] px-4 py-3.5">
           <div className="min-w-0">
-            <h2 className="truncate text-sm font-semibold text-white">
+            <h2 className="truncate text-sm font-semibold text-[var(--nexa-text-heading)]">
               Intelligence &amp; Evidence
             </h2>
-            <p className="text-[11px] text-slate-400">
+            <p className="text-[11px] text-[var(--nexa-text-muted)]">
               System capabilities &amp; provenance
             </p>
           </div>
@@ -387,7 +387,7 @@ export function AgentContextDrawer({
             type="button"
             onClick={onClose}
             aria-label="Close intelligence and evidence context"
-            className="rounded-lg border border-slate-400/20 px-2 py-1 text-xs text-slate-300 transition hover:border-cyan-400/40 hover:text-white"
+            className="nexa-btn-secondary px-2.5 py-1 text-xs"
           >
             Close
           </button>
@@ -397,55 +397,55 @@ export function AgentContextDrawer({
           {/* Unified Assistant Capability Card */}
           <section className="nexa-panel space-y-2.5 rounded-xl p-3.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="font-mono text-[10px] font-semibold uppercase tracking-widest text-cyan-300">
+              <span className="font-mono text-[10px] font-semibold uppercase tracking-widest text-[var(--nexa-accent-text)]">
                 Assistant Status
               </span>
-              <span className="rounded border border-cyan-400/30 bg-cyan-400/10 px-2 py-0.5 text-[10px] font-medium text-cyan-200">
+              <span className="rounded border border-[var(--nexa-border-accent)] bg-[var(--nexa-accent-soft)] px-2 py-0.5 text-[10px] font-medium text-[var(--nexa-accent-soft-text)]">
                 {unifiedMode ? "Unified Core" : "Historical"}
               </span>
             </div>
 
-            <p className="break-words text-sm font-semibold text-white">
+            <p className="break-words text-sm font-semibold text-[var(--nexa-text-heading)]">
               {unifiedMode
                 ? "Nexa-AI Intelligent Assistant"
                 : legacyAgentSummary?.name || "Historical Session"}
             </p>
-            <p className="break-words leading-relaxed text-slate-300">
+            <p className="break-words leading-relaxed text-[var(--nexa-text-secondary)]">
               {unifiedMode
                 ? "Automatically routes questions across your Knowledge Base, deterministic rules, conversation context, and read-only tools."
                 : "Preserved historical conversation."}
             </p>
 
-            <div className="space-y-1.5 border-t border-slate-400/[0.14] pt-2.5 text-[11px]">
+            <div className="space-y-1.5 border-t border-[var(--nexa-border)] pt-2.5 text-[11px]">
               <div className="flex items-center justify-between gap-2">
-                <span className="text-slate-400">Intent Routing</span>
-                <span className={unifiedMode ? "font-medium text-cyan-300" : "font-medium text-slate-400"}>
+                <span className="text-[var(--nexa-text-muted)]">Intent Routing</span>
+                <span className={unifiedMode ? "font-medium text-[var(--nexa-accent-text)]" : "font-medium text-[var(--nexa-text-muted)]"}>
                   {unifiedMode ? "Active" : "Inactive (Historical)"}
                 </span>
               </div>
               <div className="flex items-center justify-between gap-2">
-                <span className="text-slate-400">Knowledge Grounding</span>
-                <span className={unifiedMode ? "font-medium text-emerald-300" : "font-medium text-slate-400"}>
+                <span className="text-[var(--nexa-text-muted)]">Knowledge Grounding</span>
+                <span className={unifiedMode ? "font-medium text-emerald-700 dark:text-emerald-300" : "font-medium text-[var(--nexa-text-muted)]"}>
                   {unifiedMode ? "Active" : "Historical config"}
                 </span>
               </div>
               <div className="flex items-center justify-between gap-2">
-                <span className="text-slate-400">Deterministic Rules</span>
-                <span className={unifiedMode ? "font-medium text-indigo-300" : "font-medium text-slate-400"}>
+                <span className="text-[var(--nexa-text-muted)]">Deterministic Rules</span>
+                <span className={unifiedMode ? "font-medium text-indigo-700 dark:text-indigo-300" : "font-medium text-[var(--nexa-text-muted)]"}>
                   {unifiedMode ? "Active" : "Historical config"}
                 </span>
               </div>
               <div className="flex items-center justify-between gap-2">
-                <span className="text-slate-400">Controlled Tools</span>
-                <span className={unifiedMode ? "font-medium text-blue-300" : "font-medium text-slate-400"}>
+                <span className="text-[var(--nexa-text-muted)]">Controlled Tools</span>
+                <span className={unifiedMode ? "font-medium text-sky-700 dark:text-blue-300" : "font-medium text-[var(--nexa-text-muted)]"}>
                   {unifiedMode ? "Read-only" : "Historical config"}
                 </span>
               </div>
               <div className="flex items-center justify-between gap-2">
-                <span className="text-slate-400">Conversation Memory</span>
+                <span className="text-[var(--nexa-text-muted)]">Conversation Memory</span>
                 <Link
                   href="/account"
-                  className="font-medium text-indigo-300 hover:text-indigo-200 hover:underline"
+                  className="font-medium text-indigo-700 hover:text-indigo-800 hover:underline dark:text-indigo-300 dark:hover:text-indigo-200"
                 >
                   Short-term + Persistent
                 </Link>
@@ -459,21 +459,21 @@ export function AgentContextDrawer({
             className="nexa-panel space-y-2.5 rounded-xl p-3.5"
           >
             <div className="flex items-center justify-between gap-2">
-              <h3 className="font-mono text-[10px] font-semibold uppercase tracking-widest text-slate-400">
+              <h3 className="font-mono text-[10px] font-semibold uppercase tracking-widest text-[var(--nexa-text-muted)]">
                 Authorized Tools
               </h3>
-              <span className="rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
+              <span className="rounded border border-[var(--nexa-border)] bg-[var(--nexa-inset)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--nexa-text-secondary)]">
                 {availableTools.length}
               </span>
             </div>
             {availableTools.length === 0 ? (
-              <p className="text-[11px] text-slate-400">
+              <p className="text-[11px] text-[var(--nexa-text-muted)]">
                 No executable tools loaded yet.
               </p>
             ) : (
               <div className="space-y-2">
                 <label className="block space-y-1">
-                  <span className="text-[10px] text-slate-400">Select tool</span>
+                  <span className="text-[10px] text-[var(--nexa-text-muted)]">Select tool</span>
                   <select
                     data-testid="tool-select"
                     value={selectedToolName}
@@ -485,7 +485,7 @@ export function AgentContextDrawer({
                       setToolResult(null);
                       setToolError(null);
                     }}
-                    className="w-full rounded-lg border border-slate-700 bg-[#070c1b] px-2 py-1.5 font-mono text-[11px] text-slate-100 focus:border-cyan-400 focus:outline-none"
+                    className="w-full rounded-lg border border-[var(--nexa-border-strong)] bg-[var(--nexa-inset)] px-2 py-1.5 font-mono text-[11px] text-[var(--nexa-text)] focus:border-[var(--nexa-accent)] focus:outline-none"
                   >
                     {availableTools.map((tool) => (
                       <option key={tool.name} value={tool.name}>
@@ -496,7 +496,7 @@ export function AgentContextDrawer({
                 </label>
 
                 <label className="block space-y-1">
-                  <span className="text-[10px] text-slate-400">Arguments (JSON)</span>
+                  <span className="text-[10px] text-[var(--nexa-text-muted)]">Arguments (JSON)</span>
                   <textarea
                     data-testid="tool-arguments-input"
                     rows={3}
@@ -505,22 +505,22 @@ export function AgentContextDrawer({
                       setToolArgsJson(e.target.value);
                       setPendingApproval(null);
                     }}
-                    className="nexa-scroll w-full rounded-lg border border-slate-700 bg-[#070c1b] p-2 font-mono text-[11px] text-slate-100 focus:border-cyan-400 focus:outline-none"
+                    className="nexa-scroll w-full rounded-lg border border-[var(--nexa-border-strong)] bg-[var(--nexa-inset)] p-2 font-mono text-[11px] text-[var(--nexa-text)] focus:border-[var(--nexa-accent)] focus:outline-none"
                   />
                 </label>
 
                 {pendingApproval ? (
                   <div
                     data-testid="tool-approval-prompt"
-                    className="space-y-2 rounded-lg border border-amber-400/40 bg-amber-950/30 p-2.5 text-[11px] text-amber-100"
+                    className="space-y-2 rounded-lg border border-amber-500/40 bg-amber-50 p-2.5 text-[11px] text-amber-900 dark:border-amber-400/40 dark:bg-amber-950/30 dark:text-amber-100"
                   >
                     <p className="font-medium">
                       Approval required for{" "}
-                      <span className="font-mono text-amber-200">
+                      <span className="font-mono text-amber-800 dark:text-amber-200">
                         {pendingApproval.tool.name}
                       </span>
                     </p>
-                    <p className="text-[10px] text-amber-200/80">
+                    <p className="text-[10px] text-amber-800/80 dark:text-amber-200/80">
                       This action modifies persistent state and requires your explicit approval.
                     </p>
                     <div className="flex items-center gap-2">
@@ -540,7 +540,7 @@ export function AgentContextDrawer({
                         type="button"
                         data-testid="reject-tool-button"
                         onClick={() => setPendingApproval(null)}
-                        className="rounded-md border border-slate-600 px-2 py-1 text-[11px] text-slate-300 hover:text-white"
+                        className="rounded-md border border-[var(--nexa-border-strong)] px-2 py-1 text-[11px] text-[var(--nexa-text-secondary)] hover:text-[var(--nexa-text-heading)]"
                       >
                         Reject
                       </button>
@@ -584,7 +584,7 @@ export function AgentContextDrawer({
                   <p
                     role="alert"
                     data-testid="tool-execution-error"
-                    className="rounded-lg border border-rose-500/35 bg-rose-950/30 p-2 text-[11px] text-rose-200"
+                    className="rounded-lg border border-rose-300 bg-rose-50 p-2 text-[11px] text-rose-800 dark:border-rose-500/35 dark:bg-rose-950/30 dark:text-rose-200"
                   >
                     {toolError}
                   </p>
@@ -593,16 +593,16 @@ export function AgentContextDrawer({
                 {toolResult && (
                   <div
                     data-testid="tool-execution-output"
-                    className="space-y-1 rounded-lg border border-emerald-400/30 bg-emerald-950/20 p-2 text-[10px]"
+                    className="space-y-1 rounded-lg border border-emerald-500/30 bg-emerald-50 p-2 text-[10px] dark:border-emerald-400/30 dark:bg-emerald-950/20"
                   >
-                    <div className="flex items-center justify-between font-mono text-emerald-200">
+                    <div className="flex items-center justify-between font-mono text-emerald-800 dark:text-emerald-200">
                       <span>{toolResult.tool_name}</span>
                       <span>
                         {toolResult.status} · {toolResult.duration_ms}ms
                       </span>
                     </div>
                     {toolResult.data && (
-                      <pre className="nexa-scroll max-h-28 overflow-auto whitespace-pre-wrap break-all font-mono text-[10px] text-slate-200">
+                      <pre className="nexa-scroll max-h-28 overflow-auto whitespace-pre-wrap break-all font-mono text-[10px] text-[var(--nexa-text)]">
                         {JSON.stringify(toolResult.data, null, 2)}
                       </pre>
                     )}
@@ -615,55 +615,55 @@ export function AgentContextDrawer({
           {/* Knowledge Base Snapshot */}
           <section className="nexa-panel space-y-2.5 rounded-xl p-3.5">
             <div className="flex items-center justify-between gap-2">
-              <h3 className="font-mono text-[10px] font-semibold uppercase tracking-widest text-slate-400">
+              <h3 className="font-mono text-[10px] font-semibold uppercase tracking-widest text-[var(--nexa-text-muted)]">
                 Your Knowledge Base
               </h3>
               {statsLoading && (
-                <span className="text-[10px] text-slate-500">Syncing...</span>
+                <span className="text-[10px] text-[var(--nexa-text-muted)]">Syncing...</span>
               )}
             </div>
             {statsError && (
-              <p className="text-[11px] text-amber-300">{statsError}</p>
+              <p className="text-[11px] text-amber-700 dark:text-amber-300">{statsError}</p>
             )}
             <div className="grid grid-cols-3 gap-2 text-center">
               <Link
                 href="/knowledge"
-                className="nexa-inset rounded-lg p-2 transition hover:border-cyan-400/40"
+                className="nexa-inset rounded-lg p-2 transition hover:border-[var(--nexa-border-accent)]"
               >
-                <p className="nexa-tabular font-mono text-sm font-semibold text-white">
+                <p className="nexa-tabular font-mono text-sm font-semibold text-[var(--nexa-text-heading)]">
                   {stats.sourcesTotal ?? "—"}
                 </p>
-                <p className="text-[10px] text-slate-400">Sources</p>
+                <p className="text-[10px] text-[var(--nexa-text-muted)]">Sources</p>
               </Link>
               <Link
                 href="/knowledge"
-                className="nexa-inset rounded-lg p-2 transition hover:border-cyan-400/40"
+                className="nexa-inset rounded-lg p-2 transition hover:border-[var(--nexa-border-accent)]"
               >
-                <p className="nexa-tabular font-mono text-sm font-semibold text-white">
+                <p className="nexa-tabular font-mono text-sm font-semibold text-[var(--nexa-text-heading)]">
                   {stats.factsTotal ?? "—"}
                 </p>
-                <p className="text-[10px] text-slate-400">Facts</p>
+                <p className="text-[10px] text-[var(--nexa-text-muted)]">Facts</p>
               </Link>
               <Link
                 href="/rules"
-                className="nexa-inset rounded-lg p-2 transition hover:border-cyan-400/40"
+                className="nexa-inset rounded-lg p-2 transition hover:border-[var(--nexa-border-accent)]"
               >
-                <p className="nexa-tabular font-mono text-sm font-semibold text-white">
+                <p className="nexa-tabular font-mono text-sm font-semibold text-[var(--nexa-text-heading)]">
                   {stats.rulesTotal ?? "—"}
                 </p>
-                <p className="text-[10px] text-slate-400">Rules</p>
+                <p className="text-[10px] text-[var(--nexa-text-muted)]">Rules</p>
               </Link>
             </div>
             <div className="flex flex-wrap gap-3 text-[11px]">
               <Link
                 href="/knowledge"
-                className="text-cyan-300 hover:text-cyan-200 hover:underline"
+                className="text-[var(--nexa-accent-text)] hover:underline"
               >
                 Explore sources &amp; facts →
               </Link>
               <Link
                 href="/rules"
-                className="text-cyan-300 hover:text-cyan-200 hover:underline"
+                className="text-[var(--nexa-accent-text)] hover:underline"
               >
                 Test rules →
               </Link>
@@ -672,13 +672,13 @@ export function AgentContextDrawer({
 
           {/* Latest Turn Activity */}
           <section className="nexa-panel space-y-2.5 rounded-xl p-3.5">
-            <h3 className="font-mono text-[10px] font-semibold uppercase tracking-widest text-slate-400">
+            <h3 className="font-mono text-[10px] font-semibold uppercase tracking-widest text-[var(--nexa-text-muted)]">
               Latest Answer Trace
             </h3>
             {latestIntent && (
-              <div className="flex items-center justify-between rounded-lg border border-cyan-400/20 bg-cyan-400/10 px-2.5 py-1.5 text-[11px]">
-                <span className="text-slate-300">Intent Route</span>
-                <span className="font-mono font-medium text-cyan-200">
+              <div className="flex items-center justify-between rounded-lg border border-[var(--nexa-border-accent)] bg-[var(--nexa-accent-soft)] px-2.5 py-1.5 text-[11px]">
+                <span className="text-[var(--nexa-text-secondary)]">Intent Route</span>
+                <span className="font-mono font-medium text-[var(--nexa-accent-text)]">
                   {formatFriendlyIntentLabel(latestIntent.intent)}
                 </span>
               </div>
@@ -691,8 +691,8 @@ export function AgentContextDrawer({
                       key={step.id}
                       className="nexa-inset rounded-lg px-2.5 py-1.5"
                     >
-                      <p className="font-medium text-slate-100">{step.title}</p>
-                      <p className="mt-0.5 break-words text-[11px] text-slate-400">
+                      <p className="font-medium text-[var(--nexa-text-heading)]">{step.title}</p>
+                      <p className="mt-0.5 break-words text-[11px] text-[var(--nexa-text-muted)]">
                         {step.detail}
                       </p>
                     </li>
@@ -710,8 +710,8 @@ export function AgentContextDrawer({
                         }
                         className={
                           item.status === "succeeded"
-                            ? "max-w-full break-words rounded-md border border-emerald-400/25 bg-emerald-400/10 px-2 py-0.5 text-[10px] text-emerald-300"
-                            : "max-w-full break-words rounded-md border border-amber-400/30 bg-amber-400/10 px-2 py-0.5 text-[10px] text-amber-200"
+                            ? "max-w-full break-words rounded-md border border-emerald-500/25 bg-emerald-500/10 px-2 py-0.5 text-[10px] text-emerald-800 dark:border-emerald-400/25 dark:text-emerald-300"
+                            : "max-w-full break-words rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[10px] text-amber-800 dark:border-amber-400/30 dark:text-amber-200"
                         }
                       >
                         {formatFriendlyToolName(item.tool)} · {item.status}
@@ -732,8 +732,8 @@ export function AgentContextDrawer({
                     }
                     className={
                       item.status === "succeeded"
-                        ? "nexa-inset break-words rounded-lg border-emerald-400/25 px-2.5 py-1.5 text-[11px] text-emerald-300"
-                        : "nexa-inset break-words rounded-lg border-amber-400/30 px-2.5 py-1.5 text-[11px] text-amber-200"
+                        ? "nexa-inset break-words rounded-lg border-emerald-500/25 px-2.5 py-1.5 text-[11px] text-emerald-800 dark:border-emerald-400/25 dark:text-emerald-300"
+                        : "nexa-inset break-words rounded-lg border-amber-500/30 px-2.5 py-1.5 text-[11px] text-amber-800 dark:border-amber-400/30 dark:text-amber-200"
                     }
                   >
                     {formatFriendlyToolName(item.tool)} · {item.status}
@@ -741,12 +741,12 @@ export function AgentContextDrawer({
                 ))}
               </ul>
             ) : latestAssistantMsg ? (
-              <p className="text-[11px] leading-relaxed text-slate-400">
+              <p className="text-[11px] leading-relaxed text-[var(--nexa-text-muted)]">
                 The latest reply answered directly without requiring stored
                 knowledge or rule inference.
               </p>
             ) : (
-              <p className="text-[11px] leading-relaxed text-slate-400">
+              <p className="text-[11px] leading-relaxed text-[var(--nexa-text-muted)]">
                 Ask Nexa-AI a question to inspect its intent route, retrieved
                 facts, deterministic rules, and read-only tool runs.
               </p>

@@ -13,7 +13,7 @@ Nexa-AI uses **Alembic** wired directly to the SQLAlchemy 2.0 ORM architecture:
 
 ## Standard Workflows
 
-All commands below work from the repository root (`C:\Users\nihall\Desktop\NEXA-AI`) using the isolated backend virtual environment.
+All commands below work from the repository root (`NEXA-AI/`) using the isolated backend virtual environment.
 
 ### 1. Inspecting Migration State
 

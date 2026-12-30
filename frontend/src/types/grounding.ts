@@ -128,10 +128,13 @@ export interface GroundingSummaryBadge {
 }
 
 export type EvidenceSectionKey =
-  | "knowledge_retrieved"
+  | "knowledge_used"
   | "reasoning_process"
-  | "evidence_provenance"
-  | "conflicts_limitations";
+  | "supporting_evidence"
+  | "unverified_information"
+  | "conflicts_limitations"
+  | "knowledge_retrieved"
+  | "evidence_provenance";
 
 export interface KnowledgeClassificationSummary {
   hasStoredFacts: boolean;

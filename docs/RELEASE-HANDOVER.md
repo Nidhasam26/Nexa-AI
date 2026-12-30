@@ -58,7 +58,7 @@ Exact versions verified from the repository virtual environment, Node dependenci
 
 ## 4. Development & Verification Setup
 
-Full local setup and demo instructions live in [README.md](../README.md) and [Demo Guide](demo-guide.md). Core workflow:
+Full local setup and demo instructions live in [README.md](../README.md), [Final Demonstration Guide](../FINAL-DEMO-GUIDE.md), and the supplementary [Company Departments UI Walkthrough](company-departments-demo.md). Core workflow:
 
 1. **Prerequisites:** Python `3.12+`, Node.js `22+`, Docker Engine + Compose v2.
 2. **Environment Configuration:** Copy [`.env.example`](../.env.example) to `.env`. Replace placeholder `NEXA_SECRET_KEY`, `POSTGRES_PASSWORD`, and `NEXA_DATABASE_URL`; set `NEXA_INFERENCE_PROVIDER=gemini` with `NEXA_GEMINI_API_KEY` (or `mock` for deterministic offline demos); set `NEXA_SECURITY_SHARED_BFF_PROXIES=127.0.0.1,::1` for localhost Next.js proxy requests; leave `NEXA_QDRANT_URL=` blank unless starting Qdrant.

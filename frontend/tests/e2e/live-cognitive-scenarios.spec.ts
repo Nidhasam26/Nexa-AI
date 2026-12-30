@@ -101,9 +101,10 @@ test.describe("Live Unified Cognitive Intelligence — Scenarios A–G", () => {
     );
     await expect(calcBubble).toContainText(/3,?150/);
     await expect(calcBubble).toContainText(/rent/i);
-    await expect(calcBubble.getByTestId("message-tool-executions")).toContainText(
-      /math\.evaluate_expression/i
-    );
+    await calcBubble.getByTestId("knowledge-grounding-toggle").click();
+    await expect(
+      calcBubble.getByTestId("knowledge-grounding-panel")
+    ).toContainText(/Calculation.*succeeded/i);
     await page.screenshot({
       path: screenshotPath(testInfo, "cog_scenario_c_math.png"),
       fullPage: true,
@@ -115,9 +116,10 @@ test.describe("Live Unified Cognitive Intelligence — Scenarios A–G", () => {
       "Review this Python code, identify bugs, and suggest corrections.\n```python\ndef append_item(x, items=[]):\n    if x == None:\n        return items\n    try:\n        items.append(x)\n    except:\n        pass\n    return items\n```",
       4
     );
-    await expect(codeBubble.getByTestId("message-tool-executions")).toContainText(
-      /code\.analyze_snippet/i
-    );
+    await codeBubble.getByTestId("knowledge-grounding-toggle").click();
+    await expect(
+      codeBubble.getByTestId("knowledge-grounding-panel")
+    ).toContainText(/Analyzed Code Snippet.*succeeded/i);
     await expect(codeBubble).toContainText(/mutable|default|is None|bare except/i);
     await page.screenshot({
       path: screenshotPath(testInfo, "cog_scenario_d_code.png"),
@@ -145,7 +147,7 @@ test.describe("Live Unified Cognitive Intelligence — Scenarios A–G", () => {
         "utf-8"
       ),
     });
-    await expect(page.getByTestId("composer-attachment-chip")).toContainText(
+    await expect(page.getByTestId("composer-attachment-chip").last()).toContainText(
       /vendor[- ]policy[- ]v2/i,
       { timeout: 30_000 }
     );

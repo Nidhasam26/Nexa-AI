@@ -9,6 +9,7 @@ from typing import Any, Literal, cast
 
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.attributes import flag_modified
 
 from nexa_ai.communication.domain_events import (
     ConversationArchivedEvent,
@@ -767,6 +768,176 @@ class ConversationService:
             for item in result.items:
                 uow.session.expunge(item)
             return result
+
+    async def set_message_feedback(
+        self,
+        *,
+        conversation_id: uuid.UUID,
+        owner_id: uuid.UUID,
+        message_id: uuid.UUID,
+        rating: Literal["like", "dislike"] | None,
+        reason: str | None = None,
+    ) -> Message:
+        """Persist or clear feedback metadata on an owned assistant message."""
+        if rating is not None and rating not in ("like", "dislike"):
+            raise ValidationError(
+                "Feedback rating must be 'like', 'dislike', or null.",
+                details={"field": "rating"},
+            )
+        normalized_reason = reason.strip() if isinstance(reason, str) and reason.strip() else None
+
+        def _feedback_tx() -> Message:
+            with create_unit_of_work(self._db_manager) as uow:
+                self._require_active_owner(uow.session, owner_id)
+                conversation = ConversationRepository(uow.session).get_for_owner(
+                    conversation_id,
+                    owner_id,
+                    for_update=True,
+                )
+                if conversation is None:
+                    raise NotFoundError(
+                        "Conversation was not found.",
+                        details={"entity": "Conversation"},
+                    )
+                msg_repo = MessageRepository(uow.session)
+                message = msg_repo.get_for_conversation(message_id, conversation.id)
+                if message is None:
+                    raise NotFoundError(
+                        "Message was not found.",
+                        details={"entity": "Message"},
+                    )
+                if message.role != "assistant":
+                    raise ConflictError(
+                        "Feedback can only be recorded on assistant responses."
+                    )
+
+                updated_meta = dict(message.metadata_json or {})
+                if rating is None:
+                    updated_meta.pop("feedback", None)
+                else:
+                    feedback_entry: dict[str, Any] = {
+                        "rating": rating,
+                        "updated_at": utc_now().isoformat(),
+                    }
+                    if normalized_reason is not None:
+                        feedback_entry["reason"] = normalized_reason[:500]
+                    updated_meta["feedback"] = feedback_entry
+
+                try:
+                    message.metadata_json = validate_metadata(updated_meta)
+                except ValidationError:
+                    # Preserve user feedback even when diagnostic trace fields fill the 16 KB cap.
+                    for trim_key in ("execution_trace", "turn_metrics", "cognitive_plan"):
+                        if trim_key in updated_meta:
+                            updated_meta.pop(trim_key, None)
+                    message.metadata_json = validate_metadata(updated_meta)
+                flag_modified(message, "metadata_json")
+                uow.flush()
+                uow.commit()
+                return message
+
+        return await asyncio.to_thread(_feedback_tx)
+
+    async def update_user_message(
+        self,
+        *,
+        conversation_id: uuid.UUID,
+        owner_id: uuid.UUID,
+        message_id: uuid.UUID,
+        content: str,
+        pre_commit_guard: Callable[[], None] | None = None,
+    ) -> Message:
+        """Edit an owned user message inside an active conversation."""
+        validated_content = validate_message_content(content)
+
+        def _edit_tx() -> Message:
+            with create_unit_of_work(self._db_manager) as uow:
+                conversation = self.lock_active_conversation_in_session(
+                    uow.session,
+                    conversation_id=conversation_id,
+                    owner_id=owner_id,
+                )
+                if pre_commit_guard is not None:
+                    pre_commit_guard()
+
+                msg_repo = MessageRepository(uow.session)
+                message = msg_repo.get_for_conversation(message_id, conversation.id)
+                if message is None:
+                    raise NotFoundError(
+                        "Message was not found.",
+                        details={"entity": "Message"},
+                    )
+                if message.role != "user" or message.sender_user_id != owner_id:
+                    raise ConflictError(
+                        "Only your own user messages can be edited."
+                    )
+
+                updated_meta = dict(message.metadata_json or {})
+                updated_meta["edited"] = True
+                updated_meta["edited_at"] = utc_now().isoformat()
+
+                message.content = validated_content
+                try:
+                    message.metadata_json = validate_metadata(updated_meta)
+                except ValidationError:
+                    # Preserve user feedback even when diagnostic trace fields fill the 16 KB cap.
+                    for trim_key in ("execution_trace", "turn_metrics", "cognitive_plan"):
+                        if trim_key in updated_meta:
+                            updated_meta.pop(trim_key, None)
+                    message.metadata_json = validate_metadata(updated_meta)
+                flag_modified(message, "metadata_json")
+                uow.flush()
+                uow.commit()
+                return message
+
+        return await asyncio.to_thread(_edit_tx)
+
+    async def delete_message(
+        self,
+        *,
+        conversation_id: uuid.UUID,
+        owner_id: uuid.UUID,
+        message_id: uuid.UUID,
+        truncate_following: bool = False,
+        pre_commit_guard: Callable[[], None] | None = None,
+    ) -> int:
+        """Delete a single message (or branch from it) in an owned active conversation."""
+
+        def _delete_tx() -> int:
+            with create_unit_of_work(self._db_manager) as uow:
+                conversation = self.lock_active_conversation_in_session(
+                    uow.session,
+                    conversation_id=conversation_id,
+                    owner_id=owner_id,
+                )
+                if pre_commit_guard is not None:
+                    pre_commit_guard()
+
+                msg_repo = MessageRepository(uow.session)
+                message = msg_repo.get_for_conversation(message_id, conversation.id)
+                if message is None:
+                    raise NotFoundError(
+                        "Message was not found.",
+                        details={"entity": "Message"},
+                    )
+
+                if truncate_following:
+                    deleted_count = msg_repo.delete_from_sequence(
+                        conversation.id,
+                        message.sequence_number,
+                    )
+                else:
+                    msg_repo.delete_message_instance(message)
+                    deleted_count = 1
+
+                uow.flush()
+                latest = msg_repo.get_latest_for_conversation(conversation.id)
+                conversation.last_message_at = latest.created_at if latest is not None else None
+                uow.flush()
+                uow.commit()
+                return deleted_count
+
+        return await asyncio.to_thread(_delete_tx)
 
 
 __all__ = [

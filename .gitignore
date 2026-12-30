@@ -108,6 +108,9 @@ Desktop.ini
 
 # Next.js Generated & Local Backup Artifacts
 frontend/AGENTS.md
+.eslintcache
+.playwright-mcp/
+/*.png
 *.dump
 *.dump.enc
 *.snapshot

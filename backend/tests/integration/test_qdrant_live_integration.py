@@ -362,8 +362,11 @@ async def test_qdrant_live_collection_indexing_isolation_and_deletion(
         assert doc_sla.segments_created >= 1
         assert doc_lunch.segments_created >= 1
         assert doc_b.segments_created >= 1
+        scoped_source_ids = (doc_sla.source.id, doc_lunch.source.id, doc_b.source.id)
         with uow_factory() as uow:
-            pre_counts = KnowledgeSemanticOutboxRepository(uow.session).count_by_status()
+            pre_counts = KnowledgeSemanticOutboxRepository(uow.session).count_by_status(
+                source_ids=scoped_source_ids
+            )
             assert pre_counts.get("pending", 0) >= 3
 
         # 3. Drain outbox to live Qdrant via SemanticIndexWorker.
@@ -376,8 +379,11 @@ async def test_qdrant_live_collection_indexing_isolation_and_deletion(
         assert claimed_total >= 3
 
         with uow_factory() as uow:
-            counts = KnowledgeSemanticOutboxRepository(uow.session).count_by_status()
+            counts = KnowledgeSemanticOutboxRepository(uow.session).count_by_status(
+                source_ids=scoped_source_ids
+            )
             assert counts.get("dead_letter", 0) == 0
+            assert counts.get("pending", 0) == 0
 
         # 4. Paraphrased query without exact SLA doc keywords.
         paraphrase_res = await search_svc.search(

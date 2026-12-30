@@ -149,3 +149,32 @@ export interface ProviderModelMeta {
   provider: string;
   model: string;
 }
+
+export type MessageFeedbackRating = "like" | "dislike";
+
+export interface MessageFeedback {
+  rating: MessageFeedbackRating;
+  reason?: string;
+  updated_at?: string;
+}
+
+export interface MessageReplyReference {
+  message_id: string;
+  role: MessageRole;
+  excerpt: string;
+}
+
+export interface UpdateMessageFeedbackRequest {
+  rating: MessageFeedbackRating | null;
+  reason?: string | null;
+}
+
+export interface UpdateUserMessageRequest {
+  content: string;
+}
+
+export interface DeleteMessageResponse {
+  conversation_id: string;
+  deleted_message_id: string;
+  deleted_count: number;
+}

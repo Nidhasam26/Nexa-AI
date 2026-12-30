@@ -383,6 +383,31 @@ class CreateUserMessageRequest(BaseModel):
     metadata: dict[str, Any] | None = None
 
 
+class UpdateUserMessageRequest(BaseModel):
+    """Request payload for editing an owned user message."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    content: str = Field(min_length=1, max_length=MAX_MESSAGE_CONTENT_LENGTH)
+
+
+class UpdateMessageFeedbackRequest(BaseModel):
+    """Request payload for recording or clearing feedback on an assistant response."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    rating: Literal["like", "dislike"] | None
+    reason: str | None = Field(default=None, max_length=500)
+
+
+class DeleteMessageResponse(BaseModel):
+    """Public DTO confirming owner-scoped deletion of a message or turn branch."""
+
+    conversation_id: uuid.UUID
+    deleted_message_id: uuid.UUID
+    deleted_count: int
+
+
 class CreateTurnRequest(BaseModel):
     """Request payload for executing a non-streaming AI conversation turn.
 
@@ -495,6 +520,7 @@ __all__ = [
     "CreateSystemAgentRequest",
     "CreateTurnRequest",
     "CreateUserMessageRequest",
+    "DeleteMessageResponse",
     "LogoutResponse",
     "MessageResponse",
     "PageResponse",
@@ -504,8 +530,10 @@ __all__ = [
     "TurnResponse",
     "UpdateConversationAgentRequest",
     "UpdateConversationTitleRequest",
+    "UpdateMessageFeedbackRequest",
     "UpdatePrivateAgentRequest",
     "UpdateSystemAgentRequest",
+    "UpdateUserMessageRequest",
     "UpdateUserProfileRequest",
     "UserResponse",
 ]

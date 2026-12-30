@@ -183,22 +183,31 @@ def verify_turn_response(
             )
         )
 
-    # 3b. Unverified-only evidence cannot be presented as verified fact.
+    # 3b. Unverified evidence, provisional derived conclusions, or raw excerpts
+    # without verified facts cannot be presented as verified facts.
     if (
         grounding_result is not None
         and grounding_result.enabled
-        and grounding_result.unverified_facts
         and not grounding_result.verified_facts
-        and not grounding_result.derived_facts
-        and _PREMATURE_CERTAINTY_RE.search(text)
+        and (
+            grounding_result.unverified_facts
+            or grounding_result.derived_facts
+            or grounding_result.semantic_hits
+            or grounding_result.document_hits
+        )
+        and (_PREMATURE_CERTAINTY_RE.search(text) or _HALLUCINATED_AUTH_RE.search(text))
         and "unverified" not in text.lower()
+        and "provisional" not in text.lower()
         and "disputed" not in text.lower()
     ):
         issues.append(
             VerificationIssue(
                 code="unverified_stated_as_verified",
                 severity="medium",
-                message="Draft asserts verified certainty while retrieved facts are unverified.",
+                message=(
+                    "Draft asserts verified certainty while evidence contains only "
+                    "unverified facts, excerpts, or provisional derived conclusions."
+                ),
                 retryable_correction=True,
             )
         )
@@ -217,10 +226,17 @@ def verify_turn_response(
                 re.search(r"\bineligible\b", summary, re.IGNORECASE)
                 for summary in grounding_result.derived_summaries
             )
+        has_ineligible_phrase = bool(
+            re.search(
+                r"\b(?:ineligible|not\s+eligible|disqualified|barred)\b",
+                text,
+                re.IGNORECASE,
+            )
+        )
         if (
             has_ineligible_conclusion
             and re.search(r"\beligible\b", text, re.IGNORECASE)
-            and not re.search(r"\bineligible\b", text, re.IGNORECASE)
+            and not has_ineligible_phrase
         ):
             issues.append(
                 VerificationIssue(

@@ -338,53 +338,48 @@ test.describe("Knowledge-Grounding Evidence Panel UI", () => {
       assistantBubbles.nth(0).getByTestId("knowledge-grounding-toggle")
     ).toHaveCount(0);
 
-    // Verify empty KB match and degraded states render honest badges & empty notice.
+    // Empty KB match and degraded states keep default view clean (no epistemic/intent badges)
+    // and surface honest empty/limitation sections only inside View reasoning.
     await expect(
       assistantBubbles.nth(2).getByTestId("epistemic-badge-insufficient")
-    ).toBeVisible();
-    await expect(
-      assistantBubbles.nth(2).getByTestId("epistemic-badge-stored-fact")
     ).toHaveCount(0);
     await expect(
-      assistantBubbles.nth(2).getByTestId("epistemic-badge-rule-activated")
+      assistantBubbles.nth(2).getByTestId("message-verification-badge")
     ).toHaveCount(0);
 
     const emptyToggle = assistantBubbles
       .nth(2)
       .getByTestId("knowledge-grounding-toggle");
-    await expect(emptyToggle).toContainText("No KB match");
+    await expect(emptyToggle).toContainText("View reasoning");
     await emptyToggle.click();
-    await expect(
-      assistantBubbles.nth(2).getByTestId("grounding-empty-notice")
-    ).toBeVisible();
+    const emptyPanel = assistantBubbles.nth(2).getByTestId("knowledge-grounding-panel");
+    await expect(emptyPanel.getByTestId("grounding-empty-notice")).toBeVisible();
+    // Genuinely empty sections (Knowledge Used, Supporting Evidence, Unverified Info) stay hidden.
+    await expect(emptyPanel.getByTestId("evidence-section-knowledge-used")).toHaveCount(0);
+    await expect(emptyPanel.getByTestId("evidence-section-supporting-evidence")).toHaveCount(0);
+    await expect(emptyPanel.getByTestId("evidence-section-unverified-information")).toHaveCount(0);
     await emptyToggle.click();
 
-    await expect(
-      assistantBubbles.nth(3).getByTestId("epistemic-badge-insufficient")
-    ).toBeVisible();
     const degradedToggle = assistantBubbles
       .nth(3)
       .getByTestId("knowledge-grounding-toggle");
-    await expect(degradedToggle).toContainText("Grounding degraded");
+    await expect(degradedToggle).toContainText("View reasoning");
 
-    // Verify Milestone 5 epistemic distinction badges on the rich grounded/conflicted message.
+    // Default view hides all noisy technical badges, epistemic chips, model/token/latency pills, and tool logs.
     await expect(
       assistantBubbles.nth(1).getByTestId("epistemic-badge-stored-fact")
-    ).toContainText("Stored Fact");
+    ).toHaveCount(0);
     await expect(
       assistantBubbles.nth(1).getByTestId("epistemic-badge-inferred")
-    ).toContainText("Inferred Conclusion");
+    ).toHaveCount(0);
     await expect(
-      assistantBubbles.nth(1).getByTestId("epistemic-badge-rule-activated")
-    ).toContainText("Rule Activated");
+      assistantBubbles.nth(1).getByTestId("message-verification-badge")
+    ).toHaveCount(0);
     await expect(
-      assistantBubbles.nth(1).getByTestId("epistemic-badge-conflict")
-    ).toContainText("Conflicting Knowledge");
-    await expect(
-      assistantBubbles.nth(1).getByTestId("epistemic-badge-insufficient")
-    ).toBeVisible();
+      assistantBubbles.nth(1).getByTestId("message-tool-executions")
+    ).toHaveCount(0);
 
-    // Second assistant message starts collapsed with aria-expanded="false".
+    // Second assistant message starts collapsed with aria-expanded="false" and subtle "View reasoning".
     const toggle = assistantBubbles
       .nth(1)
       .getByTestId("knowledge-grounding-toggle");
@@ -395,15 +390,11 @@ test.describe("Knowledge-Grounding Evidence Panel UI", () => {
     await expect(
       assistantBubbles.nth(1).getByTestId("knowledge-grounding-panel")
     ).toHaveCount(0);
-
-    // Verify summary chips before expanding.
-    await expect(toggle).toContainText("Partial grounding");
-    await expect(toggle).toContainText("1 conflict");
-    await expect(toggle).toContainText("2 verified");
-    await expect(toggle).toContainText("1 unverified");
-    await expect(toggle).toContainText("2 derived");
-    await expect(toggle).toContainText("1 flag");
-    await expect(toggle).toContainText("1 source");
+    await expect(toggle).toContainText("View reasoning");
+    await expect(toggle).not.toContainText("Partial grounding");
+    await expect(toggle).not.toContainText("2 verified");
+    await expect(toggle).not.toContainText("1 unverified");
+    await expect(toggle).not.toContainText("1 source");
 
     // Zero knowledge resolution fetches occur while evidence panels are collapsed.
     expect(knowledgeFetchCount).toBe(0);
@@ -438,7 +429,7 @@ test.describe("Knowledge-Grounding Evidence Panel UI", () => {
       "Unresolved knowledge conflicts detected"
     );
     await expect(panel.getByTestId("grounding-incomplete-warning")).toContainText(
-      "Incomplete or truncated reasoning"
+      "Incomplete or bounded reasoning"
     );
     await expect(panel.getByTestId("grounding-incomplete-warning")).toContainText(
       "Stopped at rule evaluation limit"
@@ -447,13 +438,13 @@ test.describe("Knowledge-Grounding Evidence Panel UI", () => {
       "Unavailable (degraded)"
     );
     await expect(panel.getByTestId("grounding-section-verified")).toContainText(
-      "Verified facts"
+      "Verified stored knowledge"
     );
     await expect(
       panel.getByTestId("grounding-section-unverified")
-    ).toContainText("Unverified facts");
+    ).toContainText("Unverified stored records");
     await expect(panel.getByTestId("grounding-section-derived")).toContainText(
-      "Rule-inferred · Not verified"
+      "Rule-inferred · Provisional"
     );
     await expect(panel.getByTestId("grounding-section-flags")).toContainText(
       "deploy-hold"
@@ -468,29 +459,29 @@ test.describe("Knowledge-Grounding Evidence Panel UI", () => {
       "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1"
     );
 
-    // Verify Milestone 5 structured collapsible sections, activated rules, and epistemic distinction.
+    // Verify 5 structured collapsible sections (A–E) and activated rules.
     await expect(
-      panel.getByTestId("grounding-epistemic-distinction")
-    ).toContainText("Stored facts = retrieved verbatim from KB");
-    await expect(
-      panel.getByTestId("evidence-section-knowledge-retrieved")
-    ).toBeVisible();
+      panel.getByTestId("evidence-section-knowledge-used")
+    ).toContainText("A. Knowledge Used");
     await expect(
       panel.getByTestId("evidence-section-reasoning-process")
-    ).toBeVisible();
+    ).toContainText("B. Reasoning Process");
     await expect(
       panel.getByTestId("evidence-activated-rules")
     ).toContainText("critical-audit-rule");
     await expect(
-      panel.getByTestId("evidence-section-provenance")
-    ).toBeVisible();
+      panel.getByTestId("evidence-section-supporting-evidence")
+    ).toContainText("C. Supporting Evidence");
+    await expect(
+      panel.getByTestId("evidence-section-unverified-information")
+    ).toContainText("D. Unverified Information");
     await expect(
       panel.getByTestId("evidence-section-conflicts-limitations")
-    ).toBeVisible();
+    ).toContainText("E. Conflicts & Limitations");
 
-    // Verify section collapse/expand works cleanly via keyboard/click and clicking Rule Activated badge re-opens Reasoning Process.
+    // Verify section collapse/expand works cleanly via keyboard/click.
     const sectionATrigger = panel
-      .getByTestId("evidence-section-knowledge-retrieved")
+      .getByTestId("evidence-section-knowledge-used")
       .locator("button")
       .first();
     await sectionATrigger.click();
@@ -610,17 +601,18 @@ test.describe("Knowledge-Grounding Evidence Panel UI", () => {
       .getByTestId("knowledge-grounding-toggle");
     await expect(streamedToggle).toBeVisible();
     await expect(streamedToggle).toHaveAttribute("aria-expanded", "false");
-    await expect(streamedToggle).toContainText("Knowledge grounded");
-    await expect(streamedToggle).toContainText("1 verified");
-    await expect(streamedToggle).toContainText("1 derived");
+    await expect(streamedToggle).toContainText("View reasoning");
+    await expect(streamedToggle).not.toContainText("Knowledge grounded");
 
-    // Responsive check across 320, 390, 768, 1280px with BOTH the dense panel (conflicts,
-    // warnings, flags, provenance IDs) and the streamed panel expanded: zero horizontal overflow.
+    // Independent per-message state & responsive check: expanding message 1 leaves message 4 collapsed;
+    // then expanding BOTH panels checks 320, 390, 768, 1280px with zero horizontal overflow.
     await toggle.click();
-    await streamedToggle.click();
+    await expect(toggle).toContainText("Hide reasoning");
+    await expect(streamedToggle).toHaveAttribute("aria-expanded", "false");
     await expect(
       assistantBubbles.nth(1).getByTestId("knowledge-grounding-panel")
     ).toBeVisible();
+    await streamedToggle.click();
     await expect(
       assistantBubbles.nth(4).getByTestId("knowledge-grounding-panel")
     ).toBeVisible();
@@ -755,10 +747,13 @@ test.describe("Knowledge-Grounding Evidence Panel UI", () => {
     const assistantBubble = page.getByTestId("message-bubble-assistant").last();
     const toggle = assistantBubble.getByTestId("knowledge-grounding-toggle");
     await expect(toggle).toBeVisible({ timeout: 15_000 });
-    await expect(toggle).toContainText("Knowledge grounded");
-    await expect(toggle).toContainText("1 verified");
+    await expect(toggle).toContainText("View reasoning");
+    await expect(
+      assistantBubble.getByTestId("knowledge-grounding-status")
+    ).toHaveCount(0);
 
-    // Expand -> real backend /api/v1/knowledge/* resolution populates human-readable fact & source!
+    // Expand -> real backend /api/v1/knowledge/* resolution populates human-readable fact & source,
+    // while empty sections (Unverified Info, Conflicts & Limitations) stay hidden cleanly!
     await toggle.click();
     const panel = assistantBubble.getByTestId("knowledge-grounding-panel");
     await expect(
@@ -769,6 +764,15 @@ test.describe("Knowledge-Grounding Evidence Panel UI", () => {
     await expect(
       panel.getByTestId("grounding-resolved-sources-list")
     ).toContainText(`Live Runbook ${seeded.tag}`);
+    await expect(
+      panel.getByTestId("evidence-section-unverified-information")
+    ).toHaveCount(0);
+    await expect(panel.getByTestId("grounding-conflicts-alert")).toHaveCount(0);
+    await expect(panel.getByTestId("grounding-incomplete-warning")).toHaveCount(0);
+    await expect(panel.getByTestId("grounding-empty-notice")).toHaveCount(0);
+    if ((await panel.getByTestId("evidence-section-conflicts-limitations").count()) > 0) {
+      await expect(panel.getByTestId("grounding-semantic-unavailable")).toBeVisible();
+    }
 
     // 5. Cross-user isolation: User B gets 404 anti-enumeration on User A's fact & source.
     const ctxB = await browser.newContext();
@@ -936,31 +940,27 @@ test.describe("Knowledge-Grounding Evidence Panel UI", () => {
     await page.getByRole("button", { name: "Send message" }).click();
 
     const assistantBubble = page.getByTestId("message-bubble-assistant").last();
-    await expect(
-      assistantBubble.getByTestId("message-intent-badge")
-    ).toBeVisible({ timeout: 15_000 });
     const toggle = assistantBubble.getByTestId("knowledge-grounding-toggle");
     await expect(toggle).toBeVisible({ timeout: 15_000 });
-    await expect(toggle).toContainText("Knowledge grounded");
-    await expect(toggle).toContainText("How it reasoned");
-    await expect(toggle).toContainText("1 derived");
-    await expect(toggle).toContainText("1 flag");
+    await expect(toggle).toContainText("View reasoning");
 
-    // Conversation header shows unified capability pill
+    // Conversation header shows unified capability pill without model/token clutter
     await expect(
       page.getByTestId("header-unified-capability-pill")
     ).toBeVisible();
+    await expect(
+      assistantBubble.getByTestId("message-tool-executions")
+    ).toHaveCount(0);
 
-    // Controlled tools executed badge is rendered honestly
-    const toolsBadges = assistantBubble.getByTestId("message-tool-executions");
-    await expect(toolsBadges).toContainText("Tools used:");
-    await expect(toolsBadges).toContainText("knowledge.search_entities · succeeded");
-    await expect(toolsBadges).toContainText("knowledge.run_inference · succeeded");
-
-    // Expand evidence -> plain-English summary, genuine activity steps, plus real derived/flag/verified/source items!
+    // Expand reasoning -> activated rules, tools executed, derived/flag/verified/source items!
     await toggle.click();
     const panel = assistantBubble.getByTestId("knowledge-grounding-panel");
-    await expect(panel.getByTestId("grounding-human-summary")).toBeVisible();
+    await expect(panel.getByTestId("reasoning-tools-used")).toContainText(
+      "Searched Knowledge Entities"
+    );
+    await expect(panel.getByTestId("reasoning-tools-used")).toContainText(
+      "Ran Deterministic Reasoning"
+    );
     const activitySteps = panel.getByTestId("grounding-activity-steps");
     await expect(activitySteps).toContainText("Searched relevant knowledge");
     await expect(activitySteps).toContainText(
@@ -995,14 +995,15 @@ test.describe("Knowledge-Grounding Evidence Panel UI", () => {
       .click();
     await expect(contextDrawer).toBeHidden();
 
-    // Reload page -> persisted conversation retains full grounding & tool metadata!
+    // Reload page -> persisted conversation retains collapsed View reasoning and evidence after expanding!
     await page.reload();
     const reloadedBubble = page.getByTestId("message-bubble-assistant").last();
     await expect(
       reloadedBubble.getByTestId("knowledge-grounding-toggle")
-    ).toContainText("1 derived", { timeout: 15_000 });
+    ).toContainText("View reasoning", { timeout: 15_000 });
+    await reloadedBubble.getByTestId("knowledge-grounding-toggle").click();
     await expect(
-      reloadedBubble.getByTestId("message-tool-executions")
-    ).toContainText("knowledge.run_inference · succeeded");
+      reloadedBubble.getByTestId("knowledge-grounding-panel")
+    ).toContainText("Engineering (engineering) --[classified-as]--> Large (large)");
   });
 });

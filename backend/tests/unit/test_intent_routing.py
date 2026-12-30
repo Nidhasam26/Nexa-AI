@@ -64,6 +64,33 @@ def test_classify_turn_intent_routes_all_categories() -> None:
     casual_route = classify_turn_intent("Zorvan has 68% attendance.")
     assert casual_route.intent != "knowledge_acquisition"
 
+    # Explicit conditional policy rule definitions (with or without 'Remember') route to acquisition
+    for rule_def in (
+        (
+            "If attendance is below 75%, the student is not eligible for the examination. "
+            "If attendance is 75% or above, the student is eligible."
+        ),
+        (
+            "If a student's attendance is below 75%, they are ineligible for the examination. "
+            "If attendance is 75% or above, they are eligible."
+        ),
+        "If attendance is low, they are ineligible.",
+    ):
+        r_route = classify_turn_intent(rule_def)
+        assert r_route.intent == "knowledge_acquisition", rule_def
+
+    # Conditional questions or specific scenario evaluations stay in rule_reasoning
+    for non_acq_if in (
+        "If attendance is below 75%, is the student eligible?",
+        "If Zorvan has 68% attendance, check his eligibility.",
+        "If attendance is below 75% then check whether the student is eligible.",
+        "If attendance is below 75%, what makes them eligible",
+        "If Zorvan's attendance is below 75%, he would be ineligible.",
+        "Remember that if attendance is below 75%, check eligibility.",
+    ):
+        q_route = classify_turn_intent(non_acq_if)
+        assert q_route.intent != "knowledge_acquisition", non_acq_if
+
     # Personal preferences/context and questions must stay outside domain knowledge_acquisition
     for non_kb in (
         "Remember that I prefer bullet summaries.",

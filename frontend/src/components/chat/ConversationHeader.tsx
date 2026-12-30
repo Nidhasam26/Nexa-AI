@@ -10,25 +10,30 @@ interface ConversationHeaderProps {
   isStreaming: boolean;
   unifiedMode?: boolean;
   contextPanelOpen?: boolean;
+  canShare?: boolean;
   desktopSidebarCollapsed?: boolean;
   onExpandDesktopSidebar?: () => void;
   onToggleContextPanel?: () => void;
+  onShareConversation?: () => void;
   onOpenMobileSidebar: () => void;
   onRename: (conversationId: string, nextTitle: string) => Promise<boolean>;
 }
 
 export function ConversationHeader({
   conversation,
-  providerModel,
+  providerModel: _providerModel,
   isStreaming,
   unifiedMode = true,
   contextPanelOpen = false,
+  canShare = false,
   desktopSidebarCollapsed = false,
   onExpandDesktopSidebar,
   onToggleContextPanel,
+  onShareConversation,
   onOpenMobileSidebar,
   onRename,
 }: ConversationHeaderProps) {
+  void _providerModel;
   const [editing, setEditing] = useState(false);
   const [draftTitle, setDraftTitle] = useState("");
   const [saving, setSaving] = useState(false);
@@ -68,8 +73,8 @@ export function ConversationHeader({
   };
 
   return (
-    <div className="shrink-0 border-b border-slate-400/[0.14] bg-[#090f20]/92 backdrop-blur-md">
-      <div className="flex min-h-14 flex-wrap items-center justify-between gap-2.5 px-4 py-2.5 sm:px-6">
+    <div className="shrink-0 border-b border-[var(--nexa-border)] bg-[var(--nexa-header-bg)] backdrop-blur-md">
+      <div className="flex min-h-13 flex-wrap items-center justify-between gap-2 px-4 py-2 sm:px-6">
         <div className="flex min-w-0 items-center gap-2.5">
           {desktopSidebarCollapsed && onExpandDesktopSidebar && (
             <button
@@ -78,7 +83,7 @@ export function ConversationHeader({
               onClick={onExpandDesktopSidebar}
               aria-label="Expand conversations sidebar"
               title="Show conversations sidebar"
-              className="hidden h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-slate-400/20 bg-slate-900/70 text-slate-300 transition hover:border-cyan-400/40 hover:text-white lg:inline-flex"
+              className="hidden h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[var(--nexa-border)] bg-[var(--nexa-surface)] text-[var(--nexa-text-secondary)] transition hover:border-[var(--nexa-border-accent)] hover:text-[var(--nexa-text-heading)] lg:inline-flex"
             >
               <svg
                 className="h-4 w-4"
@@ -100,7 +105,7 @@ export function ConversationHeader({
             type="button"
             onClick={onOpenMobileSidebar}
             aria-label="Open conversations"
-            className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-slate-400/20 bg-slate-900/70 text-slate-300 transition hover:border-cyan-400/40 hover:text-white lg:hidden"
+            className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[var(--nexa-border)] bg-[var(--nexa-surface)] text-[var(--nexa-text-secondary)] transition hover:border-[var(--nexa-border-accent)] hover:text-[var(--nexa-text-heading)] lg:hidden"
           >
             <svg
               className="h-4 w-4"
@@ -132,10 +137,11 @@ export function ConversationHeader({
                 aria-label="Conversation title"
                 onKeyDown={(event) => {
                   if (event.key === "Escape") {
+                    event.stopPropagation();
                     setEditing(false);
                   }
                 }}
-                className="min-w-0 flex-1 rounded-lg border border-cyan-400/60 bg-[#070b18] px-2.5 py-1 text-sm text-white focus:outline-none sm:w-72 sm:flex-none"
+                className="min-w-0 flex-1 rounded-lg border border-[var(--nexa-accent)] bg-[var(--nexa-surface)] px-2.5 py-1 text-sm text-[var(--nexa-text-heading)] focus:outline-none sm:w-72 sm:flex-none"
               />
               <button
                 type="submit"
@@ -147,14 +153,14 @@ export function ConversationHeader({
               <button
                 type="button"
                 onClick={() => setEditing(false)}
-                className="rounded-lg px-2 py-1 text-xs text-slate-400 hover:text-slate-200"
+                className="rounded-lg px-2 py-1 text-xs text-[var(--nexa-text-muted)] hover:text-[var(--nexa-text)]"
               >
                 Cancel
               </button>
             </form>
           ) : (
             <div className="flex min-w-0 items-center gap-2">
-              <h1 className="truncate text-sm font-semibold text-white sm:text-base">
+              <h1 className="truncate text-sm font-semibold text-[var(--nexa-text-heading)] sm:text-base">
                 {conversation ? conversation.title : "Conversational Workspace"}
               </h1>
               {conversation && (
@@ -163,7 +169,7 @@ export function ConversationHeader({
                   onClick={startEditing}
                   aria-label="Rename conversation"
                   title="Rename conversation"
-                  className="rounded-md p-1 text-slate-500 transition hover:bg-slate-800 hover:text-slate-200"
+                  className="rounded-md p-1 text-[var(--nexa-text-muted)] transition hover:bg-[var(--nexa-surface-hover)] hover:text-[var(--nexa-text-heading)]"
                 >
                   <svg
                     className="h-3.5 w-3.5"
@@ -176,7 +182,7 @@ export function ConversationHeader({
                 </button>
               )}
               {conversation?.status === "archived" && (
-                <span className="shrink-0 rounded-md border border-amber-400/35 bg-amber-400/15 px-2 py-0.5 text-[11px] font-medium text-amber-300">
+                <span className="shrink-0 rounded-md border border-amber-500/35 bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-800 dark:text-amber-300">
                   Archived
                 </span>
               )}
@@ -189,42 +195,44 @@ export function ConversationHeader({
             <span
               data-testid="header-unified-capability-pill"
               title="Nexa-AI automatically routes questions across your Knowledge Base, deterministic rules, and read-only tools"
-              className="hidden items-center gap-1.5 rounded-md border border-cyan-400/30 bg-cyan-400/10 px-2.5 py-1 text-[11px] font-medium text-cyan-200 md:inline-flex"
+              className="hidden items-center gap-1.5 rounded-full border border-[var(--nexa-border-accent)] bg-[var(--nexa-accent-soft)] px-2.5 py-1 text-[11px] font-medium text-[var(--nexa-accent-soft-text)] md:inline-flex"
             >
-              <span className="h-1.5 w-1.5 rounded-full bg-cyan-400" />
+              <span className="h-1.5 w-1.5 rounded-full bg-[var(--nexa-accent)]" />
               Nexa-AI · Knowledge &amp; Rules
             </span>
           ) : (
             conversation?.agent && (
-              <span className="hidden items-center gap-1.5 rounded-md border border-slate-400/20 bg-slate-800/70 px-2.5 py-1 text-[11px] text-slate-300 md:inline-flex">
+              <span className="hidden items-center gap-1.5 rounded-full border border-[var(--nexa-border)] bg-[var(--nexa-surface)] px-2.5 py-1 text-[11px] text-[var(--nexa-text-secondary)] md:inline-flex">
                 Historical mode: {conversation.agent.name}
               </span>
             )
           )}
           {isStreaming && (
-            <span className="hidden items-center gap-1.5 rounded-md border border-blue-400/35 bg-blue-500/15 px-2.5 py-1 text-[11px] font-medium text-blue-200 sm:inline-flex">
-              <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-cyan-400" />
+            <span className="hidden items-center gap-1.5 rounded-full border border-sky-500/35 bg-sky-500/15 px-2.5 py-1 text-[11px] font-medium text-sky-700 dark:text-blue-200 sm:inline-flex">
+              <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--nexa-accent)]" />
               Live
             </span>
           )}
-          <span
-            data-testid="model-indicator"
-            className="inline-flex max-w-full min-w-0 items-center gap-1.5 rounded-md border border-slate-400/[0.14] bg-slate-900/70 px-2.5 py-1 font-mono text-[11px] text-slate-300"
-            title="Server-configured AI provider and model"
-          >
-            <span
-              className={
-                providerModel
-                  ? "h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-400"
-                  : "h-1.5 w-1.5 shrink-0 rounded-full bg-slate-500"
-              }
-            />
-            <span className="truncate">
-              {providerModel
-                ? `${providerModel.provider} · ${providerModel.model}`
-                : "Server-managed model"}
-            </span>
-          </span>
+          {conversation && canShare && onShareConversation && (
+            <button
+              type="button"
+              data-testid="share-conversation-button"
+              onClick={onShareConversation}
+              aria-label="Share conversation"
+              title="Share or export conversation"
+              className="inline-flex items-center gap-1.5 rounded-full border border-[var(--nexa-border)] bg-[var(--nexa-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--nexa-text-secondary)] transition hover:border-[var(--nexa-border-accent)] hover:text-[var(--nexa-text-heading)]"
+            >
+              <svg
+                className="h-3.5 w-3.5"
+                viewBox="0 0 20 20"
+                fill="currentColor"
+                aria-hidden="true"
+              >
+                <path d="M13 4.5a2.5 2.5 0 11.702 1.737L6.97 9.604a2.518 2.518 0 010 .792l6.733 3.367a2.5 2.5 0 11-.671 1.341l-6.733-3.367a2.5 2.5 0 110-3.475l6.733-3.366A2.52 2.52 0 0113 4.5z" />
+              </svg>
+              <span className="hidden sm:inline">Share</span>
+            </button>
+          )}
           {onToggleContextPanel && (
             <button
               type="button"
@@ -233,8 +241,8 @@ export function ConversationHeader({
               onClick={onToggleContextPanel}
               className={
                 contextPanelOpen
-                  ? "inline-flex items-center gap-1.5 rounded-md border border-cyan-400/45 bg-cyan-400/15 px-2.5 py-1 text-[11px] font-medium text-cyan-200 transition hover:bg-cyan-400/20"
-                  : "inline-flex items-center gap-1.5 rounded-md border border-slate-400/20 bg-slate-900/70 px-2.5 py-1 text-[11px] font-medium text-slate-200 transition hover:border-cyan-400/40 hover:text-white"
+                  ? "inline-flex items-center gap-1.5 rounded-full border border-[var(--nexa-border-accent)] bg-[var(--nexa-accent-soft)] px-2.5 py-1 text-[11px] font-medium text-[var(--nexa-accent-soft-text)] transition"
+                  : "inline-flex items-center gap-1.5 rounded-full border border-[var(--nexa-border)] bg-[var(--nexa-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--nexa-text-secondary)] transition hover:border-[var(--nexa-border-accent)] hover:text-[var(--nexa-text-heading)]"
               }
             >
               <IconPanel className="h-3.5 w-3.5" />

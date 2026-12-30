@@ -243,21 +243,21 @@ test.describe("Day 2 Knowledge, Rules, Agents, Account & Dashboard UI", () => {
     const assistantBubble = page.getByTestId("message-bubble-assistant").last();
     await expect(
       assistantBubble.getByTestId("message-intent-badge")
-    ).toBeVisible({ timeout: 15_000 });
+    ).toHaveCount(0);
     const groundingToggle = assistantBubble.getByTestId(
       "knowledge-grounding-toggle"
     );
     await expect(groundingToggle).toBeVisible({ timeout: 15_000 });
-    await expect(groundingToggle).toContainText("Knowledge grounded");
-    await expect(groundingToggle).toContainText("1 derived");
-    await expect(groundingToggle).toContainText("1 flag");
-
+    await expect(groundingToggle).toContainText("View reasoning");
     await expect(
       assistantBubble.getByTestId("message-tool-executions")
-    ).toContainText("knowledge.run_inference · succeeded");
+    ).toHaveCount(0);
 
     await groundingToggle.click();
     const panel = assistantBubble.getByTestId("knowledge-grounding-panel");
+    await expect(panel.getByTestId("reasoning-tools-used")).toContainText(
+      "Ran Deterministic Reasoning"
+    );
     await expect(
       panel.getByTestId("grounding-derived-summaries-list")
     ).toContainText("Engineering (engineering) --[classified-as]--> Large (large)");
@@ -268,14 +268,22 @@ test.describe("Day 2 Knowledge, Rules, Agents, Account & Dashboard UI", () => {
       panel.getByTestId("grounding-resolved-sources-list")
     ).toContainText(handbookTitle);
 
-    // Reload and confirm persistence
+    // Reload and confirm persistence (collapsed View reasoning remains available & restores evidence)
     await page.reload();
+    const reloadedToggle = page
+      .getByTestId("message-bubble-assistant")
+      .last()
+      .getByTestId("knowledge-grounding-toggle");
+    await expect(reloadedToggle).toContainText("View reasoning", {
+      timeout: 10_000,
+    });
+    await reloadedToggle.click();
     await expect(
       page
         .getByTestId("message-bubble-assistant")
         .last()
-        .getByTestId("knowledge-grounding-toggle")
-    ).toContainText("1 derived", { timeout: 10_000 });
+        .getByTestId("knowledge-grounding-panel")
+    ).toContainText("Engineering (engineering) --[classified-as]--> Large (large)");
 
     // Verify Activity timeline via Account & Settings records real conversation, source & rule
     await openSettingsDestination(page, "settings-activity-link");

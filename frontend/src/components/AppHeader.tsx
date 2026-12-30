@@ -7,6 +7,7 @@ import {
   IconChat,
   NexaMark,
 } from "@/components/ui/NexaIcons";
+import { ThemeSwitcher } from "@/components/ui/ThemeSwitcher";
 import { useAuth } from "@/context/AuthProvider";
 
 const PRIMARY_NAV_LINKS = [
@@ -74,7 +75,7 @@ export function AppHeader() {
     "U";
 
   return (
-    <header className="sticky top-0 z-30 h-14 shrink-0 border-b border-slate-400/[0.14] bg-[#060a16]/92 backdrop-blur-md">
+    <header className="sticky top-0 z-30 h-14 shrink-0 border-b border-[var(--nexa-border)] bg-[var(--nexa-header-bg)] backdrop-blur-md">
       <div className="mx-auto flex h-full max-w-[1600px] items-center justify-between gap-2 px-3 sm:gap-4 sm:px-6">
         <div className="flex min-w-0 flex-1 items-center gap-2 sm:gap-5">
           <Link
@@ -83,10 +84,10 @@ export function AppHeader() {
           >
             <NexaMark className="h-7 w-7 transition-transform group-hover:scale-[1.03]" />
             <div className="hidden items-baseline gap-1.5 sm:flex">
-              <span className="text-[15px] font-bold tracking-tight text-white">
-                NEXA<span className="text-cyan-300">-AI</span>
+              <span className="text-[15px] font-bold tracking-tight text-[var(--nexa-text-heading)]">
+                NEXA<span className="text-sky-600 dark:text-cyan-300">-AI</span>
               </span>
-              <span className="rounded border border-cyan-400/25 bg-cyan-400/10 px-1.5 py-0.5 font-mono text-[9px] uppercase tracking-widest text-cyan-200">
+              <span className="rounded-md border border-sky-500/25 bg-sky-500/10 px-1.5 py-0.5 font-mono text-[9px] uppercase tracking-widest text-sky-700 dark:border-cyan-400/25 dark:bg-cyan-400/10 dark:text-cyan-200">
                 Assistant
               </span>
             </div>
@@ -105,13 +106,13 @@ export function AppHeader() {
                   href={item.href}
                   className={
                     isActive
-                      ? "inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border border-cyan-400/25 bg-blue-500/15 px-2 py-1.5 text-[11px] font-medium text-white shadow-xs sm:px-3 sm:text-[13px]"
-                      : "inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border border-transparent px-2 py-1.5 text-[11px] font-medium text-slate-400 transition hover:bg-slate-800/60 hover:text-slate-100 sm:px-3 sm:text-[13px]"
+                      ? "inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border border-[var(--nexa-border-accent)] bg-[var(--nexa-accent-soft)] px-2.5 py-1.5 text-[11px] font-medium text-[var(--nexa-accent-soft-text)] shadow-xs sm:px-3 sm:text-[13px]"
+                      : "inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border border-transparent px-2.5 py-1.5 text-[11px] font-medium text-[var(--nexa-text-muted)] transition hover:bg-[var(--nexa-surface-hover)] hover:text-[var(--nexa-text)] sm:px-3 sm:text-[13px]"
                   }
                 >
                   <Icon
                     className={`hidden h-3.5 w-3.5 sm:block ${
-                      isActive ? "text-cyan-300" : "text-slate-500"
+                      isActive ? "text-[var(--nexa-accent)]" : "text-[var(--nexa-text-muted)]"
                     }`}
                   />
                   <span>{item.label}</span>
@@ -121,9 +122,11 @@ export function AppHeader() {
           </nav>
         </div>
 
-        <div className="flex shrink-0 items-center gap-2">
+        <div className="flex shrink-0 items-center gap-2 sm:gap-2.5">
+          <ThemeSwitcher variant="compact" />
+
           {status === "loading" && (
-            <span className="h-7 w-20 animate-pulse rounded-lg bg-slate-800/70" />
+            <span className="h-7 w-20 animate-pulse rounded-lg bg-slate-200 dark:bg-slate-800/70" />
           )}
 
           {status === "unauthenticated" && (
@@ -144,16 +147,16 @@ export function AppHeader() {
                 data-testid="profile-menu-button"
                 onClick={() => setMenuOpen((prev) => !prev)}
                 disabled={signingOut}
-                className="flex items-center gap-2 rounded-lg border border-slate-400/20 bg-slate-900/70 px-2 py-1.5 text-sm text-slate-200 transition hover:border-cyan-400/40 hover:bg-slate-800/80"
+                className="flex items-center gap-2 rounded-lg border border-[var(--nexa-border)] bg-[var(--nexa-surface)] px-2 py-1.5 text-sm text-[var(--nexa-text)] transition hover:border-[var(--nexa-border-accent)] hover:bg-[var(--nexa-surface-hover)]"
               >
-                <span className="inline-flex h-6 w-6 items-center justify-center rounded-md bg-cyan-400/15 font-mono text-xs font-semibold text-cyan-300 ring-1 ring-cyan-400/35">
+                <span className="inline-flex h-6 w-6 items-center justify-center rounded-md bg-[var(--nexa-accent-soft)] font-mono text-xs font-semibold text-[var(--nexa-accent-text)] ring-1 ring-[var(--nexa-border-accent)]">
                   {userInitial}
                 </span>
                 <span className="hidden max-w-[140px] truncate text-xs font-medium sm:inline">
                   {user.display_name}
                 </span>
                 <svg
-                  className="h-3.5 w-3.5 text-slate-400"
+                  className="h-3.5 w-3.5 text-[var(--nexa-text-muted)]"
                   viewBox="0 0 20 20"
                   fill="currentColor"
                   aria-hidden="true"
@@ -170,18 +173,24 @@ export function AppHeader() {
                 <div
                   role="menu"
                   data-testid="profile-menu-dropdown"
-                  className="nexa-panel absolute right-0 mt-2 w-60 rounded-xl p-1.5"
+                  className="absolute right-0 mt-2 w-64 rounded-xl border border-[var(--nexa-border)] bg-[var(--nexa-surface-elevated)] p-1.5 shadow-[var(--nexa-elevated-shadow)]"
                 >
-                  <div className="border-b border-slate-700/60 px-3 py-2">
-                    <p className="truncate text-sm font-medium text-white">
+                  <div className="border-b border-[var(--nexa-border)] px-3 py-2.5">
+                    <p className="truncate text-sm font-semibold text-[var(--nexa-text-heading)]">
                       {user.display_name}
                     </p>
-                    <p className="truncate text-xs text-slate-400">
+                    <p className="truncate text-xs text-[var(--nexa-text-muted)]">
                       {user.email}
                     </p>
-                    <p className="mt-0.5 font-mono text-[10px] uppercase tracking-wider text-cyan-300">
+                    <p className="mt-1 font-mono text-[10px] uppercase tracking-wider text-[var(--nexa-accent-text)]">
                       {user.role}
                     </p>
+                  </div>
+                  <div className="border-b border-[var(--nexa-border)] px-2 py-2">
+                    <p className="mb-1.5 px-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--nexa-text-muted)]">
+                      Theme
+                    </p>
+                    <ThemeSwitcher variant="menu" />
                   </div>
                   <div className="py-1">
                     <Link
@@ -189,7 +198,7 @@ export function AppHeader() {
                       role="menuitem"
                       data-testid="menu-account-settings"
                       onClick={() => setMenuOpen(false)}
-                      className="flex w-full items-center justify-between rounded-lg px-3 py-2 text-left text-xs font-medium text-slate-200 transition hover:bg-slate-800/80"
+                      className="flex w-full items-center justify-between rounded-lg px-3 py-2 text-left text-xs font-medium text-[var(--nexa-text)] transition hover:bg-[var(--nexa-surface-hover)]"
                     >
                       <span>Account &amp; Settings</span>
                     </Link>
@@ -199,7 +208,7 @@ export function AppHeader() {
                         role="menuitem"
                         data-testid="menu-admin-panel"
                         onClick={() => setMenuOpen(false)}
-                        className="flex w-full items-center justify-between rounded-lg px-3 py-2 text-left text-xs font-medium text-amber-200 transition hover:bg-slate-800/80"
+                        className="flex w-full items-center justify-between rounded-lg px-3 py-2 text-left text-xs font-medium text-amber-700 transition hover:bg-[var(--nexa-surface-hover)] dark:text-amber-200"
                       >
                         <span>Admin Panel</span>
                       </Link>
@@ -208,7 +217,7 @@ export function AppHeader() {
                       type="button"
                       role="menuitem"
                       onClick={() => void handleLogout(false)}
-                      className="flex w-full items-center justify-between rounded-lg px-3 py-2 text-left text-xs font-medium text-slate-200 transition hover:bg-slate-800/80"
+                      className="flex w-full items-center justify-between rounded-lg px-3 py-2 text-left text-xs font-medium text-[var(--nexa-text)] transition hover:bg-[var(--nexa-surface-hover)]"
                     >
                       <span>Sign out</span>
                     </button>
@@ -216,7 +225,7 @@ export function AppHeader() {
                       type="button"
                       role="menuitem"
                       onClick={() => void handleLogout(true)}
-                      className="flex w-full items-center justify-between rounded-lg px-3 py-2 text-left text-xs font-medium text-rose-300 transition hover:bg-rose-500/10"
+                      className="flex w-full items-center justify-between rounded-lg px-3 py-2 text-left text-xs font-medium text-rose-600 transition hover:bg-rose-500/10 dark:text-rose-300"
                     >
                       <span>Sign out all devices</span>
                     </button>

@@ -502,19 +502,19 @@ export function PrivateAgentManager({
       ref={dialogRef}
       className={
         inline
-          ? "flex w-full flex-col overflow-hidden rounded-2xl border border-slate-800 bg-slate-900/70"
-          : "relative z-10 flex max-h-[90vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-slate-800 bg-slate-950 shadow-2xl shadow-black/70"
+          ? "flex w-full flex-col overflow-hidden rounded-2xl border border-[var(--nexa-border)] bg-[var(--nexa-surface)]"
+          : "relative z-10 flex max-h-[90vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-[var(--nexa-border)] bg-[var(--nexa-inset)] shadow-2xl shadow-black/70"
       }
     >
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 px-5 py-4">
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--nexa-border)] px-5 py-4">
         <div>
           <h2
             id="private-agent-manager-title"
-            className="text-base font-semibold text-white"
+            className="text-base font-semibold text-[var(--nexa-text-heading)]"
           >
             My Private Agents
           </h2>
-          <p className="mt-0.5 text-xs text-slate-400">
+          <p className="mt-0.5 text-xs text-[var(--nexa-text-muted)]">
             Create and manage your personal AI agent configurations.
           </p>
         </div>
@@ -534,7 +534,7 @@ export function PrivateAgentManager({
               type="button"
               onClick={onClose}
               aria-label="Close private agent manager"
-              className="rounded-lg border border-slate-800 bg-slate-900 px-2.5 py-1.5 text-xs font-medium text-slate-300 transition hover:bg-slate-800 hover:text-white"
+              className="rounded-lg border border-[var(--nexa-border)] bg-[var(--nexa-inset)] px-2.5 py-1.5 text-xs font-medium text-[var(--nexa-text-secondary)] transition hover:bg-[var(--nexa-surface-hover)] hover:text-[var(--nexa-text-heading)]"
             >
               Close
             </button>
@@ -546,7 +546,7 @@ export function PrivateAgentManager({
           {actionMessage && (
             <div
               role="status"
-              className="mb-4 rounded-xl border border-emerald-500/35 bg-emerald-950/25 px-3.5 py-2.5 text-xs text-emerald-200"
+              className="mb-4 rounded-xl border border-emerald-500/35 bg-emerald-50 dark:bg-emerald-950/25 px-3.5 py-2.5 text-xs text-emerald-800 dark:text-emerald-200"
             >
               {actionMessage}
             </div>
@@ -557,13 +557,13 @@ export function PrivateAgentManager({
               {listError && (
                 <div
                   role="alert"
-                  className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-500/35 bg-rose-950/30 px-3.5 py-2.5 text-xs text-rose-200"
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-500/35 bg-rose-50 dark:bg-rose-950/30 px-3.5 py-2.5 text-xs text-rose-800 dark:text-rose-200"
                 >
                   <span>{listError}</span>
                   <button
                     type="button"
                     onClick={() => void loadPrivateAgents(false, 0)}
-                    className="font-semibold text-rose-300 underline-offset-2 hover:underline"
+                    className="font-semibold text-rose-700 dark:text-rose-300 underline-offset-2 hover:underline"
                   >
                     Retry
                   </button>
@@ -571,17 +571,17 @@ export function PrivateAgentManager({
               )}
 
               {loading && (
-                <div className="py-8 text-center text-xs text-slate-400">
+                <div className="py-8 text-center text-xs text-[var(--nexa-text-muted)]">
                   Loading your private agents...
                 </div>
               )}
 
               {!loading && agents.length === 0 && !listError && (
-                <div className="rounded-xl border border-slate-800 bg-slate-900/50 p-6 text-center">
-                  <p className="text-sm font-medium text-slate-200">
+                <div className="rounded-xl border border-[var(--nexa-border)] bg-[var(--nexa-surface)] p-6 text-center">
+                  <p className="text-sm font-medium text-[var(--nexa-text)]">
                     No private agents yet
                   </p>
-                  <p className="mt-1 text-xs text-slate-400">
+                  <p className="mt-1 text-xs text-[var(--nexa-text-muted)]">
                     Create a private agent to customize instructions and
                     sampling parameters for your conversations.
                   </p>
@@ -597,7 +597,7 @@ export function PrivateAgentManager({
 
               {!loading && agents.length > 0 && (
                 <div className="space-y-2.5">
-                  <p className="text-[11px] text-slate-400">
+                  <p className="text-[11px] text-[var(--nexa-text-muted)]">
                     Showing {agents.length} of {totalAgents} private agent
                     {totalAgents === 1 ? "" : "s"}
                   </p>
@@ -609,22 +609,22 @@ export function PrivateAgentManager({
                         <li
                           key={agent.id}
                           data-testid={`private-agent-item-${agent.slug}`}
-                          className="rounded-xl border border-slate-800 bg-slate-900/60 p-3.5"
+                          className="rounded-xl border border-[var(--nexa-border)] bg-[var(--nexa-surface)] p-3.5"
                         >
                           <div className="flex flex-wrap items-start justify-between gap-2">
                             <div className="min-w-0 flex-1">
                               <div className="flex flex-wrap items-center gap-2">
-                                <span className="truncate text-sm font-semibold text-white">
+                                <span className="truncate text-sm font-semibold text-[var(--nexa-text-heading)]">
                                   {agent.name}
                                 </span>
-                                <span className="break-all rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[11px] text-slate-300">
+                                <span className="break-all rounded bg-[var(--nexa-surface)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--nexa-text-secondary)]">
                                   {agent.slug}
                                 </span>
                                 <span
                                   className={
                                     agent.status === "active"
-                                      ? "rounded-full border border-emerald-500/35 bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-300"
-                                      : "rounded-full border border-amber-500/35 bg-amber-500/15 px-2 py-0.5 text-[10px] font-medium text-amber-300"
+                                      ? "rounded-full border border-emerald-500/35 bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300"
+                                      : "rounded-full border border-amber-500/35 bg-amber-500/15 px-2 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300"
                                   }
                                 >
                                   {agent.status}
@@ -634,7 +634,7 @@ export function PrivateAgentManager({
                                 ) && (
                                   <span
                                     data-testid={`private-agent-grounded-badge-${agent.slug}`}
-                                    className="rounded-full border border-sky-500/35 bg-sky-500/15 px-2 py-0.5 text-[10px] font-medium text-sky-300"
+                                    className="rounded-full border border-sky-500/35 bg-sky-500/15 px-2 py-0.5 text-[10px] font-medium text-sky-700 dark:text-sky-300"
                                   >
                                     Knowledge grounded
                                   </span>
@@ -644,7 +644,7 @@ export function PrivateAgentManager({
                                 ) && (
                                   <span
                                     data-testid={`private-agent-tools-badge-${agent.slug}`}
-                                    className="rounded-full border border-indigo-500/35 bg-indigo-500/15 px-2 py-0.5 text-[10px] font-medium text-indigo-300"
+                                    className="rounded-full border border-indigo-500/35 bg-indigo-500/15 px-2 py-0.5 text-[10px] font-medium text-indigo-700 dark:text-indigo-300"
                                   >
                                     Knowledge tools
                                   </span>
@@ -654,7 +654,7 @@ export function PrivateAgentManager({
                                 </span>
                               </div>
                               {agent.description && (
-                                <p className="mt-1 text-xs text-slate-400">
+                                <p className="mt-1 text-xs text-[var(--nexa-text-muted)]">
                                   {agent.description}
                                 </p>
                               )}
@@ -694,7 +694,7 @@ export function PrivateAgentManager({
                                   type="button"
                                   disabled={isBusy}
                                   onClick={() => setConfirmDeleteId(null)}
-                                  className="rounded-lg border border-slate-700 px-2.5 py-1 text-xs text-slate-300 hover:bg-slate-800"
+                                  className="rounded-lg border border-[var(--nexa-border-strong)] px-2.5 py-1 text-xs text-[var(--nexa-text-secondary)] hover:bg-[var(--nexa-surface-hover)]"
                                 >
                                   Cancel
                                 </button>
@@ -705,7 +705,7 @@ export function PrivateAgentManager({
                                   type="button"
                                   disabled={isBusy}
                                   onClick={() => startEdit(agent)}
-                                  className="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs font-medium text-slate-200 transition hover:bg-slate-800 disabled:opacity-50"
+                                  className="rounded-lg border border-[var(--nexa-border-strong)] bg-[var(--nexa-inset)] px-2.5 py-1 text-xs font-medium text-[var(--nexa-text)] transition hover:bg-[var(--nexa-surface-hover)] disabled:opacity-50"
                                 >
                                   Edit
                                 </button>
@@ -713,7 +713,7 @@ export function PrivateAgentManager({
                                   type="button"
                                   disabled={isBusy}
                                   onClick={() => void handleToggleStatus(agent)}
-                                  className="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs font-medium text-slate-200 transition hover:bg-slate-800 disabled:opacity-50"
+                                  className="rounded-lg border border-[var(--nexa-border-strong)] bg-[var(--nexa-inset)] px-2.5 py-1 text-xs font-medium text-[var(--nexa-text)] transition hover:bg-[var(--nexa-surface-hover)] disabled:opacity-50"
                                 >
                                   {agent.status === "active"
                                     ? "Disable"
@@ -723,7 +723,7 @@ export function PrivateAgentManager({
                                   type="button"
                                   disabled={isBusy}
                                   onClick={() => setConfirmDeleteId(agent.id)}
-                                  className="rounded-lg border border-rose-500/35 bg-rose-950/20 px-2.5 py-1 text-xs font-medium text-rose-300 transition hover:bg-rose-950/50 disabled:opacity-50"
+                                  className="rounded-lg border border-rose-500/35 bg-rose-50 dark:bg-rose-950/20 px-2.5 py-1 text-xs font-medium text-rose-700 dark:text-rose-300 transition hover:bg-rose-100 dark:hover:bg-rose-950/50 disabled:opacity-50"
                                 >
                                   Delete
                                 </button>
@@ -742,7 +742,7 @@ export function PrivateAgentManager({
                       onClick={() =>
                         void loadPrivateAgents(true, agents.length)
                       }
-                      className="w-full rounded-lg border border-slate-800 bg-slate-900/70 py-2 text-xs font-medium text-slate-300 transition hover:bg-slate-800 disabled:opacity-50"
+                      className="w-full rounded-lg border border-[var(--nexa-border)] bg-[var(--nexa-surface)] py-2 text-xs font-medium text-[var(--nexa-text-secondary)] transition hover:bg-[var(--nexa-surface-hover)] disabled:opacity-50"
                     >
                       {loadingMore ? "Loading..." : "Load more private agents"}
                     </button>
@@ -756,7 +756,7 @@ export function PrivateAgentManager({
               className="space-y-4"
             >
               <div className="flex items-center justify-between">
-                <h3 className="text-sm font-semibold text-white">
+                <h3 className="text-sm font-semibold text-[var(--nexa-text-heading)]">
                   {mode === "create"
                     ? "Create Private Agent"
                     : `Edit Private Agent (v${editingAgent?.version ?? 1})`}
@@ -769,15 +769,15 @@ export function PrivateAgentManager({
                     setFormError(null);
                     setVersionConflict(false);
                   }}
-                  className="text-xs text-slate-400 hover:text-slate-200"
+                  className="text-xs text-[var(--nexa-text-muted)] hover:text-[var(--nexa-text-heading)]"
                 >
                   Back to list
                 </button>
               </div>
 
               {mode === "create" && (
-                <div className="rounded-xl border border-slate-800/90 bg-slate-900/50 p-3">
-                  <p className="text-[11px] font-medium text-slate-300">
+                <div className="rounded-xl border border-[var(--nexa-border)] bg-[var(--nexa-surface)] p-3">
+                  <p className="text-[11px] font-medium text-[var(--nexa-text-secondary)]">
                     Quick-start templates (optional):
                   </p>
                   <div className="mt-2 flex flex-wrap gap-1.5">
@@ -798,7 +798,7 @@ export function PrivateAgentManager({
                           auto_knowledge_tools_enabled: true,
                         }))
                       }
-                      className="rounded-lg border border-sky-500/35 bg-sky-500/10 px-2.5 py-1 text-[11px] font-medium text-sky-200 transition hover:bg-sky-500/20 disabled:opacity-50"
+                      className="rounded-lg border border-sky-500/35 bg-sky-500/10 px-2.5 py-1 text-[11px] font-medium text-sky-800 dark:text-sky-200 transition hover:bg-sky-500/20 disabled:opacity-50"
                     >
                       Knowledge Analyst (Recommended)
                     </button>
@@ -819,7 +819,7 @@ export function PrivateAgentManager({
                           auto_knowledge_tools_enabled: false,
                         }))
                       }
-                      className="rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-medium text-emerald-200 transition hover:bg-emerald-500/20 disabled:opacity-50"
+                      className="rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-medium text-emerald-800 dark:text-emerald-200 transition hover:bg-emerald-500/20 disabled:opacity-50"
                     >
                       Rule & Policy Advisor
                     </button>
@@ -840,7 +840,7 @@ export function PrivateAgentManager({
                           auto_knowledge_tools_enabled: false,
                         }))
                       }
-                      className="rounded-lg border border-slate-700 bg-slate-800/70 px-2.5 py-1 text-[11px] font-medium text-slate-300 transition hover:bg-slate-800 disabled:opacity-50"
+                      className="rounded-lg border border-[var(--nexa-border-strong)] bg-[var(--nexa-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--nexa-text-secondary)] transition hover:bg-[var(--nexa-surface-hover)] disabled:opacity-50"
                     >
                       General Helper
                     </button>
@@ -851,7 +851,7 @@ export function PrivateAgentManager({
               {formError && (
                 <div
                   role="alert"
-                  className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-500/35 bg-rose-950/30 px-3.5 py-2.5 text-xs text-rose-200"
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-500/35 bg-rose-50 dark:bg-rose-950/30 px-3.5 py-2.5 text-xs text-rose-800 dark:text-rose-200"
                 >
                   <span>{formError}</span>
                   {versionConflict && editingAgent && (
@@ -859,7 +859,7 @@ export function PrivateAgentManager({
                       type="button"
                       disabled={reloadingLatest}
                       onClick={() => void handleReloadLatest()}
-                      className="rounded-md border border-rose-400/50 bg-rose-500/20 px-2.5 py-1 font-semibold text-rose-100 hover:bg-rose-500/30 disabled:opacity-50"
+                      className="rounded-md border border-rose-400/50 bg-rose-500/20 px-2.5 py-1 font-semibold text-rose-900 dark:text-rose-100 hover:bg-rose-500/30 disabled:opacity-50"
                     >
                       {reloadingLatest ? "Reloading..." : "Reload latest"}
                     </button>
@@ -871,7 +871,7 @@ export function PrivateAgentManager({
                 <div>
                   <label
                     htmlFor="agent-form-slug"
-                    className="block text-xs font-medium text-slate-300"
+                    className="block text-xs font-medium text-[var(--nexa-text-secondary)]"
                   >
                     Slug {mode === "edit" ? "(immutable)" : ""}
                   </label>
@@ -888,7 +888,7 @@ export function PrivateAgentManager({
                       }))
                     }
                     placeholder="e.g. code-helper"
-                    className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 font-mono text-xs text-white placeholder:text-slate-500 focus:border-sky-500 focus:outline-none disabled:opacity-60"
+                    className="mt-1 w-full rounded-lg border border-[var(--nexa-border-strong)] bg-[var(--nexa-inset)] px-3 py-2 font-mono text-xs text-[var(--nexa-text-heading)] placeholder:text-slate-500 focus:border-sky-500 focus:outline-none disabled:opacity-60"
                   />
                   <p className="mt-1 text-[10px] text-slate-500">
                     Short lowercase ID (letters, numbers, hyphens).
@@ -898,7 +898,7 @@ export function PrivateAgentManager({
                 <div>
                   <label
                     htmlFor="agent-form-name"
-                    className="block text-xs font-medium text-slate-300"
+                    className="block text-xs font-medium text-[var(--nexa-text-secondary)]"
                   >
                     Name
                   </label>
@@ -915,7 +915,7 @@ export function PrivateAgentManager({
                       }))
                     }
                     placeholder="Code Helper"
-                    className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-white placeholder:text-slate-500 focus:border-sky-500 focus:outline-none disabled:opacity-60"
+                    className="mt-1 w-full rounded-lg border border-[var(--nexa-border-strong)] bg-[var(--nexa-inset)] px-3 py-2 text-xs text-[var(--nexa-text-heading)] placeholder:text-slate-500 focus:border-sky-500 focus:outline-none disabled:opacity-60"
                   />
                 </div>
               </div>
@@ -923,7 +923,7 @@ export function PrivateAgentManager({
               <div>
                 <label
                   htmlFor="agent-form-description"
-                  className="block text-xs font-medium text-slate-300"
+                  className="block text-xs font-medium text-[var(--nexa-text-secondary)]"
                 >
                   Description
                 </label>
@@ -939,14 +939,14 @@ export function PrivateAgentManager({
                     }))
                   }
                   placeholder="Short summary of this agent's role"
-                  className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-white placeholder:text-slate-500 focus:border-sky-500 focus:outline-none disabled:opacity-60"
+                  className="mt-1 w-full rounded-lg border border-[var(--nexa-border-strong)] bg-[var(--nexa-inset)] px-3 py-2 text-xs text-[var(--nexa-text-heading)] placeholder:text-slate-500 focus:border-sky-500 focus:outline-none disabled:opacity-60"
                 />
               </div>
 
               <div>
                 <label
                   htmlFor="agent-form-instructions"
-                  className="block text-xs font-medium text-slate-300"
+                  className="block text-xs font-medium text-[var(--nexa-text-secondary)]"
                 >
                   System Instructions
                 </label>
@@ -962,7 +962,7 @@ export function PrivateAgentManager({
                     }))
                   }
                   placeholder="Optional behavior guidance applied beneath server baseline policy"
-                  className="nexa-scroll mt-1 w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-white placeholder:text-slate-500 focus:border-sky-500 focus:outline-none disabled:opacity-60"
+                  className="nexa-scroll mt-1 w-full rounded-lg border border-[var(--nexa-border-strong)] bg-[var(--nexa-inset)] px-3 py-2 text-xs text-[var(--nexa-text-heading)] placeholder:text-slate-500 focus:border-sky-500 focus:outline-none disabled:opacity-60"
                 />
               </div>
 
@@ -970,7 +970,7 @@ export function PrivateAgentManager({
                 <div>
                   <label
                     htmlFor="agent-form-temperature"
-                    className="block text-xs font-medium text-slate-300"
+                    className="block text-xs font-medium text-[var(--nexa-text-secondary)]"
                   >
                     Temperature (0–2)
                   </label>
@@ -987,14 +987,14 @@ export function PrivateAgentManager({
                       }))
                     }
                     placeholder="Default"
-                    className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-white placeholder:text-slate-500 focus:border-sky-500 focus:outline-none"
+                    className="mt-1 w-full rounded-lg border border-[var(--nexa-border-strong)] bg-[var(--nexa-inset)] px-3 py-2 text-xs text-[var(--nexa-text-heading)] placeholder:text-slate-500 focus:border-sky-500 focus:outline-none"
                   />
                 </div>
 
                 <div>
                   <label
                     htmlFor="agent-form-max-tokens"
-                    className="block text-xs font-medium text-slate-300"
+                    className="block text-xs font-medium text-[var(--nexa-text-secondary)]"
                   >
                     Max Output Tokens
                   </label>
@@ -1011,14 +1011,14 @@ export function PrivateAgentManager({
                       }))
                     }
                     placeholder="Server default"
-                    className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-white placeholder:text-slate-500 focus:border-sky-500 focus:outline-none"
+                    className="mt-1 w-full rounded-lg border border-[var(--nexa-border-strong)] bg-[var(--nexa-inset)] px-3 py-2 text-xs text-[var(--nexa-text-heading)] placeholder:text-slate-500 focus:border-sky-500 focus:outline-none"
                   />
                 </div>
 
                 <div>
                   <label
                     htmlFor="agent-form-top-p"
-                    className="block text-xs font-medium text-slate-300"
+                    className="block text-xs font-medium text-[var(--nexa-text-secondary)]"
                   >
                     Top-p (0–1)
                   </label>
@@ -1035,12 +1035,12 @@ export function PrivateAgentManager({
                       }))
                     }
                     placeholder="Default"
-                    className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-white placeholder:text-slate-500 focus:border-sky-500 focus:outline-none"
+                    className="mt-1 w-full rounded-lg border border-[var(--nexa-border-strong)] bg-[var(--nexa-inset)] px-3 py-2 text-xs text-[var(--nexa-text-heading)] placeholder:text-slate-500 focus:border-sky-500 focus:outline-none"
                   />
                 </div>
               </div>
 
-              <div className="space-y-3 rounded-xl border border-slate-800 bg-slate-900/60 p-3">
+              <div className="space-y-3 rounded-xl border border-[var(--nexa-border)] bg-[var(--nexa-surface)] p-3">
                 <div className="flex items-start gap-2.5">
                   <input
                     id="agent-form-knowledge-grounding"
@@ -1054,23 +1054,23 @@ export function PrivateAgentManager({
                         knowledge_grounding_enabled: event.target.checked,
                       }))
                     }
-                    className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-600 bg-slate-950 text-sky-500 focus:ring-2 focus:ring-sky-400/70 focus:ring-offset-0 disabled:opacity-60"
+                    className="mt-0.5 h-4 w-4 shrink-0 rounded border-[var(--nexa-border-strong)] bg-[var(--nexa-inset)] text-sky-500 focus:ring-2 focus:ring-sky-400/70 focus:ring-offset-0 disabled:opacity-60"
                   />
                   <div className="min-w-0">
                     <label
                       htmlFor="agent-form-knowledge-grounding"
-                      className="block cursor-pointer text-xs font-medium text-slate-200"
+                      className="block cursor-pointer text-xs font-medium text-[var(--nexa-text)]"
                     >
                       Enable Knowledge Grounding
                     </label>
-                    <p className="mt-0.5 text-[11px] leading-relaxed text-slate-400">
+                    <p className="mt-0.5 text-[11px] leading-relaxed text-[var(--nexa-text-muted)]">
                       Automatically searches your saved facts and evaluates your
                       knowledge rules before replying. Off by default.
                     </p>
                   </div>
                 </div>
 
-                <div className="flex items-start gap-2.5 border-t border-slate-800/80 pt-3">
+                <div className="flex items-start gap-2.5 border-t border-[var(--nexa-border)] pt-3">
                   <input
                     id="agent-form-auto-knowledge-tools"
                     data-testid="agent-auto-knowledge-tools-checkbox"
@@ -1083,16 +1083,16 @@ export function PrivateAgentManager({
                         auto_knowledge_tools_enabled: event.target.checked,
                       }))
                     }
-                    className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-600 bg-slate-950 text-indigo-500 focus:ring-2 focus:ring-indigo-400/70 focus:ring-offset-0 disabled:opacity-60"
+                    className="mt-0.5 h-4 w-4 shrink-0 rounded border-[var(--nexa-border-strong)] bg-[var(--nexa-inset)] text-indigo-500 focus:ring-2 focus:ring-indigo-400/70 focus:ring-offset-0 disabled:opacity-60"
                   />
                   <div className="min-w-0">
                     <label
                       htmlFor="agent-form-auto-knowledge-tools"
-                      className="block cursor-pointer text-xs font-medium text-slate-200"
+                      className="block cursor-pointer text-xs font-medium text-[var(--nexa-text)]"
                     >
                       Enable Read-Only Knowledge Tools
                     </label>
-                    <p className="mt-0.5 text-[11px] leading-relaxed text-slate-400">
+                    <p className="mt-0.5 text-[11px] leading-relaxed text-[var(--nexa-text-muted)]">
                       Lets this agent safely look up entities and run rule
                       checks alongside your conversation without modifying data.
                     </p>
@@ -1104,7 +1104,7 @@ export function PrivateAgentManager({
                 <div>
                   <label
                     htmlFor="agent-form-status"
-                    className="block text-xs font-medium text-slate-300"
+                    className="block text-xs font-medium text-[var(--nexa-text-secondary)]"
                   >
                     Status
                   </label>
@@ -1121,7 +1121,7 @@ export function PrivateAgentManager({
                             : "active",
                       }))
                     }
-                    className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-white focus:border-sky-500 focus:outline-none"
+                    className="mt-1 w-full rounded-lg border border-[var(--nexa-border-strong)] bg-[var(--nexa-inset)] px-3 py-2 text-xs text-[var(--nexa-text-heading)] focus:border-sky-500 focus:outline-none"
                   >
                     <option value="active">Active</option>
                     <option value="disabled">Disabled</option>
@@ -1139,7 +1139,7 @@ export function PrivateAgentManager({
                     setFormError(null);
                     setVersionConflict(false);
                   }}
-                  className="rounded-lg border border-slate-700 px-3.5 py-2 text-xs font-medium text-slate-300 hover:bg-slate-800"
+                  className="rounded-lg border border-[var(--nexa-border-strong)] px-3.5 py-2 text-xs font-medium text-[var(--nexa-text-secondary)] hover:bg-[var(--nexa-surface-hover)]"
                 >
                   Cancel
                 </button>

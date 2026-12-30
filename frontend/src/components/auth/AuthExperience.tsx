@@ -69,10 +69,10 @@ export function AuthExperience({ initialMode }: AuthExperienceProps) {
           </div>
           <div className="min-w-0">
             <NexaLogo size="sm" showTag={false} />
-            <h2 className="mt-1.5 text-lg font-bold leading-snug tracking-tight text-white sm:text-xl">
+            <h2 className="mt-1.5 text-lg font-bold leading-snug tracking-tight text-[var(--nexa-text-heading)] sm:text-xl">
               Intelligence that goes beyond answers.
             </h2>
-            <p className="mt-1 text-xs leading-relaxed text-slate-300">
+            <p className="mt-1 text-xs leading-relaxed text-[var(--nexa-text-secondary)]">
               Meet NEXA-AI — connects knowledge, reasons deterministically, and
               turns understanding into action.
             </p>
@@ -90,14 +90,14 @@ export function AuthExperience({ initialMode }: AuthExperienceProps) {
           {/* Top identity & live status row */}
           <div className="flex flex-wrap items-center justify-between gap-3">
             <NexaLogo size="md" showTag={true} />
-            <div className="inline-flex items-center gap-2 rounded-full border border-slate-400/15 bg-slate-950/50 px-3 py-1 font-mono text-[11px] text-slate-300">
+            <div className="inline-flex items-center gap-2 rounded-full border border-[var(--nexa-border)] bg-[var(--nexa-surface)]/80 px-3 py-1 font-mono text-[11px] text-[var(--nexa-text-secondary)] shadow-xs">
               <span
                 className={`h-2 w-2 rounded-full transition-colors duration-300 ${
                   mascotMood === "error"
                     ? "bg-amber-400"
                     : mascotMood === "submitting" || mascotMood === "typing_password"
                       ? "bg-violet-400"
-                      : "bg-cyan-400"
+                      : "bg-sky-500 dark:bg-cyan-400"
                 }`}
               />
               <span>{MOOD_STATUS_LABEL[mascotMood]}</span>
@@ -108,7 +108,7 @@ export function AuthExperience({ initialMode }: AuthExperienceProps) {
           <div className="relative my-7 flex flex-col items-center justify-center py-2">
             <div
               aria-hidden="true"
-              className="pointer-events-none absolute top-0 h-72 w-72 rounded-full bg-[radial-gradient(circle_at_center,rgba(56,189,248,0.14)_0%,rgba(59,130,246,0.06)_45%,transparent_72%)]"
+              className="pointer-events-none absolute top-0 h-72 w-72 rounded-full bg-[radial-gradient(circle_at_center,rgba(14,165,233,0.14)_0%,rgba(37,99,235,0.06)_45%,transparent_72%)] dark:bg-[radial-gradient(circle_at_center,rgba(56,189,248,0.14)_0%,rgba(59,130,246,0.06)_45%,transparent_72%)]"
             />
             <NexaMascot
               mood={mascotMood}
@@ -118,13 +118,13 @@ export function AuthExperience({ initialMode }: AuthExperienceProps) {
             />
 
             <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
-              <span className="rounded-full border border-cyan-400/20 bg-slate-950/45 px-3 py-1 text-[11px] font-medium text-cyan-200">
+              <span className="rounded-full border border-sky-500/25 bg-[var(--nexa-surface)]/85 px-3 py-1 text-[11px] font-medium text-sky-700 dark:border-cyan-400/20 dark:bg-slate-950/45 dark:text-cyan-200">
                 Fact-Grounded Memory
               </span>
-              <span className="rounded-full border border-blue-400/20 bg-slate-950/45 px-3 py-1 text-[11px] font-medium text-blue-200">
+              <span className="rounded-full border border-blue-500/25 bg-[var(--nexa-surface)]/85 px-3 py-1 text-[11px] font-medium text-blue-700 dark:border-blue-400/20 dark:bg-slate-950/45 dark:text-blue-200">
                 Deterministic Reasoning
               </span>
-              <span className="rounded-full border border-violet-400/20 bg-slate-950/45 px-3 py-1 text-[11px] font-medium text-violet-200">
+              <span className="rounded-full border border-violet-500/25 bg-[var(--nexa-surface)]/85 px-3 py-1 text-[11px] font-medium text-violet-700 dark:border-violet-400/20 dark:bg-slate-950/45 dark:text-violet-200">
                 Source-Proven Answers
               </span>
             </div>
@@ -132,10 +132,10 @@ export function AuthExperience({ initialMode }: AuthExperienceProps) {
 
           {/* Bottom Copy */}
           <div>
-            <h2 className="text-3xl font-bold tracking-tight text-white xl:text-4xl">
+            <h2 className="text-3xl font-bold tracking-tight text-[var(--nexa-text-heading)] xl:text-4xl">
               Intelligence that goes beyond answers.
             </h2>
-            <p className="mt-3 text-sm leading-relaxed text-slate-300 xl:text-base">
+            <p className="mt-3 text-sm leading-relaxed text-[var(--nexa-text-secondary)] xl:text-base">
               Meet NEXA-AI — an intelligent system that connects knowledge, reasons
               through problems, discovers insights, and helps turn understanding into
               action.

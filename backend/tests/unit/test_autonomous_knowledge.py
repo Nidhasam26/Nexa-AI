@@ -601,3 +601,243 @@ def test_natural_knowledge_review_remediations() -> None:
         f.subject_slug == "platform" and f.object_value == "Healthy | Ready"
         for f in inj_bundle.facts
     )
+
+
+@pytest.mark.asyncio
+async def test_conversational_conditional_rule_extraction_boundaries_and_safety() -> None:
+    """Verify dual/single rule parsing, ordinary fact restraint, and unsafe rejection."""
+    from nexa_ai.knowledge.autonomous_extractor import extract_candidates_with_optional_llm
+    from nexa_ai.knowledge.inference import (
+        InferenceLimits,
+        KnowledgeSnapshot,
+        run_forward_chaining,
+    )
+    from nexa_ai.knowledge.rules import KnowledgeRuleSpec, validate_rule_ast
+
+    # 1. Exact paired natural-language conditional rules (phrasing A & B)
+    for text in (
+        (
+            "If a student's attendance is below 75%, they are ineligible for the examination. "
+            "If attendance is 75% or above, they are eligible."
+        ),
+        (
+            "If attendance is below 75%, the student is not eligible for the examination. "
+            "If attendance is 75% or above, the student is eligible."
+        ),
+        (
+            "Remember that If a student's attendance is below 75%, they are ineligible "
+            "for the examination. If attendance is 75% or above, they are eligible."
+        ),
+    ):
+        bundle = extract_candidates_deterministic(
+            text,
+            source_label="User-Provided Knowledge",
+            epistemic_default="user_confirmed",
+        )
+        assert not bundle.ambiguities, text
+        assert len(bundle.rules) == 2, text
+        ops = {
+            r.conclusion_target_slug: (r.threshold_operator, r.threshold_value)
+            for r in bundle.rules
+        }
+        assert ops == {
+            "ineligible": ("lt", "75"),
+            "eligible": ("gte", "75"),
+        }
+        for r in bundle.rules:
+            validated = validate_rule_ast(r.condition_ast, r.conclusions_ast, rule_scope="user")
+            assert validated.specificity >= 1
+
+    # 2. Generic safe numeric conditional rule outside attendance domain
+    temp_bundle = extract_candidates_deterministic(
+        "If temperature exceeds 100, device status is critical.",
+        epistemic_default="user_confirmed",
+    )
+    assert len(temp_bundle.rules) == 1
+    assert temp_bundle.rules[0].condition_relation_slug == "temperature"
+    assert temp_bundle.rules[0].threshold_operator == "gt"
+    assert temp_bundle.rules[0].threshold_value == "100"
+    assert temp_bundle.rules[0].conclusion_target_slug == "critical"
+
+    has_metric_bundle = extract_candidates_deterministic(
+        "If a device has temperature above 100, its status is critical.",
+        epistemic_default="user_confirmed",
+    )
+    assert len(has_metric_bundle.rules) == 1
+    assert has_metric_bundle.rules[0].condition_relation_slug == "temperature"
+
+    # 3. Ambiguous, qualitative, compound-boolean, or unsafe expressions MUST be rejected cleanly
+    for bad_rule in (
+        "If attendance is low, they are ineligible.",
+        "If attendance is maybe around 75%, they are eligible.",
+        "If score > 50 and streak > 2 or bonus == 1, status is approved.",
+        "If attendance is not below 75%, they are eligible.",
+        "If attendance is not at least 75%, they are ineligible.",
+        "If attendance is not 75% or above, they are ineligible.",
+        "If attendance is below 75%, they are not ineligible.",
+        "If attendance < 75; os.system('rm'), status is failed.",
+    ):
+        async def _should_not_invent(_prompt: str) -> str:
+            return json.dumps(
+                {"facts": [{"subject": "Rule", "relation": "text", "value": "bad"}]}
+            )
+
+        rejected = await extract_candidates_with_optional_llm(
+            bad_rule,
+            epistemic_default="user_confirmed",
+            source_label="Rejected Rule Test",
+            llm_assist=_should_not_invent,
+        )
+        assert not rejected.rules, f"Unexpectedly created rule for: {bad_rule}"
+        assert rejected.ambiguities, f"Expected ambiguity note for: {bad_rule}"
+        assert not any(f.relation_slug == "text" for f in rejected.facts)
+
+    # 4. Ordinary factual statements MUST NOT accidentally convert into executable rules
+    for fact_stmt in (
+        "Remember that Zorvan has 68% attendance.",
+        "Remember that Section Q room is B-204.",
+        "Remember that Dr. Elena Vance is the Dean of Engineering.",
+    ):
+        fact_only = extract_candidates_deterministic(fact_stmt, epistemic_default="user_confirmed")
+        assert fact_only.rules == (), fact_stmt
+
+    # 5. Pure in-memory boundary sanity on KnowledgeRuleSpec AST (without DB)
+    pair_bundle = extract_candidates_deterministic(
+        "If a student's attendance is below 75%, they are ineligible for the examination. "
+        "If attendance is 75% or above, they are eligible.",
+        epistemic_default="user_confirmed",
+    )
+    assert len(pair_bundle.rules) == 2
+    assert KnowledgeRuleSpec is not None
+    assert KnowledgeSnapshot is not None
+    assert run_forward_chaining is not None
+    assert InferenceLimits is not None
+
+    # 6. LLM-assist must NEVER persist pseudo-rule SPO surrogates (e.g. student-attendance-below-75)
+    async def _llm_returns_pseudo_rule_facts(_prompt: str) -> str:
+        return json.dumps(
+            {
+                "facts": [
+                    {
+                        "subject": "student-attendance-below-75",
+                        "relation": "results-in-eligibility-status",
+                        "value": "not eligible for the examination",
+                        "datatype": "string",
+                    }
+                ],
+                "ambiguities": [],
+            }
+        )
+
+    guarded = await extract_candidates_with_optional_llm(
+        "If attendance drops unexpectedly, check policy rules.",
+        epistemic_default="user_confirmed",
+        source_label="User-Provided Knowledge",
+        llm_assist=_llm_returns_pseudo_rule_facts,
+    )
+    assert not any(
+        f.subject_slug == "student-attendance-below-75"
+        or f.relation_slug == "results-in-eligibility-status"
+        for f in guarded.facts
+    )
+
+    # 7. Legitimate hyphenated entities (voice-over-ip) are preserved, and comparator words
+    # like "more" in "has more than 20 employees" never become fake rule metric slugs.
+    async def _llm_returns_legit_hyphen_entity(_prompt: str) -> str:
+        return json.dumps(
+            {
+                "facts": [
+                    {
+                        "subject": "Voice-over-IP",
+                        "relation": "protocol",
+                        "value": "SIP",
+                        "datatype": "string",
+                    }
+                ],
+                "ambiguities": [],
+            }
+        )
+
+    legit = await extract_candidates_with_optional_llm(
+        "Voice-over-IP uses SIP.",
+        epistemic_default="user_confirmed",
+        source_label="User-Provided Knowledge",
+        llm_assist=_llm_returns_legit_hyphen_entity,
+    )
+    assert any(f.subject_slug == "voice-over-ip" for f in legit.facts)
+
+    bogus_cmp = extract_candidates_deterministic(
+        "If a department has more than 20 employees, it is classified as Large.",
+        epistemic_default="user_confirmed",
+    )
+    assert not any(r.condition_relation_slug in {"more", "at", "less"} for r in bogus_cmp.rules)
+
+    bogus_higher = extract_candidates_deterministic(
+        "If a server has higher than 90% load, it is classified as Critical.",
+        epistemic_default="user_confirmed",
+    )
+    assert not any(
+        r.condition_relation_slug in {"higher", "lower", "higher-than", "lower-than"}
+        for r in bogus_higher.rules
+    )
+
+
+def test_should_preblock_source_ingestion_blocks_structured_bundles_and_sensitive_data() -> None:
+    """Only clean unstructured document uploads bypass advisory llm_ambiguity_flag."""
+    from nexa_ai.knowledge.autonomous_extractor import (
+        AmbiguityNote,
+        ExtractionBundleResult,
+    )
+    from nexa_ai.knowledge.autonomous_service import should_preblock_source_ingestion
+
+    advisory_only = ExtractionBundleResult(
+        ambiguities=(
+            AmbiguityNote(
+                code="llm_ambiguity_flag",
+                message="Advisory uncertainty in phrasing.",
+            ),
+        )
+    )
+    deterministic_ambiguity = ExtractionBundleResult(
+        ambiguities=(
+            AmbiguityNote(
+                code="missing_threshold",
+                message="Hedged rule lacks deterministic threshold.",
+            ),
+        )
+    )
+    sensitive = ExtractionBundleResult(sensitive_data_blocked=True)
+
+    # Unstructured document upload with advisory flag still indexes document segments safely
+    assert not should_preblock_source_ingestion(
+        advisory_only,
+        input_mode="document_upload",
+        storage_format="markdown",
+    )
+    # Structured JSON/CSV uploads directly create KnowledgeFact rows -> must block cleanly
+    assert should_preblock_source_ingestion(
+        advisory_only,
+        input_mode="document_upload",
+        storage_format="json_bundle",
+    )
+    assert should_preblock_source_ingestion(
+        advisory_only,
+        input_mode="document_upload",
+        storage_format="csv_triples",
+    )
+    # Non-upload inputs, deterministic ambiguities, and sensitive blocks always pre-block
+    assert should_preblock_source_ingestion(
+        advisory_only,
+        input_mode="conversational",
+        storage_format="plain_text",
+    )
+    assert should_preblock_source_ingestion(
+        deterministic_ambiguity,
+        input_mode="document_upload",
+        storage_format="markdown",
+    )
+    assert should_preblock_source_ingestion(
+        sensitive,
+        input_mode="document_upload",
+        storage_format="markdown",
+    )

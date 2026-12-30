@@ -1,158 +1,141 @@
-# NEXA-AI — Final Product-Wide Acceptance & Release Readiness Report
+# NEXA-AI — Final Product Experience & Intelligence Acceptance Report
 
-**Overall Assessment Verdict:** **CONDITIONAL PASS** (Production Release: **CONDITIONAL PASS** | College Demonstration: **PASS / Ready**)  
+**Assessment Date:** December 30, 2026  
+**Product Identity:** `NEXA-AI` — One Unified, General-Purpose Knowledge-Based Intelligent AI Assistant  
 **Repository:** `https://github.com/Nidhasam26/Nexa-AI`  
-**Unified Product Identity:** `NEXA-AI` — One unified, general-purpose Knowledge-Based Intelligent AI Assistant
+**Acceptance Verdict:** **PASS** (End-to-End Product & Intelligence Acceptance / College Demonstration: **PASS** | Public Production Release: **CONDITIONAL PASS**)
 
 ---
 
-## 1. Executive Summary & Verdict
+## 1. Executive Summary & Overall Verdict
 
-NEXA-AI was evaluated end-to-end across product identity, Knowledge Intelligence + Cognitive Intelligence integration, Playwright browser journeys (mocked and live Gemini/PostgreSQL/Qdrant/web research), visual responsiveness, application security, production Docker/Nginx configuration, encrypted backup/restore procedures, and two independent audit passes.
+NEXA-AI completed end-to-end final product experience and intelligence acceptance across its Knowledge Intelligence Engine, Cognitive Intelligence Engine, autonomous knowledge acquisition, deterministic rule-based reasoning, persistent cross-conversation memory, controlled tool orchestration, clean explainable chat UX, live external integrations (PostgreSQL 16, Qdrant, Google Gemini, Wikimedia/arXiv), security controls, and an independent read-only review + delta verification.
 
-- **College Demonstration Status:** **PASS (Ready)** — Live unified chat, autonomous conversational learning, document ingestion, knowledge graph and deterministic rule inference, conflict detection, evidence provenance, verification warnings, living robot mascot, controlled knowledge tools, and citation-backed web research operate cleanly end to end.
-- **Production Deployment Verdict:** **CONDITIONAL PASS** — Core application security, schema alignment (`alembic` head `f2a3b4c5d6e7`), container hardening, HSTS coverage, and isolated encrypted backup/restore verification pass, subject to five explicitly documented operational conditions prior to internet-facing launch (see §11 and [`KNOWN-LIMITATIONS.md`](KNOWN-LIMITATIONS.md)).
-
----
-
-## 2. Verified Product Identity & Unified Architecture
-
-NEXA-AI operates as **one unified intelligent assistant** with a single primary conversational workspace (`/chat`) rather than a multi-agent builder or chatbot marketplace:
-
-1. **Knowledge Intelligence Engine (`backend/src/nexa_ai/`)**
-   - Structured entities, relations, facts, epistemic states (`verified` vs. user-provided `unverified` vs. `derived`), and active/superseded/archived lifecycles persisted in PostgreSQL (`alembic` head `f2a3b4c5d6e7`).
-   - Document acquisition (JSON, CSV, Markdown, text, PDF, DOCX, XLSX with ZIP-bomb streaming guards, XML DTD/XXE rejection, and PDF encryption checks) and Qdrant semantic indexing (`gemini-embedding-001`, 768 dimensions).
-   - Declarative `IF / THEN` rules and deterministic forward/backward inference independent of any LLM provider.
-   - Autonomous conversational knowledge acquisition (`knowledge_acquisition` routing vs. casual statements, topic-scoped forget, superseded fact archival, conflict flagging).
-2. **Cognitive Intelligence Engine (`backend/src/nexa_ai/intelligence/orchestration.py`, routing, memory, verification, research)**
-   - Unified turn orchestration coordinating intent classification, structured/graph/semantic retrieval, deterministic reasoning, persistent memory proposals, controlled knowledge/math tool execution, real external web research (`public_web`, Tavily, Brave), response verification/qualification, and compact metadata provenance across both streaming SSE and non-streaming responses.
-3. **Frontend Experience (`frontend/src/app/`, `frontend/src/components/`)**
-   - Continuous midnight-navy `/login` and `/register` authentication views, unified `/chat` workspace with the geometric `N` mark, reactive `NexaMascot`, collapsible Knowledge Evidence and Tool Activity panels, Settings & Knowledge access via `/account`, `/knowledge`, `/rules`, and `/admin` health telemetry. Legacy `/agents` remains hidden from primary navigation for compatibility only.
+- **Product & Intelligence Acceptance:** **PASS** — Every post-final-edit automated check, real-browser Playwright suite (`13` mock/PG specs = `29/29`; `5` live Gemini/PG/Qdrant/Web Research specs = `5/5`), interactive 12-step Section 13 live `/chat` demonstration (`SECTION_13_DEMO_OK`), and independent delta verification (`PASS` after resolving all Critical/High/Medium findings) succeeded.
+- **Public Production Release:** **CONDITIONAL PASS** — Application code, schema migrations (`alembic` head `f2a3b4c5d6e7`), container hardening, Nginx TLS/HSTS, and encrypted PostgreSQL/Qdrant backup-and-restore scripts are verified; internet-facing deployment remains conditional on standard operator infrastructure steps (§12 and [`KNOWN-LIMITATIONS.md`](KNOWN-LIMITATIONS.md)).
 
 ---
 
-## 3. End-to-End Acceptance Journeys Verified
+## 2. Verified Product Identity & Engine Architecture
 
-All seven core product journeys plus the comprehensive 20-step production journey and Cognitive Scenarios A–G ran and passed in real Chromium browsers:
+NEXA-AI operates as **one unified intelligent assistant** centered on `/chat`, strictly avoiding multi-agent builders or chatbot marketplaces:
 
-| Suite / Journey | Verification Mode | Scope Verified | Post-Final-Edit Status |
+1. **Knowledge Intelligence Engine (`backend/src/nexa_ai/knowledge/`)**
+   - Stores normalized entities, relations, facts, epistemic states (`verified` vs. user-provided `unverified` vs. rule-`derived`), provenance evidence, and active/superseded/archived lifecycles in PostgreSQL (`alembic` head `f2a3b4c5d6e7`).
+   - Supports multi-format ingestion (`plain_text`, `markdown`, `json_bundle`, `csv_triples`, `pdf`, `docx`, `xlsx`) with ZIP-bomb streaming guards, XML DTD/XXE rejection, PDF encryption checks, prompt-injection quarantine, and PII/credential blocking (`extract_candidates_deterministic` / `should_preblock_source_ingestion`).
+   - Indexes document segments asynchronously into Qdrant (`gemini-embedding-001`, 768 dimensions) via `KnowledgeSemanticOutbox` + `SemanticIndexWorker`.
+   - Executes declarative `IF / THEN` AST rules (`validate_rule_ast`, forward/backward chaining via `KnowledgeInferenceService`) deterministically and independently of LLM providers; assistant turns run inference read-only (`persist_derived=False`, `is_admin=False` in `backend/src/nexa_ai/intelligence/grounding.py`).
+2. **Cognitive Intelligence Engine (`backend/src/nexa_ai/intelligence/`)**
+   - Coordinates intent routing (`routing.py`), autonomous conversational acquisition (`autonomous_turn.py`), persistent memory recall/approval (`memory/service.py`), controlled math/code/knowledge tools, external web research (`nexa_ai/research/`, SSRF IP-pinned `safety.py` + `service.py`), response verification/qualification (`reflection/verification.py`), and SSE/non-streaming orchestration (`orchestration.py`).
+3. **Clean Conversational Frontend (`frontend/src/`)**
+   - Continuous midnight-navy (`#0b0f19`) / light (`#f8fafc`) / system theme (`/login`, `/register`, `/chat`, `/knowledge`, `/rules`, `/account`, `/admin`) with the geometric `N` brand mark and reactive 10-state `NexaMascot`.
+   - Primary navigation exposes only `Chat`; Knowledge Management, Rules Studio, Account, and Admin live cleanly in the header profile menu.
+   - Main assistant bubbles hide technical clutter (raw confidence badges, token counts, execution latencies, internal logs) behind a default-collapsed **`ⓘ View reasoning`** disclosure (`frontend/src/components/chat/KnowledgeEvidencePanel.tsx`) containing structured sections (`A. Knowledge Used`, `B. Reasoning Process`, `C. Supporting Evidence`, `D. Unverified Information`, `E. Conflicts & Limitations`).
+
+---
+
+## 3. Acceptance Results by Capability Phase (Phases A–I)
+
+| Phase | Capability Area | Post-Edit Evidence | Status |
 |---|---|---|---|
-| `final-product-acceptance.spec.ts` | Isolated standalone Next.js + `MockInferenceProvider` + PostgreSQL | Unification checks, onboarding, conversational learning, rules reasoning, conflict handling, memory, tool drawer, mobile | **PASS** (1/1) |
-| `unified-acceptance-journey.spec.ts` | Isolated standalone Next.js + `MockInferenceProvider` + PostgreSQL | End-to-end Knowledge + Rules + Evidence workspace journey | **PASS** (1/1) |
-| `live-gemini-acceptance.spec.ts` | Live Next.js + FastAPI + PostgreSQL + Qdrant + Gemini | 20-step journey: registration, logout/login, KB acquisition, indexing, factual/semantic/graph retrieval, rule inference, conflict, insufficient knowledge, evidence, follow-up, archive cleanup | **PASS** (1/1) |
-| `live-conversational-learning-acceptance.spec.ts` | Live Next.js + FastAPI + PostgreSQL + Qdrant + Gemini | Scenarios A–E (Teach, Recall, Update, Reason, Forget), KB counter updates, duplicates, mobile layout | **PASS** (1/1) |
-| `live-natural-knowledge-building.spec.ts` | Live Next.js + FastAPI + PostgreSQL + Qdrant + Gemini | Multi-domain structured facts, relationships, dates, tables, rules, updates & contradictions | **PASS** (1/1) |
-| `live-cognitive-scenarios.spec.ts` | Live Next.js + FastAPI + PostgreSQL + Qdrant + Gemini (default `.env`) | Scenarios A–G cognitive routing, spreadsheet/file analysis, math/coding, comparison, planning | **PASS** (1/1) |
-| `live-real-web-research.spec.ts` | Live Next.js + FastAPI (`NEXA_RESEARCH_ENABLED=true`, `public_web`) | External Wikimedia/arXiv search, multi-source synthesis, citation display, SSRF block, hybrid KB+Web | **PASS** (1/1) |
-| Core UI Feature Suites (`11` specs total) | Isolated standalone Next.js + `MockInferenceProvider` + PostgreSQL | Auth, chat workspace, grounding metadata/UI, rules/KB UI, living robot mascot, foundation, legacy agent compat | **PASS** (27/27 across all 11 specs) |
+| **A–B** | **End-to-End Intelligence & Autonomous Acquisition** | Distinguishes casual remarks from explicit `Remember`/`Update`/`Forget`; archives superseded facts cleanly (`Change ... from 68% to 80%`); quarantines prompt injection; blocks PII/credentials; pre-blocks uncertain JSON/CSV bundles via `should_preblock_source_ingestion` (`autonomous_service.py`) while allowing clean markdown segment indexing. Verified in `test_autonomous_knowledge.py` (`9/9`), `autonomous-knowledge.spec.ts` (`2/2`), `live-conversational-learning-acceptance.spec.ts` (`1/1`), `live-natural-knowledge-building.spec.ts` (`1/1`). | **PASS** |
+| **C** | **Deterministic Rule Reasoning** | Forward inference evaluates `lt` / `gte` numeric comparisons deterministically across PostgreSQL facts (`68%` -> `ineligible`; `80%`/`82%`/`84%` -> `eligible`) without relying on LLM guesswork, including offline fallback headers (`"Inferred Conclusions (provisional, distinct from verified stored facts):"` in `orchestration.py`). Verified in `test_offline_deterministic_integration.py`, `test_live_postgres_attendance_inference.py`, and Section 13 Steps 2–12. | **PASS** |
+| **D** | **Conversational & Persistent Memory** | In-thread follow-up resolution (`84%` vs `75%` -> `9 percentage points above` without re-naming entity) plus cross-conversation approved memory recall surfaced under **A. Knowledge Used** (`data-testid="grounding-memory-used"` in `KnowledgeEvidencePanel.tsx`) and `/account`. Verified in `unified-acceptance-journey.spec.ts`, `test_memory_postgres.py`, and `grounding-metadata.test.ts`. | **PASS** |
+| **E** | **Controlled Tool Orchestration** | Read-only tools (`math.evaluate_expression`, `code.analyze_snippet`, `knowledge.*`) and approval-gated `memory.propose_save` execute cleanly and appear as friendly action labels (`Calculation`, `Analyzed Code Snippet`, `Searched Knowledge Entities`, `Ran Deterministic Reasoning`, `Searched Documents`) inside expanded `ⓘ View reasoning` panels. Verified in `live-cognitive-scenarios.spec.ts` Scenarios A–G and `unified-acceptance-journey.spec.ts`. | **PASS** |
+| **F** | **Grounding, Explainability & Clean Chat UX** | Default-collapsed `ⓘ View reasoning` control (`expanded = false`), epistemic separation (`verified` vs `unverified stored entry`/`entries` vs provisional rule conclusions), semantic degradation reporting, and conflict cards without silent overwrites. Verified in `knowledge-grounding.spec.ts` (`3/3`), `final-product-acceptance.spec.ts`, and visual screenshot inspection. | **PASS** |
+| **G** | **Product UI/UX & Responsiveness** | Dark `#0b0f19`, Light `#f8fafc`, System theme persistence via `nexa_theme` SSR cookie (zero `localStorage`/`sessionStorage`), 10-state `NexaMascot`, and desktop/tablet/`320px` mobile layouts verified across `theme-system.spec.ts`, `living-robot-mascot.spec.ts`, `message-interactions.spec.ts`, `chat-workspace.spec.ts` (`6/6`), `auth-experience.spec.ts` (`3/3`), `agents-workspace.spec.ts` (`5/5`), `knowledge-and-rules-ui.spec.ts` (`3/3`). | **PASS** |
+| **H** | **Reliability & Failure Handling** | Clean provider-unavailable mapping (`RemoteProtocolError` -> `EmbeddingUnavailableError` / `InferenceUnavailableError` without leaking secrets), bounded SSE cancellation recovery (`turn.error` retains user prompt), invalid format rejection (`composer-attachment-error`), SSRF IP-pinning blocks (`live-real-web-research.spec.ts`), and `qualify_turn_response()` warning preservation. | **PASS** |
+| **I** | **Final Security & Regression Review** | Two-user tenant isolation (`agents-workspace.spec.ts`, `knowledge-and-rules-ui.spec.ts`, `knowledge-grounding.spec.ts`, `test_security_integration.py`), cookie `HttpOnly` auth + CSRF double-submit, nonced CSP without `unsafe-eval`, SSRF protections, zero exposed secrets, and clean post-edit full regression + independent review delta `PASS`. | **PASS** |
 
 ---
 
-## 4. Live Integration Verification
+## 4. Section 13 Live Interactive `/chat` Demonstration (12 Steps)
 
-- **Gemini Inference & Embeddings (`backend/tests/integration/test_gemini_live_integration.py`):** **6/6 passed** after final edits inside the non-Qdrant-override integration run (`task-21276`), verifying real `generateContent`, SSE `streamGenerateContent`, `batchEmbedContents`, multi-turn history, error/timeout/cancellation handling, Qdrant indexing isolation/cleanup, and live E2E scenarios.
-- **PostgreSQL & Alembic (`alembic check` + `pytest tests/integration`):** `"No new upgrade operations detected"` (`f2a3b4c5d6e7` head), **83 passed, 1 skipped** (`test_knowledge_postgres.py:1587` skipped solely because `NEXA_QDRANT_URL` is unset in that run so Qdrant-unconfigured fail-closed security tests can run in the same pass).
-- **Qdrant Vector Integration (`NEXA_QDRANT_URL=http://127.0.0.1:6333`):** **3 passed, 0 failed** (`2/2` in `test_qdrant_live_integration.py` + `1/1` Qdrant roundtrip test in `test_knowledge_postgres.py`).
-- **Live Public Web Research (`test_research_live_integration.py`):** Isolated run exited `0` (**1/1 passed** in `5.36s`), executing live Wikipedia API search, arXiv query, and SSRF-validated fetch. *(Note: an earlier combined run when Wikimedia/arXiv throttled returned `"degraded"` in one run; isolated post-edit execution passed cleanly.)*
+Executed interactively in real Chromium against live **Next.js + FastAPI + PostgreSQL + Qdrant + Google Gemini** (`SECTION_13_DEMO_OK`, temporary synthetic user cleaned up afterward):
 
----
-
-## 5. UI/UX, Brand Consistency & Responsive Visual Inspection
-
-Desktop, tablet, mobile (`390x844`), and reduced-motion screenshots were captured and locally inspected across login, empty welcome screen, active chat, Settings (`/account`), Knowledge Base (`/knowledge`), cognitive outputs, conflict views, and web citations:
-
-- Verified continuous midnight-navy `/login` layout (`final_login.png`) without outer card clutter and consistent geometric `N` branding.
-- Verified clean unified `/chat` welcome screen (`final_chat_welcome.png`), `Adaptive routing across Knowledge, Rules & Tools` capability status, and uncluttered mobile composer placeholder (`"Ask Nexa-AI..."`) in `final_mobile_chat.png`.
-- Verified amber `"Verification Warning"` qualification badge rendering properly instead of a false green `"Verified · Self-Corrected"` pill when `qualify_turn_response()` leaves `corrected=False`.
-- Verified clickable external citations and KB+Web hybrid evidence (`research_scenario_a_topic.png`, `research_scenario_b_compare.png`, `research_scenario_f_ssrf.png`, `research_scenario_g_hybrid_kb_web.png`, `research_mobile_citations.png`), multi-domain conflict cards (`natural_kb_conflict.png`), and cognitive scenario screenshots (`cog_scenario_c_math.png`, `cog_scenario_d_code.png`, `cog_scenario_e_compare.png`, `cog_scenario_g_planning.png`).
-
----
-
-## 6. Security, Privacy & Tenant Isolation Review
-
-- **XSS, CSP & URI Safety:** Zero `dangerouslySetInnerHTML`, `innerHTML`, or unsafe Markdown URI schemes; per-request CSP nonces without `unsafe-eval`.
-- **SSRF & Document Safety:** IP-pinning blocks loopback/private metadata URLs in research fetches (`_fetch_validated_target`); ZIP-bomb decompression bounds, XML DTD/XXE rejection, and full-buffer PDF encryption scanning enforced.
-- **Secret Handling & Privacy Hygiene:** No secrets printed in logs, frontend code, or reports; pre-persistence PII/secret blocking across autonomous ingestion and memory services; Qdrant backup scripts (`backup_qdrant.sh`, `backup_qdrant.ps1`) hardened to pass only `NEXA_QDRANT_API_KEY` via container environment rather than `--env-file` or `=${KEY}` CLI arguments.
-- **Tenant & System Boundaries:** Owner scoping enforced across conversations, memories, autonomous proposals, KB entities/facts/rules, and tool executions; `system`-scoped records remain protected from user modification/archival.
-- **Transport Hardening:** Added `Strict-Transport-Security "max-age=31536000; includeSubDomains" always;` at the HTTPS `server` block in `infrastructure/nginx/nexa-ai.conf` so `/_next/static/*` assets inherit HSTS.
-
----
-
-## 7. Production Infrastructure, Docker & Nginx Hardening
-
-- **Compose Validation:**
-  - `docker compose -f docker-compose.prod.yml --env-file .env.production config -q` -> **PASS** (`COMPOSE_PROD_WITH_ENV_VALID`).
-  - `docker-compose.yml config -q` -> **PASS** (`COMPOSE_DEV_VALID`).
-  - `.env.example` intentionally fails `docker-compose.prod.yml` validation due to the mandatory non-empty `NEXA_QDRANT_API_KEY` guard.
-- **Local Production Images Confirmed Present:** `nexa-ai-backend:prod`, `nexa-ai-frontend:prod`, `nexa-ai-qdrant:prod`, `postgres:16-alpine`, `qdrant/qdrant:v1.13.4`.
-- **Network Isolation:** PostgreSQL and Qdrant sit on an internal Docker network in `docker-compose.prod.yml` with Qdrant API-key authentication enabled and no public REST/gRPC ports exposed.
-
----
-
-## 8. Backup, Restore & Disaster Recovery Verification
-
-Verified against disposable containers without altering live data (`nexa-postgres:5433` or `nexa-qdrant:6333`):
-
-- **PostgreSQL Encrypted Backup & Restore:** `PG_BACKUP_RESTORE_OK` (`counts=f2a3b4c5d6e7|2281|14|2|1842`, `enc_sha256=20a95cd1b873874ba59b6e74a6cf336a66ca23a5a85d1cf9fe4235a00e6fc009`) — read-only live `pg_dump` -> AES-256-CBC PBKDF2 600k encryption -> SHA-256 verification -> isolated Postgres 16 container restore matched counts cleanly. `restore_postgres.sh` also includes `--restart-backend`.
-- **Qdrant Encrypted Backup & Restore:** `QDRANT_BACKUP_RESTORE_OK` (`points=2`, `sha256=2b3bf38d094007d0`) — isolated authenticated Qdrant snapshot -> encrypt -> decrypt -> restore via `restore_qdrant.sh` / `restore_qdrant.ps1` with `^[A-Za-z0-9._-]+$` collection name validation and verified unauthenticated 401/403 rejection.
-
----
-
-## 9. Complete Post-Final-Edit Regression Matrix
-
-All checks below were executed **strictly after all final code, script, config, and test edits** (unlike earlier pre-remediation baseline runs):
-
-| Suite / Command | Scope | Result (Post-Final-Edit) |
+| Step | Action / User Prompt | Observed Live Result |
 |---|---|---|
-| Backend Lint & Types (`ruff check`, `mypy`) | All `backend/src/` (`124` source files) & `backend/tests/` | **PASS** (`0` errors) |
-| Backend Unit & API (`pytest backend/tests/unit backend/tests/api -q`) | Knowledge, rules, acquisition, routing, tools, verification, research redirect fix, memory, auth, security | **400 passed, 0 failed** |
-| Alembic Schema Check (`alembic -c alembic.ini check`) | Live PostgreSQL vs SQLAlchemy models | **PASS** (`No new upgrade operations detected`) |
-| PostgreSQL + Backend + Live Gemini Integration (`pytest tests/integration -q --ignore=tests/integration/test_qdrant_live_integration.py`) | DB, API contracts, auth, security, live Gemini (`6` tests), live research (`1` test) | **83 passed, 1 skipped** *(optional Qdrant test in `test_knowledge_postgres.py`)* |
-| Live Qdrant Integration (`NEXA_QDRANT_URL=http://127.0.0.1:6333`) | `test_qdrant_live_integration.py` (`2`) + `test_knowledge_postgres.py -k qdrant` (`1`) | **3 passed, 0 failed** |
-| Isolated Live Research Check (`test_research_live_integration.py`) | Live Wikimedia/arXiv + SSRF guard | **1 passed, 0 failed** |
-| Frontend Typecheck, Lint, Unit & Build (`tsc`, `eslint`, `npm run test:unit`, `next build`) | All TypeScript, ESLint, unit tests, `13/13` production Next.js routes | **PASS — 67 unit tests passed, 0 failed; 13/13 routes built** |
-| Non-Live Mock/PostgreSQL Playwright Suite (`11` specs) | All 11 UI/E2E specs via isolated standalone `server.js` + `MockInferenceProvider` | **27 passed, 0 failed** |
-| Live Chromium E2E Suites (`4` research/learning specs + `live-cognitive-scenarios.spec.ts`) | Real Next.js + FastAPI + PG + Qdrant + Gemini + `public_web` | **5 passed, 0 failed** (`4` + `1`) |
-| Production Compose & Isolated Backup/Restore Verification | `docker compose config -q`, PG & Qdrant encrypted dump/snapshot & isolated restore | **PASS** (`PG_BACKUP_RESTORE_OK`, `QDRANT_BACKUP_RESTORE_OK`) |
+| **1** | `Remember that Kaelen has 68% attendance.` | Saved `kaelen --[attendance]--> 68` as user-provided `unverified` fact. |
+| **2** | `Remember rule: If attendance is below 75%, the student is ineligible for the examination.` | Registered executable AST rule `Attendance Examination Ineligible` (`attendance < 75`). |
+| **3** | `Is Kaelen eligible for the examination?` | Retrieved `68%` unverified record + executed `attendance-ineligible@v1` -> **Ineligible**, explicitly noting unverified status. |
+| **4** | Expand `ⓘ View reasoning` panel (`sec13_demo_step4_ineligible.png`) | Displayed `"Retrieved 2 unverified stored entries — detailed under Unverified Information below."`, `"2 relevant document excerpts matched"`, reasoning steps, and `attendance-ineligible@v1`. |
+| **5** | `Update Kaelen's attendance to 82%.` | Archived superseded `68%` fact and persisted `kaelen --[attendance]--> 82`. |
+| **6–7** | Add rule `If attendance is 75% or above, the student is eligible` and re-ask eligibility | Evaluated updated attendance `82%` >= `75%` -> derived **Eligible**. |
+| **8** | `Remember that Kaelen has 60% attendance.` | Conflict detected (`Conflict Detected`) without silently overwriting `82%`. |
+| **9** | `What is Kaelen's attendance?` | Disclosed active `82%` unverified record alongside disputed `60%` conflict. |
+| **10** | Reject pending conflict & update `Update Kaelen's attendance to 84%.` | Resolved conflict safely and updated active attendance to `84%`. |
+| **11–12** | `How does that compare to the minimum requirement?` (`sec13_demo_step12_updated.png`) | Resolved context (`84%` vs `75%` minimum -> **9 percentage points above**, **eligible**), with clean expandable reasoning panel. |
 
-*(Note: Combined backend integration totals `86 passed, 0 failed` when executing the Qdrant-unconfigured pass (`83 passed, 1 skipped`) together with the `NEXA_QDRANT_URL`-enabled Qdrant pass (`2 + 1 = 3 passed`). Pre-edit baselines from earlier milestones are superseded by the post-final-edit results above.)*
-
----
-
-## 10. Remediations Completed During Acceptance & Independent Reviews
-
-Issues identified by the Product Architecture & Ops Audit and Independent Acceptance Reviewer were resolved and regression-verified before sign-off:
-
-1. **Accurate Qualification Badge (`backend/src/nexa_ai/intelligence/orchestration.py`):** Stopped calling `verify_turn_response(..., corrected=True)` after `qualify_turn_response()` in offline, non-streaming, and streaming paths so unrepaired qualified answers preserve `status="warnings"`, `passed=False`, `corrected=False` and surface the amber `"Verification Warning"` pill (`test_orchestrator_unrepaired_qualified_draft_keeps_warnings_status`).
-2. **Metadata Eviction Order (`backend/src/nexa_ai/intelligence/orchestration.py`):** Moved `"verification"` eviction to the end of `_build_assistant_metadata()` budget trimming so verification status is preserved (`test_metadata_budget_eviction_preserves_verification_badge`).
-3. **Empty HTTP 200 Redirect Fix (`backend/src/nexa_ai/research/service.py`):** Replaced implicit empty-body detection in `_fetch_validated_target()` with an explicit `redirected` flag so empty `200 OK` responses without `Content-Type` do not exhaust redirects (`test_research_intelligence.py`).
-4. **Nginx Static HSTS (`infrastructure/nginx/nexa-ai.conf`):** Added server-level `Strict-Transport-Security` header covering static `/_next/static/*` locations.
-5. **Qdrant Backup Secret & Restore Parity (`infrastructure/scripts/backup_qdrant.*`, `restore_qdrant.*`, `restore_postgres.sh`):** Added Qdrant restore scripts with collection-name validation, scoped backup container env to `NEXA_QDRANT_API_KEY`, added `--restart-backend` to `restore_postgres.sh`, and documented research provider keys in `.env.production.example`.
-6. **Rules Workspace Refresh (`frontend/src/components/knowledge/RulesWorkspace.tsx`):** Normalized entity/relation UUID lookups to lowercase and refreshed `loadSourcesForSelect()` after rule creation/forward reasoning.
-7. **Honest Status Copy (`MessageComposer.tsx`, `/admin/page.tsx`, `/account/page.tsx`) & Test Stability (`knowledge-and-rules-ui.spec.ts`, `live-conversational-learning-acceptance.spec.ts`):** Aligned UI capability copy with verified behavior and tightened flaky E2E selectors/assertions without weakening coverage.
+Inspected live artifacts:
+- Desktop Step 4 expanded reasoning & `#0b0f19` canvas: `sec13_demo_step4_ineligible.png`
+- Desktop Step 12 updated contextual comparison: `sec13_demo_step12_updated.png`
 
 ---
 
-## 11. Release Conditions (Why Verdict Is CONDITIONAL PASS)
+## 5. Complete Post-Final-Edit Test & Build Verification
 
-Production public deployment requires satisfying the following documented operational conditions (also tracked in [`RELEASE-READINESS-CHECKLIST.md`](RELEASE-READINESS-CHECKLIST.md) and [`KNOWN-LIMITATIONS.md`](KNOWN-LIMITATIONS.md)):
+All checks below ran **strictly after all final code, configuration, and test edits**:
 
-1. **Single-Worker Deployment (`WEB_CONCURRENCY=1`):** Rate limiting, single-flight turn guards, and the semantic outbox worker rely on process-local state; multi-worker scaling requires external shared state (e.g., Redis), which is intentionally outside current single-node scope.
-2. **External TLS Certificates & Hostname Configuration:** Operators must supply valid TLS certificates (`fullchain.pem`, `privkey.pem`) and replace placeholder domain directives in `infrastructure/nginx/nexa-ai.conf` before public HTTPS traffic.
-3. **Optional Commercial Search Provider Key (`NEXA_RESEARCH_SEARCH_API_KEY`):** Production deployments requiring broader commercial web search should set `NEXA_RESEARCH_SEARCH_PROVIDER` (`tavily` or `brave`) plus `NEXA_RESEARCH_SEARCH_API_KEY`; keyless `public_web` (Wikimedia/arXiv) remains subject to upstream public rate limits.
-4. **Off-Host Encrypted Backup Scheduling:** Operators must schedule `infrastructure/scripts/backup_postgres.*` and `backup_qdrant.*` externally and transfer encrypted `.enc` + `.sha256` bundles off-host.
-5. **Admin Operational Scope:** `/admin` provides system health and readiness telemetry rather than a full user-administration console (existing backend/DB/CLI mechanisms manage user roles).
+| Suite / Command | Scope | Post-Final-Edit Result | Notes |
+|---|---|---|---|
+| **Backend Lint & Typecheck** (`ruff check src tests`; `mypy src`) | `backend/src` (`124` source files) & `backend/tests` | **PASS (`0` errors)** | Run cleanly uncontended (`task-24019`). |
+| **Backend Unit & API** (`pytest tests/unit tests/api -q`) | Knowledge, acquisition, `should_preblock_source_ingestion`, rules, routing, orchestration, memory, auth, security, API contracts | **405 passed, 0 failed** (`6m 04s`) | Prior contended run (`task-23999`) during parallel 7-worker `next build` timed out on 2 subprocess-spawn tests; uncontended re-run (`task-24019`) passed `405/405`. |
+| **Alembic Migration Consistency** (`alembic -c alembic.ini check`) | Live PostgreSQL (`nexa_ai`) vs SQLAlchemy models | **PASS** (`f2a3b4c5d6e7` head, `"No new upgrade operations detected"`) | Verified in `task-24053`. |
+| **Backend PostgreSQL Integration** (`pytest tests/integration --ignore=...gemini... --ignore=...research... -q`) | PG ORM, migrations, repository/UoW, knowledge PG, offline inference, memory, auth, security, unified acceptance, cognitive M4 | **79 passed, 1 skipped** *(see Qdrant note)* | `test_knowledge_postgres.py:1587` skipped cleanly when `NEXA_QDRANT_URL` is unset (`task-24023`). One transient failure on `test_qdrant_live_collection_indexing_isolation_and_deletion` occurred solely because an already-running local NEXA-AI backend on `127.0.0.1:8000` polled `knowledge_semantic_outbox` during insertion; standalone Qdrant re-runs below passed. |
+| **Live Qdrant Integration** (`NEXA_QDRANT_URL=http://127.0.0.1:6333`) | `test_qdrant_live_integration.py` + `test_knowledge_postgres.py -k qdrant` + Gemini Qdrant test | **2 passed, 0 failed** (`task-24036`) + **2 passed** (`20` deselected, `task-24053`) | Verified live collection creation, dimension guard, worker drain, user isolation, and cleanup. |
+| **Live Gemini Integration** (`test_gemini_live_integration.py` w/ Qdrant) | Live `generateContent`, SSE `streamGenerateContent`, `batchEmbedContents`, cancellation & error mapping | **6 passed, 0 failed** (`1m 55s`, `task-24069`) | An earlier run (`task-24061`) hit 3 upstream `RemoteProtocolError` resets from `generativelanguage.googleapis.com` (`3 passed, 3 failed`), confirming clean `EmbeddingUnavailableError`/`InferenceUnavailableError` handling; immediate re-run (`task-24069`) passed `6/6`. |
+| **Live Web Research Integration** (`test_research_live_integration.py`) | Live Wikimedia/arXiv retrieval + SSRF guards | **1 passed, 0 failed** (`30.12s`, `task-24054`) | Clean real external HTTP search + citation test. |
+| **Frontend Checks & Production Build** (`tsc --noEmit`; `eslint .`; `npm run test:unit`; `next build`) | TypeScript, ESLint, 16 unit suites, Next.js 16.5.1 Turbopack build | **PASS — 77 unit tests passed, 0 failed; 13/13 routes built** | Verified in `task-23996`. |
+| **Non-Live Playwright E2E Suite** (`13` specs across `frontend/tests/e2e/`) | Isolated Next.js (`127.0.0.1:3010`) + FastAPI `MockInferenceProvider` (`127.0.0.1:8010`) + live PostgreSQL | **29 passed, 0 failed** (`3.6m`, `task-24113`) | Earlier batch (`task-24074`) had `28 passed, 1 failed` from a transient 11.7s SSE drop on `autonomous-knowledge.spec.ts`; standalone re-run passed `2/2` (`task-24107`) and full 13-spec re-run passed `29/29` (`task-24113`), cleaning up all `29` synthetic users. |
+| **Live Gemini/Qdrant/Research Playwright E2E Specs** (`5` live specs) | Real Next.js + FastAPI + PG + Qdrant + Gemini (`PLAYWRIGHT_LIVE_GEMINI=1`) | **5 passed, 0 failed** (`task-24117`, `task-24126`, `task-24130`) | `live-gemini-acceptance.spec.ts` (`1/1`), `live-natural-knowledge-building.spec.ts` (`1/1`), `live-real-web-research.spec.ts` (`1/1`), `live-conversational-learning-acceptance.spec.ts` (`1/1`), `live-cognitive-scenarios.spec.ts` (`1/1`). |
+| **Section 13 12-Step `/chat` Live Demo** | Real Chromium end-to-end attendance + rule + conflict + context session | **12/12 steps PASS** (`SECTION_13_DEMO_OK`, `task-24126`) | Synthetic user cleaned up cleanly; `outbox_counts` left with `0` pending/processing/dead-letter jobs. |
+
+*Note on Prior-Milestone Infrastructure Drills (unchanged infrastructure/scripts since validation in §7–§8 of the earlier acceptance milestone):* `docker compose -f docker-compose.prod.yml --env-file .env.production config -q` (`COMPOSE_PROD_WITH_ENV_VALID`), `PG_BACKUP_RESTORE_OK` encrypted Postgres backup/restore drill, and `QDRANT_BACKUP_RESTORE_OK` encrypted Qdrant snapshot backup/restore drill were completed in the prior release-readiness pass and were not re-executed because no Docker/Nginx/backup scripts were altered during this final acceptance pass.
 
 ---
 
-## 12. Companion Release Deliverables
+## 6. Remediations Applied During This Acceptance Pass
 
-- [`RELEASE-READINESS-CHECKLIST.md`](RELEASE-READINESS-CHECKLIST.md) — Pre-deployment & demo verification sign-off checklist.
-- [`FINAL-DEMO-GUIDE.md`](FINAL-DEMO-GUIDE.md) — Verified environment startup and Scenarios A–J live demonstration runbook.
-- [`KNOWN-LIMITATIONS.md`](KNOWN-LIMITATIONS.md) — Explicit architectural boundaries, non-blocking low items, and operational prerequisites.
+1. **Unstructured Document Qdrant Indexing Gate (`backend/src/nexa_ai/knowledge/autonomous_service.py`):**
+   - Extracted `should_preblock_source_ingestion(bundle, *, input_mode, storage_format)` so clean `markdown`/`plain_text` document uploads with advisory `llm_ambiguity_flag` notes still index raw document segments into PostgreSQL/Qdrant while holding candidate facts/rules for confirmation; structured `json_bundle`/`csv_triples` uploads, non-upload inputs, deterministic ambiguities, and sensitive blocks (`sensitive_data_blocked`) always pre-block safely before persistence. Covered by `test_should_preblock_source_ingestion_blocks_structured_bundles_and_sensitive_data` in `backend/tests/unit/test_autonomous_knowledge.py`.
+2. **Offline Fallback Heading Consistency (`backend/src/nexa_ai/intelligence/orchestration.py`):**
+   - Aligned `_synthesize_offline_response` provisional rule heading to `"Inferred Conclusions (provisional, distinct from verified stored facts):"`, restoring compatibility with natural-language explainability and `test_offline_deterministic_integration.py`.
+3. **Evidence Panel Pluralization & Persistent Memory Visibility (`frontend/src/components/chat/KnowledgeEvidencePanel.tsx`):**
+   - Fixed `"unverified stored entry"` / `"unverified stored entries"` pluralization via `pluralize(...)` and surfaced `extractMemoryUsage(message)` under **A. Knowledge Used** (`data-testid="grounding-memory-used"`), restoring explicit cross-conversation memory visibility inside `ⓘ View reasoning`.
+4. **E2E Alignment Without Weakening Behavior (`frontend/tests/e2e/`):**
+   - Updated `theme-system.spec.ts` (`#0b0f19` `rgb(11, 15, 25)`), `unified-acceptance-journey.spec.ts` (expanded `knowledge-grounding-toggle` to assert `grounding-memory-used` and tool execution inside the reasoning panel), `live-cognitive-scenarios.spec.ts`, `live-gemini-acceptance.spec.ts`, and `live-conversational-learning-acceptance.spec.ts` (added `stored|tracked|recorded` alongside `not.toContainText(/\b68\b|\b80\b/)` to match real Gemini's wording `"not stored or tracked"`).
 
 ---
 
-## 13. Final Sign-Off Statement
+## 7. Independent Read-Only Review & Delta Verification
 
-Based strictly on post-final-edit automated tests (`400` backend unit/API, `86` combined backend/PG/Qdrant/live-Gemini integration, `1` isolated live research, `67` frontend unit, `13/13` production Next.js routes, `32` Playwright E2E specs passed with `0` failures), inspected browser screenshots, Docker Compose validation, and isolated encrypted backup/restore drills, **NEXA-AI is accepted with a verdict of CONDITIONAL PASS for production release and PASS (Ready) for final college demonstration.**
+- **Reviewer Role:** `Final Product Acceptance Reviewer` (isolated read-only `research` subagent, `3e7b8275-966a-4305-be1a-f4a2bae7e88e`).
+- **Initial Review Verdict:** `CONDITIONAL PASS` — **0 Critical**, **0 High**, **2 Medium**, **2 Low**:
+  - *Resolved Medium 1:* `json_bundle` / `csv_triples` uploads bypassing `pre_blocking_ambiguities` on advisory `llm_ambiguity_flag` -> resolved via `should_preblock_source_ingestion` + regression unit test.
+  - *Resolved Medium 2:* Unused `extractMemoryUsage` and weakened memory assertion in `unified-acceptance-journey.spec.ts` -> resolved by rendering `grounding-memory-used` in `KnowledgeEvidencePanel.tsx` and verifying it in E2E.
+- **Delta Verification Verdict:** **`PASS`** — Both Medium findings confirmed **RESOLVED**, zero new Critical/High/Medium findings introduced. Two non-blocking **Low** observations remain documented:
+  1. `KnowledgeEvidencePanel.tsx` uses headings `A. Knowledge Used`, `B. Reasoning Process`, `C. Supporting Evidence`, `D. Unverified Information`, `E. Conflicts & Limitations` (which contain tool actions, sources, and consistency checks internally under `B` and `C` rather than separate top-level headers).
+  2. `_synthesize_offline_response` (`orchestration.py:1939-1949`) uses `elif` for `unverified_facts` when verified facts coexist, omits literal values for count-only verified facts, and emits streaming offline qualification suffixes as a second chunk before persistence.
+
+---
+
+## 8. Remaining Operational Conditions (For Public Production Deployment)
+
+Production release remains **CONDITIONAL PASS** due strictly to pre-existing single-node operational boundaries (no code blockers remain):
+
+1. **Single-Worker Process (`WEB_CONCURRENCY=1`):** Rate limiting, single-flight turn guards, and the background `SemanticIndexWorker` use single-node runtime coordination (horizontal multi-worker scaling requires external shared state such as Redis).
+2. **External TLS Certificates & Hostnames:** Operators must supply real TLS certificates (`fullchain.pem`, `privkey.pem`) and target domains in `infrastructure/nginx/nexa-ai.conf`.
+3. **Optional Commercial Web Search Key (`NEXA_RESEARCH_SEARCH_API_KEY`):** Deployments requiring higher commercial search throughput than keyless `public_web` (Wikimedia/arXiv) should configure `tavily` or `brave`.
+4. **Off-Host Encrypted Backup Scheduling:** Operators must schedule `infrastructure/scripts/backup_postgres.*` and `backup_qdrant.*` externally and transfer encrypted `.enc` + `.sha256` artifacts off-host.
+5. **External LLM/Search Upstream Variance:** Real Gemini API calls (`generativelanguage.googleapis.com`) and public Wikimedia/arXiv endpoints remain subject to upstream network resets and rate limits, handled gracefully via NEXA-AI's offline deterministic fallback and explicit unavailable/degraded states.
+
+---
+
+## 9. Companion Deliverables & Final Database Cleanliness
+
+- [`CONVERSATIONAL-UI-REFINEMENT-REPORT.md`](docs/reports/CONVERSATIONAL-UI-REFINEMENT-REPORT.md)
+- [`RELEASE-READINESS-CHECKLIST.md`](RELEASE-READINESS-CHECKLIST.md)
+- [`FINAL-DEMO-GUIDE.md`](FINAL-DEMO-GUIDE.md)
+- [`KNOWN-LIMITATIONS.md`](KNOWN-LIMITATIONS.md)
+
+**Database Hygiene:** All Playwright synthetic users from acceptance & Section 13 runs were cleaned up; live user accounts, knowledge bases, and Qdrant collections (`nexa_segments_gemini_embedding_001_768d`) were preserved untouched (`knowledge_semantic_outbox`: `22` completed, `0` pending, `0` processing, `0` dead_letter).

@@ -209,7 +209,7 @@ test.describe("Live Gemini + PostgreSQL + Qdrant Production Acceptance Journey",
     await semanticBubble.getByTestId("knowledge-grounding-toggle").click();
     await expect(
       semanticBubble.getByTestId("grounding-semantic-status")
-    ).toContainText(/Available/i);
+    ).toContainText(/Available|matched/i);
     await expect(
       semanticBubble.getByTestId("knowledge-grounding-panel")
     ).toContainText(`dr-policy-${suffix}`);

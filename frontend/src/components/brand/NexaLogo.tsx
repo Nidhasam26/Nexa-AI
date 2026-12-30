@@ -37,11 +37,11 @@ export function NexaLogo({
       <NexaMark framed={framedMark} className={iconSize} />
       {showWordmark && (
         <div className="flex items-center gap-2">
-          <span className={`${wordSize} font-bold tracking-tight text-white`}>
-            NEXA<span className="text-cyan-300">-AI</span>
+          <span className={`${wordSize} font-bold tracking-tight text-[var(--nexa-text-heading)]`}>
+            NEXA<span className="text-sky-600 dark:text-cyan-300">-AI</span>
           </span>
           {showTag && (
-            <span className="rounded-full border border-cyan-400/25 bg-cyan-400/10 px-2 py-0.5 font-mono text-[10px] font-medium uppercase tracking-[0.14em] text-cyan-200">
+            <span className="rounded-full border border-sky-500/25 bg-sky-500/10 px-2 py-0.5 font-mono text-[10px] font-medium uppercase tracking-[0.14em] text-sky-700 dark:border-cyan-400/25 dark:bg-cyan-400/10 dark:text-cyan-200">
               Assistant
             </span>
           )}

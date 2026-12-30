@@ -8,21 +8,21 @@
 
 ## 1. Files Reviewed
 
-- [`README.md`](README.md) (previous project README)
-- [`FINAL-PRODUCT-ACCEPTANCE-REPORT.md`](FINAL-PRODUCT-ACCEPTANCE-REPORT.md)
-- [`RELEASE-READINESS-CHECKLIST.md`](RELEASE-READINESS-CHECKLIST.md)
-- [`FINAL-DEMO-GUIDE.md`](FINAL-DEMO-GUIDE.md)
-- [`KNOWN-LIMITATIONS.md`](KNOWN-LIMITATIONS.md)
-- Setup & configuration baselines verified read-only: [`.env.example`](.env.example), [`docker-compose.yml`](docker-compose.yml), [`backend/pyproject.toml`](backend/pyproject.toml), [`frontend/package.json`](frontend/package.json), [`frontend/next.config.ts`](frontend/next.config.ts), [`backend/alembic/versions/`](backend/alembic/versions), and verified live E2E specs in [`frontend/tests/e2e/`](frontend/tests/e2e).
+- [`README.md`](../../README.md) (previous project README)
+- [`FINAL-PRODUCT-ACCEPTANCE-REPORT.md`](../../FINAL-PRODUCT-ACCEPTANCE-REPORT.md)
+- [`RELEASE-READINESS-CHECKLIST.md`](../../RELEASE-READINESS-CHECKLIST.md)
+- [`FINAL-DEMO-GUIDE.md`](../../FINAL-DEMO-GUIDE.md)
+- [`KNOWN-LIMITATIONS.md`](../../KNOWN-LIMITATIONS.md)
+- Setup & configuration baselines verified read-only: [`.env.example`](../../.env.example), [`docker-compose.yml`](../../docker-compose.yml), [`backend/pyproject.toml`](../../backend/pyproject.toml), [`frontend/package.json`](../../frontend/package.json), [`frontend/next.config.ts`](../../frontend/next.config.ts), [`backend/alembic/versions/`](../../backend/alembic/versions), and verified live E2E specs in [`frontend/tests/e2e/`](../../frontend/tests/e2e).
 
 ---
 
 ## 2. Files Changed or Created
 
-1. **Updated [`README.md`](README.md):** Rewritten into a complete, accessible, repository-accurate 21-section public & academic submission README under the identity **NEXA-AI — Beyond Artificial Conversation**.
-2. **Updated [`FINAL-DEMO-GUIDE.md`](FINAL-DEMO-GUIDE.md):** Restructured the demonstration flow into explicit verified **Scenarios A–J**, adding expected outcomes and *"What This Proves"* evaluation notes for faculty and reviewers.
-3. **Updated [`RELEASE-READINESS-CHECKLIST.md`](RELEASE-READINESS-CHECKLIST.md):** Corrected frontend unit-test runner attribution from `"Vitest"` to `"Node test runner (node --test)"` matching [`frontend/package.json`](frontend/package.json).
-4. **Updated [`FINAL-PRODUCT-ACCEPTANCE-REPORT.md`](FINAL-PRODUCT-ACCEPTANCE-REPORT.md):** Aligned §12 companion reference wording (`"Scenarios A–J live demonstration runbook"`).
+1. **Updated [`README.md`](../../README.md):** Rewritten into a complete, accessible, repository-accurate 21-section public & academic submission README under the identity **NEXA-AI — Beyond Artificial Conversation**.
+2. **Updated [`FINAL-DEMO-GUIDE.md`](../../FINAL-DEMO-GUIDE.md):** Restructured the demonstration flow into explicit verified **Scenarios A–J**, adding expected outcomes and *"What This Proves"* evaluation notes for faculty and reviewers.
+3. **Updated [`RELEASE-READINESS-CHECKLIST.md`](../../RELEASE-READINESS-CHECKLIST.md):** Corrected frontend unit-test runner attribution from `"Vitest"` to `"Node test runner (node --test)"` matching [`frontend/package.json`](../../frontend/package.json).
+4. **Updated [`FINAL-PRODUCT-ACCEPTANCE-REPORT.md`](../../FINAL-PRODUCT-ACCEPTANCE-REPORT.md):** Aligned §12 companion reference wording (`"Scenarios A–J live demonstration runbook"`).
 5. **Created [`FINAL-DOCUMENTATION-AND-SUBMISSION-REPORT.md`](FINAL-DOCUMENTATION-AND-SUBMISSION-REPORT.md):** This summary of documentation review, edits, cross-document consistency, verification checks, and submission readiness.
 
 ---
@@ -36,8 +36,8 @@
 - **Upgraded `FINAL-DEMO-GUIDE.md` into Scenarios A–J:**
   - Mapped every required demonstration theme cleanly (`A` unified intro, `B` ordinary chat/casual restraint, `C` explicit teach, `D` new-conversation recall, `E` fact update & superseding archival, `F` deterministic `IF/THEN` rule reasoning, `G` evidence/provenance/conflict/warning badges, `H` document & CSV acquisition, `I` live web research with Wikimedia/arXiv citations + SSRF guard, and `J` math/code tools + consent-based memory) using verified prompts.
 - **Cross-Report Alignment:**
-  - Corrected frontend test runner naming in [`RELEASE-READINESS-CHECKLIST.md`](RELEASE-READINESS-CHECKLIST.md) (`node --test`).
-  - Synchronized demonstration wording in [`FINAL-PRODUCT-ACCEPTANCE-REPORT.md`](FINAL-PRODUCT-ACCEPTANCE-REPORT.md).
+  - Corrected frontend test runner naming in [`RELEASE-READINESS-CHECKLIST.md`](../../RELEASE-READINESS-CHECKLIST.md) (`node --test`).
+  - Synchronized demonstration wording in [`FINAL-PRODUCT-ACCEPTANCE-REPORT.md`](../../FINAL-PRODUCT-ACCEPTANCE-REPORT.md).
 
 ---
 
@@ -54,7 +54,7 @@ Cross-checking `README.md`, `FINAL-PRODUCT-ACCEPTANCE-REPORT.md`, `RELEASE-READI
 
 ## 5. Verification Results
 
-- **Markdown Link & File Existence Verification (`python` verification script):** `PUBLIC_DOC_AUDIT_OK` — verified all repository-relative links across [`README.md`](README.md), [`FINAL-PRODUCT-ACCEPTANCE-REPORT.md`](FINAL-PRODUCT-ACCEPTANCE-REPORT.md), [`RELEASE-READINESS-CHECKLIST.md`](RELEASE-READINESS-CHECKLIST.md), [`FINAL-DEMO-GUIDE.md`](FINAL-DEMO-GUIDE.md), [`KNOWN-LIMITATIONS.md`](KNOWN-LIMITATIONS.md), and [`FINAL-DOCUMENTATION-AND-SUBMISSION-REPORT.md`](FINAL-DOCUMENTATION-AND-SUBMISSION-REPORT.md) resolve cleanly to existing targets (`backend/alembic.ini` present; root `LICENSE` absent as documented).
+- **Markdown Link & File Existence Verification (`python` verification script):** `PUBLIC_DOC_AUDIT_OK` — verified all repository-relative links across [`README.md`](../../README.md), [`FINAL-PRODUCT-ACCEPTANCE-REPORT.md`](../../FINAL-PRODUCT-ACCEPTANCE-REPORT.md), [`RELEASE-READINESS-CHECKLIST.md`](../../RELEASE-READINESS-CHECKLIST.md), [`FINAL-DEMO-GUIDE.md`](../../FINAL-DEMO-GUIDE.md), [`KNOWN-LIMITATIONS.md`](../../KNOWN-LIMITATIONS.md), and [`FINAL-DOCUMENTATION-AND-SUBMISSION-REPORT.md`](FINAL-DOCUMENTATION-AND-SUBMISSION-REPORT.md) resolve cleanly to existing targets (`backend/alembic.ini` present; root `LICENSE` absent as documented).
 - **Secret Hygiene Scan:** Zero API keys (`AIza...`), private key blocks, or `.env`/`.env.production` secrets present in any documentation file.
 - **Scope Compliance:** Zero edits made to backend/frontend application source code, database migrations, Docker/deployment configs, tests, dependencies, or Git state.
 
@@ -64,7 +64,7 @@ Cross-checking `README.md`, `FINAL-PRODUCT-ACCEPTANCE-REPORT.md`, `RELEASE-READI
 
 1. **Git Publishing Milestone (When Authorized Separately):** Review working-tree changes, stage intended files, verify `.env`/`.env.production`/caches remain excluded, and commit/push to GitHub (`https://github.com/Nidhasam26/Nexa-AI`). No Git operations were run in this documentation pass.
 2. **Optional Licensing Decision:** Decide whether to keep proprietary/all-rights-reserved status or explicitly authorize adding an open-source `LICENSE` file before final public archival.
-3. **If Deploying Beyond Local College Demo:** Apply the five production operator conditions detailed in [`KNOWN-LIMITATIONS.md`](KNOWN-LIMITATIONS.md) (`WEB_CONCURRENCY=1`, TLS certificates, optional commercial search API key, off-host backup cron).
+3. **If Deploying Beyond Local College Demo:** Apply the five production operator conditions detailed in [`KNOWN-LIMITATIONS.md`](../../KNOWN-LIMITATIONS.md) (`WEB_CONCURRENCY=1`, TLS certificates, optional commercial search API key, off-host backup cron).
 
 ---
 

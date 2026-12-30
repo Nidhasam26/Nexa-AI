@@ -120,9 +120,9 @@ test.describe("Live Real Web Research & Source-Grounded Intelligence", () => {
       "Compare NovaArchive retention period in our knowledge base with external sources on retrieval-augmented generation.",
       5
     );
-    await expect(hybridBubble.getByTestId("knowledge-grounding-status")).toContainText(
-      /Knowledge grounded/i
-    );
+    await expect(
+      hybridBubble.getByTestId("knowledge-grounding-toggle")
+    ).toContainText(/View reasoning/i);
     await expect(hybridBubble.getByTestId("message-research-citations")).toBeVisible();
     await expect(hybridBubble).toContainText(/90\s*days|NovaArchive/i);
     await page.screenshot({

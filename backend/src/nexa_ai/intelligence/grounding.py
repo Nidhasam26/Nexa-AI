@@ -84,6 +84,11 @@ _GROUNDING_INSTRUCTIONS: Final[str] = (
     "  2. inferred_conclusion: Conclusions derived deterministically by AST rules from premises.\n"
     "  3. general_llm_context: Broader domain explanation when KB lacks proof (mark clearly).\n"
     "- Never present a rule-derived conclusion or unverified/semantic excerpt as a verified fact.\n"
+    "- Write naturally for human readers: translate epistemic status into everyday language "
+    "(explain stored facts vs. provisional conclusions or unverified records clearly) and NEVER "
+    "expose raw internal classification labels like 'partially_supported', 'functional_conflict', "
+    "'rule_derived', 'conflict_detected', 'insufficient_knowledge', 'stored_fact', or "
+    "'inferred_conclusion'.\n"
     "- Cite exact numbers/values from retrieved verified facts, derived conclusions, "
     "or excerpts.\n"
     "- Do not invent evidence, sources, facts, or rules that are not present below.\n"
@@ -1446,7 +1451,7 @@ class KnowledgeGroundingService:
         elif not has_evidence:
             epistemic_status = "insufficient_knowledge"
         elif (
-            (selected_verified or selected_derived)
+            selected_verified
             and not selected_unverified
             and not is_incomplete
         ):

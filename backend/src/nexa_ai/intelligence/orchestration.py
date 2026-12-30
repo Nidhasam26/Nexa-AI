@@ -1913,33 +1913,40 @@ class TurnOrchestrator:
                 )
 
         if grounding_result is not None and grounding_result.enabled:
+            status_headers = {
+                "verified": "Based on verified knowledge records:",
+                "conflict_detected": "Conflicting knowledge records require attention:",
+                "partially_supported": (
+                    "Based on available unverified or partial knowledge "
+                    "(conclusions should be treated as provisional):"
+                ),
+                "insufficient_knowledge": "Available knowledge base context:",
+            }
             sections.append(
-                "Deterministic Knowledge Report "
-                f"(epistemic_status={grounding_result.epistemic_status}):"
+                status_headers.get(
+                    grounding_result.epistemic_status,
+                    "Available knowledge base context:",
+                )
             )
             if grounding_result.conflicts:
                 conflict_lines = [
-                    f"- Conflict detected: {line}"
+                    f"- Conflicting record: {line}"
                     for line in (
                         grounding_result.conflict_summaries
                         or ("unresolved knowledge conflict present",)
                     )
                 ]
-                sections.append("Unresolved Conflicts:\n" + "\n".join(conflict_lines))
+                sections.append("Conflicting information:\n" + "\n".join(conflict_lines))
 
             if grounding_result.verified_facts:
                 sections.append(
-                    f"Stored Facts ({len(grounding_result.verified_facts)} verified): "
-                    + (
-                        f"verified fact IDs: {', '.join(grounding_result.fact_ids[:5])}"
-                        if grounding_result.fact_ids
-                        else "matching verified knowledge records found."
-                    )
+                    f"Stored records ({len(grounding_result.verified_facts)} verified): "
+                    "matching verified knowledge records found."
                 )
             elif grounding_result.unverified_facts:
                 sections.append(
-                    f"Stored Facts ({len(grounding_result.unverified_facts)} unverified/disputed — "
-                    "not yet verified)."
+                    f"Stored records ({len(grounding_result.unverified_facts)} unverified): "
+                    "these entries have not yet been independently verified."
                 )
 
             if grounding_result.derived_facts:
@@ -1949,19 +1956,19 @@ class TurnOrchestrator:
                         grounding_result.derived_summaries
                         or tuple(
                             f"{df.object_value or df.object_entity_id} "
-                            f"({df.derived_by_rule_slug}@v{df.derived_by_rule_version})"
+                            f"(from rule {df.derived_by_rule_slug})"
                             for df in grounding_result.derived_facts
                         )
                     )
                 ]
                 sections.append(
-                    "Inferred Conclusions (rule-derived, distinct from stored facts):\n"
+                    "Inferred Conclusions (provisional, distinct from verified stored facts):\n"
                     + "\n".join(derived_lines)
                 )
 
             if grounding_result.flag_summaries:
                 sections.append(
-                    "Rule Flags:\n"
+                    "Applicable rule notices:\n"
                     + "\n".join(f"- {flag}" for flag in grounding_result.flag_summaries)
                 )
 

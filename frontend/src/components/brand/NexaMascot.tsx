@@ -312,7 +312,7 @@ export function NexaMascot({
     allowMotion && (isThinkingState || isRetrieving || isReasoning);
 
   const wrapperSize = isAvatar
-    ? "h-8 w-8 rounded-lg border border-slate-400/25 bg-[#0b1326] p-0.5"
+    ? "h-8 w-8 rounded-lg border border-[var(--nexa-border-strong)] bg-slate-900 dark:bg-[#0b1326] p-0.5 shadow-xs"
     : size === "compact" || size === "companion"
       ? "h-11 w-11"
       : "h-56 w-56 sm:h-64 sm:w-64";

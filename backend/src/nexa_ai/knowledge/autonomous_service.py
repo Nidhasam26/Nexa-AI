@@ -294,6 +294,31 @@ def _build_epistemic_summary(
     return counts
 
 
+def should_preblock_source_ingestion(
+    bundle: ExtractionBundleResult,
+    *,
+    input_mode: str,
+    storage_format: str,
+) -> bool:
+    """Block ingestion on sensitive data, blocking ambiguities, or structured-bundle uncertainty.
+
+    Advisory ``llm_ambiguity_flag`` notes on unstructured ``document_upload`` files still allow
+    raw segment indexing (into PostgreSQL/Qdrant) while holding candidate facts/rules for review.
+    Structured ``json_bundle`` and ``csv_triples`` uploads directly persist ``KnowledgeFact`` rows
+    and must therefore block on any ambiguity before confirmation.
+    """
+    if bundle.sensitive_data_blocked:
+        return True
+    allow_llm_flag_bypass = (
+        input_mode == "document_upload"
+        and storage_format not in {"json_bundle", "csv_triples"}
+    )
+    return any(
+        a.code != "llm_ambiguity_flag" or not allow_llm_flag_bypass
+        for a in bundle.ambiguities
+    )
+
+
 class AutonomousKnowledgeService:
     """Orchestrates end-to-end autonomous knowledge ingestion, validation, and lifecycle."""
 
@@ -373,8 +398,19 @@ class AutonomousKnowledgeService:
         rule_repo = KnowledgeRuleRepository(session)
         source_repo = KnowledgeSourceRepository(session)
 
+        # Track intra-bundle functional assertions so single-document or multi-clause
+        # contradictions also stage conflict_detected cleanly.
+        seen_bundle_functional: dict[tuple[str, str], tuple[str, CandidateFactDraft]] = {}
+
         # Check fact candidates against existing active non-deprecated facts
         for fact in bundle.facts:
+            cand_repr = (
+                fact.object_slug if fact.object_slug is not None else (fact.object_value or "")
+            )
+            is_functional_bundle_rel = any(
+                r.slug == fact.relation_slug and r.is_functional for r in bundle.relations
+            )
+
             subj = entity_repo.get_by_slug(
                 slug=fact.subject_slug, scope="user", owner_id=actor_user_id
             )
@@ -390,6 +426,9 @@ class AutonomousKnowledgeService:
                     slug=fact.relation_slug, scope="system", owner_id=None
                 )
 
+            is_functional_rel = bool(
+                (rel is not None and rel.is_functional) or is_functional_bundle_rel
+            )
             fact_conflict: DetectedConflict | None = None
             if subj is not None and rel is not None:
                 existing_rows = session.scalars(
@@ -407,12 +446,6 @@ class AutonomousKnowledgeService:
                         ),
                     )
                 ).all()
-                cand_repr = (
-                    fact.object_slug if fact.object_slug is not None else (fact.object_value or "")
-                )
-                is_functional_rel = rel.is_functional or any(
-                    r.slug == fact.relation_slug and r.is_functional for r in bundle.relations
-                )
                 for ex in existing_rows:
                     ex_repr = ex.object_value or ""
                     if ex.object_entity_id is not None:
@@ -465,6 +498,29 @@ class AutonomousKnowledgeService:
                         )
                         conflicts.append(fact_conflict)
                         break
+
+            if fact_conflict is None and is_functional_rel and fact.is_update_from_value is None:
+                sr_key = (fact.subject_slug, fact.relation_slug)
+                prev_entry = seen_bundle_functional.get(sr_key)
+                if prev_entry is None:
+                    seen_bundle_functional[sr_key] = (cand_repr, fact)
+                elif prev_entry[0] != cand_repr:
+                    fact_conflict = DetectedConflict(
+                        conflict_kind="fact_conflict",
+                        candidate_item_id=fact.item_id,
+                        subject_or_rule=fact.subject_slug,
+                        relation_or_metric=fact.relation_slug,
+                        existing_value=prev_entry[0],
+                        existing_id="",
+                        existing_scope="user",
+                        existing_source_title=None,
+                        candidate_value=cand_repr,
+                        message=(
+                            f"Intra-input conflict for {fact.subject_slug} "
+                            f"({fact.relation_slug}): '{prev_entry[0]}' vs '{cand_repr}'."
+                        ),
+                    )
+                    conflicts.append(fact_conflict)
 
             if fact_conflict is not None:
                 updated_facts.append(
@@ -527,15 +583,40 @@ class AutonomousKnowledgeService:
                     and ch.get("node_type") == "comparison"
                     and isinstance(ch.get("right"), Mapping)
                 ]
+                ex_targets = {
+                    c.get("object", {}).get("entity_slug")
+                    for c in concl_json
+                    if isinstance(c, Mapping)
+                    and c.get("conclusion_type") == "assert_fact"
+                    and isinstance(c.get("object"), Mapping)
+                }
                 if (
                     rule.condition_relation_slug in ex_cond_rels
                     and rule.conclusion_relation_slug in ex_concl_rels
                     and rule.threshold_value is not None
                 ):
                     for ex_op, ex_val in ex_thresholds:
-                        if ex_op == rule.threshold_operator and str(ex_val) != str(
+                        same_target = bool(
+                            rule.conclusion_target_slug
+                            and ex_targets == {rule.conclusion_target_slug}
+                        )
+                        opposite_target = bool(
+                            rule.conclusion_target_slug
+                            and ex_targets
+                            and rule.conclusion_target_slug not in ex_targets
+                        )
+                        contradicts_same_op = (
+                            ex_op == rule.threshold_operator
+                            and (str(ex_val) != str(rule.threshold_value) or opposite_target)
+                        )
+                        shifts_boundary = same_target and (
+                            ex_op != rule.threshold_operator
+                            or str(ex_val) != str(rule.threshold_value)
+                        )
+                        gap_or_overlap = opposite_target and str(ex_val) != str(
                             rule.threshold_value
-                        ):
+                        )
+                        if contradicts_same_op or shifts_boundary or gap_or_overlap:
                             src_title_r: str | None = None
                             if ex_r.source_id is not None:
                                 src_obj_r = source_repo.get_visible_by_id(
@@ -557,11 +638,13 @@ class AutonomousKnowledgeService:
                                 existing_id=str(ex_r.id),
                                 existing_scope=ex_r.scope,
                                 existing_source_title=src_title_r,
-                                candidate_value=f"{rule.threshold_operator} {rule.threshold_value}",
+                                candidate_value=(
+                                    f"{rule.threshold_operator} {rule.threshold_value}"
+                                ),
                                 message=(
                                     f"Rule conflict on '{rule.name}': active rule '{ex_r.name}' "
-                                    f"uses threshold '{ex_op} {ex_val}', whereas new policy "
-                                    f"specifies '{rule.threshold_operator} {rule.threshold_value}'."
+                                    f"uses '{ex_op} {ex_val}', whereas new policy specifies "
+                                    f"'{rule.threshold_operator} {rule.threshold_value}'."
                                 ),
                             )
                             conflicts.append(rule_conflict)
@@ -611,6 +694,7 @@ class AutonomousKnowledgeService:
         proposal_id: uuid.UUID,
         epistemic_override: EpistemicItemStatus | None = None,
         verification_status_override: Literal["unverified", "verified", "disputed"] = "unverified",
+        disputed_item_ids: frozenset[str] | None = None,
         replace_existing_conflicts: Sequence[DetectedConflict] = (),
         explicit_update_mode: bool = False,
         fallback_title: str | None = None,
@@ -636,9 +720,9 @@ class AutonomousKnowledgeService:
                 owner_id=actor_user_id,
             )
 
-        # Ensure a valid backing KnowledgeSource exists when persisting facts
+        # Ensure a valid backing KnowledgeSource exists when persisting facts or rules
         effective_source_id = source_id
-        if effective_source_id is None and facts:
+        if effective_source_id is None and (facts or rules):
             fallback_src = KnowledgeSource(
                 source_type="manual",
                 title=(fallback_title or "Autonomous Conversational Knowledge")[:200],
@@ -665,6 +749,7 @@ class AutonomousKnowledgeService:
             if (
                 f.needs_confirmation
                 and epistemic_override is None
+                and disputed_item_ids is None
                 and not replace_existing_conflicts
             ):
                 continue
@@ -700,7 +785,11 @@ class AutonomousKnowledgeService:
 
             # Supersede existing user fact when explicit update or replacement is chosen
             target_conflict = conflict_by_item.get(f.item_id)
-            if target_conflict is not None and target_conflict.existing_scope == "user":
+            if (
+                target_conflict is not None
+                and target_conflict.existing_scope == "user"
+                and target_conflict.existing_id
+            ):
                 old_f = fact_repo.get_visible_by_id(
                     uuid.UUID(target_conflict.existing_id),
                     actor_user_id=actor_user_id,
@@ -743,7 +832,15 @@ class AutonomousKnowledgeService:
                         superseded_fact_ids.append(old_c.id)
                         session.flush()
 
-            effective_epistemic = epistemic_override or f.epistemic_status
+            item_disputed = disputed_item_ids is not None and f.item_id in disputed_item_ids
+            fact_epistemic: EpistemicItemStatus = (
+                "conflicting"
+                if item_disputed
+                else (epistemic_override or f.epistemic_status)
+            )
+            fact_ver_status: Literal["unverified", "verified", "disputed"] = (
+                "disputed" if item_disputed else verification_status_override
+            )
             assert effective_source_id is not None
             ev_list = [
                 EvidenceInput(
@@ -771,11 +868,11 @@ class AutonomousKnowledgeService:
                 object_datatype=f.object_datatype,
                 polarity="affirmed",
                 confidence=f.confidence,
-                verification_status=verification_status_override,
+                verification_status=fact_ver_status,
                 valid_from=valid_from_dt,
                 valid_until=valid_until_dt,
                 metadata={
-                    "epistemic_origin": effective_epistemic,
+                    "epistemic_origin": fact_epistemic,
                     "proposal_id": str(proposal_id),
                     "autonomous": True,
                 },
@@ -823,13 +920,25 @@ class AutonomousKnowledgeService:
                 for_update=True,
             )
             if existing_slug_rule is not None and existing_slug_rule.status == "active":
+                candidate_ast = validate_rule_ast(
+                    r.condition_ast,
+                    r.conclusions_ast,
+                    rule_scope="user",
+                )
+                same_ast = (
+                    existing_slug_rule.is_enabled
+                    and existing_slug_rule.condition_ast
+                    == serialize_condition_ast(candidate_ast.condition)
+                    and existing_slug_rule.conclusions_ast
+                    == serialize_conclusions_ast(candidate_ast.conclusions)
+                )
                 if replace_existing_conflicts:
                     existing_slug_rule.status = "archived"
                     existing_slug_rule.is_enabled = False
                     existing_slug_rule.version += 1
                     session.flush()
-                else:
-                    # Deduplicate / reuse if identical threshold rule already active
+                elif same_ast:
+                    # Deduplicate / reuse if identical enabled rule already active
                     if str(existing_slug_rule.id) not in persisted_rule_ids:
                         persisted_rule_ids.append(str(existing_slug_rule.id))
                     continue
@@ -875,10 +984,20 @@ class AutonomousKnowledgeService:
                 rule_scope="user",
             )
             rule_slug = r.slug
-            if existing_slug_rule is not None and existing_slug_rule.status == "archived":
-                rule_slug = f"{r.slug}-{proposal_id.hex[:6]}"[:80]
+            if existing_slug_rule is not None and (
+                existing_slug_rule.status == "archived"
+                or existing_slug_rule.status == "active"
+            ):
+                rule_slug = f"{r.slug[:73].rstrip('-')}-{proposal_id.hex[:6]}"
 
-            enable_rule = verification_status_override != "disputed"
+            rule_disputed = disputed_item_ids is not None and r.item_id in disputed_item_ids
+            rule_ver_status = "disputed" if rule_disputed else verification_status_override
+            rule_epistemic = (
+                "conflicting"
+                if rule_disputed
+                else (epistemic_override or r.epistemic_status)
+            )
+            enable_rule = rule_ver_status != "disputed"
             new_rule = KnowledgeRule(
                 slug=rule_slug,
                 name=r.name,
@@ -895,7 +1014,8 @@ class AutonomousKnowledgeService:
                 source_id=effective_source_id,
                 source_locator=r.source_locator if effective_source_id else "",
                 metadata_json={
-                    "epistemic_origin": epistemic_override or r.epistemic_status,
+                    "epistemic_origin": rule_epistemic,
+                    "verification_status": rule_ver_status,
                     "proposal_id": str(proposal_id),
                     "autonomous": True,
                 },
@@ -1086,7 +1206,14 @@ class AutonomousKnowledgeService:
                 )
                 pre_has_conflicts = len(pre_conflicts) > 0
 
-        pre_has_ambiguities = len(bundle.ambiguities) > 0 or bundle.sensitive_data_blocked
+        # Advisory LLM triple-extraction ambiguities on clean unstructured uploaded files
+        # must not block indexing raw document segments into Qdrant/PostgreSQL; deterministic
+        # ambiguities and structured JSON/CSV uploads still block safely before persistence.
+        pre_blocking_ambiguities = should_preblock_source_ingestion(
+            bundle,
+            input_mode=input_mode,
+            storage_format=parsed_doc.storage_format,
+        )
 
         # Step 3-4: Persist KnowledgeSource + segments only for clean non-compare docs
         source_id: uuid.UUID | None = None
@@ -1096,7 +1223,7 @@ class AutonomousKnowledgeService:
             not bundle.sensitive_data_blocked
             and not compare_only
             and not pre_has_conflicts
-            and not pre_has_ambiguities
+            and not pre_blocking_ambiguities
         ):
             if parsed_doc.storage_format == "json_bundle":
                 acq = self._acquisition.ingest_json_bundle(
@@ -1528,7 +1655,51 @@ class AutonomousKnowledgeService:
                     consistency_summary=consistency,
                 )
 
-            # keep_both_disputed
+            # keep_both_disputed: mark BOTH existing conflicting user facts and the
+            # conflicting candidate items disputed without disabling unrelated sibling items.
+            if proposal.lifecycle_stage == "persisted":
+                raise ConflictError(
+                    "Already persisted proposals only support 'verify_all' or 'reject'."
+                )
+            disputed_item_ids = frozenset(c.candidate_item_id for c in raw_conflicts)
+            for c_conflict in raw_conflicts:
+                if c_conflict.existing_scope != "user" or not c_conflict.existing_id:
+                    continue
+                if c_conflict.conflict_kind == "fact_conflict":
+                    old_f = fact_repo.get_visible_by_id(
+                        uuid.UUID(c_conflict.existing_id),
+                        actor_user_id=actor_user_id,
+                        for_update=True,
+                    )
+                    if (
+                        old_f is not None
+                        and old_f.owner_id == actor_user_id
+                        and old_f.status == "active"
+                        and old_f.verification_status in ("unverified", "verified")
+                    ):
+                        old_f.verification_status = "disputed"
+                        old_meta = dict(old_f.metadata_json or {})
+                        old_meta["epistemic_origin"] = "conflicting"
+                        old_f.metadata_json = old_meta
+                        old_f.version += 1
+                elif c_conflict.conflict_kind == "rule_conflict":
+                    old_r = rule_repo.get_visible_by_id(
+                        uuid.UUID(c_conflict.existing_id),
+                        actor_user_id=actor_user_id,
+                        for_update=True,
+                    )
+                    if (
+                        old_r is not None
+                        and old_r.owner_id == actor_user_id
+                        and old_r.status == "active"
+                    ):
+                        old_r.is_enabled = False
+                        old_rmeta = dict(old_r.metadata_json or {})
+                        old_rmeta["epistemic_origin"] = "conflicting"
+                        old_rmeta["verification_status"] = "disputed"
+                        old_r.metadata_json = old_rmeta
+                        old_r.version += 1
+
             new_fids, new_rids = self._persist_validated_candidates_in_session(
                 uow.session,
                 actor_user_id=actor_user_id,
@@ -1538,8 +1709,11 @@ class AutonomousKnowledgeService:
                 facts=raw_facts,
                 rules=raw_rules,
                 proposal_id=proposal.id,
-                epistemic_override="conflicting",
-                verification_status_override="disputed",
+                epistemic_override=None,
+                verification_status_override="unverified",
+                disputed_item_ids=disputed_item_ids,
+                fallback_title=proposal.title,
+                fallback_raw_content=proposal.raw_excerpt,
             )
             proposal.persisted_fact_ids_json = list(
                 dict.fromkeys(list(proposal.persisted_fact_ids_json or []) + new_fids)
@@ -1548,8 +1722,13 @@ class AutonomousKnowledgeService:
                 dict.fromkeys(list(proposal.persisted_rule_ids_json or []) + new_rids)
             )
             for f_item in cands.get("facts", []):
-                f_item["epistemic_status"] = "conflicting"
+                if f_item.get("item_id") in disputed_item_ids:
+                    f_item["epistemic_status"] = "conflicting"
                 f_item["needs_confirmation"] = False
+            for r_item in cands.get("rules", []):
+                if r_item.get("item_id") in disputed_item_ids:
+                    r_item["epistemic_status"] = "conflicting"
+                r_item["needs_confirmation"] = False
             proposal.lifecycle_stage = "partially_persisted"
             proposal.candidates_json = cands
             proposal.epistemic_summary_json = _build_epistemic_summary(

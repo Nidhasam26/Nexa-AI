@@ -119,10 +119,10 @@ export function MemorySettingsPanel() {
     >
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
-          <h2 className="text-base font-semibold text-white">
+          <h2 className="text-base font-semibold text-[var(--nexa-text-heading)]">
             Assistant Memory Controls
           </h2>
-          <p className="mt-1 text-xs text-slate-400">
+          <p className="mt-1 text-xs text-[var(--nexa-text-muted)]">
             Explicitly approved preferences and context remembered across your conversations.
             Secrets and credentials are automatically blocked.
           </p>
@@ -132,7 +132,7 @@ export function MemorySettingsPanel() {
             type="button"
             data-testid="clear-all-memories-btn"
             onClick={() => void handleClearAll()}
-            className="rounded-xl border border-rose-500/35 bg-rose-950/30 px-3 py-1.5 text-xs font-medium text-rose-200 transition hover:bg-rose-950/55"
+            className="rounded-xl border border-rose-500/35 bg-rose-50 px-3 py-1.5 text-xs font-medium text-rose-700 transition hover:bg-rose-100 dark:bg-rose-950/30 dark:text-rose-200 dark:hover:bg-rose-950/55"
           >
             Clear All Memories
           </button>
@@ -142,7 +142,7 @@ export function MemorySettingsPanel() {
       {statusMessage && (
         <div
           role="status"
-          className="rounded-xl border border-emerald-500/35 bg-emerald-950/30 px-3.5 py-2.5 text-xs text-emerald-200"
+          className="rounded-xl border border-emerald-500/35 bg-emerald-50 px-3.5 py-2.5 text-xs text-emerald-800 dark:bg-emerald-950/30 dark:text-emerald-200"
         >
           {statusMessage}
         </div>
@@ -150,7 +150,7 @@ export function MemorySettingsPanel() {
       {errorMessage && (
         <div
           role="alert"
-          className="rounded-xl border border-rose-500/35 bg-rose-950/35 px-3.5 py-2.5 text-xs text-rose-200"
+          className="rounded-xl border border-rose-500/35 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-800 dark:bg-rose-950/35 dark:text-rose-200"
         >
           {errorMessage}
         </div>
@@ -161,7 +161,7 @@ export function MemorySettingsPanel() {
           <div>
             <label
               htmlFor="memory-category-select"
-              className="block text-xs font-medium text-slate-300"
+              className="block text-xs font-medium text-[var(--nexa-text-secondary)]"
             >
               Category
             </label>
@@ -170,7 +170,7 @@ export function MemorySettingsPanel() {
               value={category}
               disabled={saving}
               onChange={(e) => setCategory(e.target.value as MemoryCategory)}
-              className="mt-1 w-full rounded-xl border border-slate-700/90 bg-[#070c1b] px-3 py-2 text-xs text-white focus:border-cyan-400 focus:outline-none"
+              className="mt-1 w-full rounded-xl border border-[var(--nexa-border-strong)] bg-[var(--nexa-inset)] px-3 py-2 text-xs text-[var(--nexa-text)] focus:border-[var(--nexa-accent)] focus:outline-none"
             >
               {CATEGORY_OPTIONS.map((opt) => (
                 <option key={opt.value} value={opt.value}>
@@ -182,7 +182,7 @@ export function MemorySettingsPanel() {
           <div>
             <label
               htmlFor="memory-key-input"
-              className="block text-xs font-medium text-slate-300"
+              className="block text-xs font-medium text-[var(--nexa-text-secondary)]"
             >
               Memory Key
             </label>
@@ -193,14 +193,14 @@ export function MemorySettingsPanel() {
               value={memoryKey}
               disabled={saving}
               onChange={(e) => setMemoryKey(e.target.value)}
-              className="mt-1 w-full rounded-xl border border-slate-700/90 bg-[#070c1b] px-3 py-2 text-xs text-white focus:border-cyan-400 focus:outline-none"
+              className="mt-1 w-full rounded-xl border border-[var(--nexa-border-strong)] bg-[var(--nexa-inset)] px-3 py-2 text-xs text-[var(--nexa-text)] placeholder:text-[var(--nexa-text-muted)] focus:border-[var(--nexa-accent)] focus:outline-none"
             />
           </div>
         </div>
         <div>
           <label
             htmlFor="memory-content-input"
-            className="block text-xs font-medium text-slate-300"
+            className="block text-xs font-medium text-[var(--nexa-text-secondary)]"
           >
             Remembered Preference or Context
           </label>
@@ -211,7 +211,7 @@ export function MemorySettingsPanel() {
             value={content}
             disabled={saving}
             onChange={(e) => setContent(e.target.value)}
-            className="mt-1 w-full rounded-xl border border-slate-700/90 bg-[#070c1b] px-3 py-2 text-xs text-white focus:border-cyan-400 focus:outline-none"
+            className="mt-1 w-full rounded-xl border border-[var(--nexa-border-strong)] bg-[var(--nexa-inset)] px-3 py-2 text-xs text-[var(--nexa-text)] placeholder:text-[var(--nexa-text-muted)] focus:border-[var(--nexa-accent)] focus:outline-none"
           />
         </div>
         <button
@@ -226,9 +226,9 @@ export function MemorySettingsPanel() {
 
       <div className="space-y-2 pt-2">
         {loading ? (
-          <p className="text-xs text-slate-400">Loading saved memories...</p>
+          <p className="text-xs text-[var(--nexa-text-muted)]">Loading saved memories...</p>
         ) : items.length === 0 ? (
-          <p className="rounded-xl border border-slate-800 bg-slate-900/40 px-3.5 py-3 text-xs text-slate-400">
+          <p className="nexa-inset px-3.5 py-3 text-xs text-[var(--nexa-text-muted)]">
             No saved memories yet. You can add preferences above or approve memory suggestions in chat.
           </p>
         ) : (
@@ -236,24 +236,24 @@ export function MemorySettingsPanel() {
             {items.map((item) => (
               <li
                 key={item.id}
-                className="flex flex-wrap items-start justify-between gap-3 rounded-xl border border-slate-700/60 bg-slate-900/55 px-3.5 py-3 text-xs"
+                className="nexa-inset flex flex-wrap items-start justify-between gap-3 px-3.5 py-3 text-xs"
               >
                 <div className="min-w-0 flex-1 space-y-1">
                   <div className="flex flex-wrap items-center gap-2">
-                    <span className="rounded-md border border-cyan-400/30 bg-cyan-500/10 px-1.5 py-0.5 font-mono text-[10px] text-cyan-200">
+                    <span className="rounded-md border border-[var(--nexa-border-accent)] bg-[var(--nexa-accent-soft)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--nexa-accent-text)]">
                       {item.category}
                     </span>
-                    <span className="font-mono font-semibold text-slate-200">
+                    <span className="font-mono font-semibold text-[var(--nexa-text-heading)]">
                       {item.memory_key}
                     </span>
                   </div>
-                  <p className="break-words text-slate-300">{item.content}</p>
+                  <p className="break-words text-[var(--nexa-text-secondary)]">{item.content}</p>
                 </div>
                 <button
                   type="button"
                   onClick={() => void handleDeleteOne(item.id)}
                   aria-label={`Forget ${item.memory_key}`}
-                  className="rounded-lg border border-slate-700 px-2.5 py-1 text-[11px] text-slate-300 transition hover:border-rose-400/50 hover:text-rose-200"
+                  className="nexa-btn-secondary px-2.5 py-1 text-[11px] hover:border-rose-400/50 hover:text-rose-700 dark:hover:text-rose-200"
                 >
                   Forget
                 </button>

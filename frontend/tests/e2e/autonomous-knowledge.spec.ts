@@ -77,7 +77,7 @@ test.describe("Autonomous Knowledge Acquisition & Automatic Building", () => {
     await composer.fill("What is Zorvan's examination eligibility?");
     await page.getByRole("button", { name: "Send message" }).click();
     const reason68 = page.getByTestId("message-bubble-assistant").last();
-    await expect(reason68.getByTestId("epistemic-badge-inferred")).toBeVisible({
+    await expect(reason68.getByTestId("knowledge-grounding-toggle")).toBeVisible({
       timeout: 15_000,
     });
     await reason68.getByTestId("knowledge-grounding-toggle").click();
@@ -98,7 +98,7 @@ test.describe("Autonomous Knowledge Acquisition & Automatic Building", () => {
     await composer.fill("What is Zorvan's examination eligibility now?");
     await page.getByRole("button", { name: "Send message" }).click();
     const reason80 = page.getByTestId("message-bubble-assistant").last();
-    await expect(reason80.getByTestId("epistemic-badge-inferred")).toBeVisible({
+    await expect(reason80.getByTestId("knowledge-grounding-toggle")).toBeVisible({
       timeout: 15_000,
     });
     await reason80.getByTestId("knowledge-grounding-toggle").click();

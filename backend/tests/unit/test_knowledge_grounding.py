@@ -713,5 +713,92 @@ async def test_grounding_semantic_enrichment_links_entities_facts_and_rules_with
             semantic_score_threshold=0.6,
         )
         assert floored_policy.semantic_score_threshold == 0.6
+
+        # Derived-only / unverified-only grounding remains provisional ('partially_supported')
+        # and verification catches drafts that falsely claim verified certainty.
+        from nexa_ai.knowledge.inference import DerivedFact
+        from nexa_ai.reflection.verification import verify_turn_response
+
+        provisional_df = DerivedFact(
+            canonical_key=f"derived:{gw.id}:{rel_sla.id}:literal:string:provisional",
+            subject_entity_id=gw.id,
+            relation_id=rel_sla.id,
+            object_entity_id=None,
+            object_value="flagged",
+            object_datatype="string",
+            polarity="affirmed",
+            confidence=0.85,
+            verification_status="unverified",
+            derived_by_rule_id=uuid.uuid4(),
+            derived_by_rule_slug="sla-check",
+            derived_by_rule_version=1,
+            derived_by_rule_scope="user",
+            rule_priority=10,
+            rule_specificity=1,
+            premise_fact_ids=(f_sla.id,),
+            premise_derived_keys=(),
+            derivation_depth=1,
+        )
+        provisional_res = grounding_svc._assemble_grounding_result(
+            policy=resolve_grounding_policy(
+                _make_snapshot({"knowledge": {"enabled": True}}),
+                server_enabled=True,
+            ),
+            structured=type(
+                "_EmptyStruct",
+                (),
+                {"facts": (), "document_hits": (), "graph_paths": (), "graph_truncated": False},
+            )(),
+            entities_map={},
+            relations_map={},
+            semantic_result=SemanticSearchResult(hits=(), semantic_available=True),
+            forward_result=None,
+            selected_derived=(provisional_df,),
+            selected_flags=(),
+            selected_conflicts=(),
+        )
+        assert provisional_res.epistemic_status == "partially_supported"
+        overclaim = verify_turn_response(
+            "It is a verified fact that Aurora Gateway is flagged.",
+            grounding_result=provisional_res,
+        )
+        assert overclaim.passed is False
+        assert any(i.code == "unverified_stated_as_verified" for i in overclaim.issues)
+
+        # Phrasing "not eligible" matches rule-derived ineligible without false contradiction,
+        # while excerpt-only evidence cannot claim "verified in the knowledge base".
+        not_elig_res = verify_turn_response(
+            "Aurora Gateway is not eligible based on provisional rule inference.",
+            grounding_result=provisional_res,
+        )
+        assert not any(
+            i.code == "derived_conclusion_contradiction" for i in not_elig_res.issues
+        )
+
+        excerpt_only_res = grounding_svc._assemble_grounding_result(
+            policy=resolve_grounding_policy(
+                _make_snapshot({"knowledge": {"enabled": True}}),
+                server_enabled=True,
+            ),
+            structured=type(
+                "_EmptyStruct2",
+                (),
+                {"facts": (), "document_hits": (), "graph_paths": (), "graph_truncated": False},
+            )(),
+            entities_map={},
+            relations_map={},
+            semantic_result=await _SemanticParaphraseFake().search("x", actor_user_id=uid),
+            forward_result=None,
+            selected_derived=(),
+            selected_flags=(),
+            selected_conflicts=(),
+        )
+        assert excerpt_only_res.epistemic_status == "partially_supported"
+        excerpt_overclaim = verify_turn_response(
+            "This is verified in the knowledge base.",
+            grounding_result=excerpt_only_res,
+        )
+        assert excerpt_overclaim.passed is False
+        assert any(i.code == "unverified_stated_as_verified" for i in excerpt_overclaim.issues)
     finally:
         mgr.dispose()

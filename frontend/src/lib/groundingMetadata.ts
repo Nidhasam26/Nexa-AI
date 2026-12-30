@@ -799,6 +799,14 @@ const FRIENDLY_TOOL_LABELS: Readonly<Record<string, string>> = {
   "knowledge.query_graph": "Explored Entity Relationships",
   "knowledge.list_rules": "Reviewed Knowledge Rules",
   "knowledge.run_inference": "Ran Deterministic Reasoning",
+  "knowledge.retrieve_documents": "Searched Documents",
+  "knowledge.lookup_record": "Looked Up Knowledge Record",
+  "math.evaluate_expression": "Calculation",
+  "code.analyze_snippet": "Analyzed Code Snippet",
+  "document.analyze_text": "Analyzed Document Text",
+  "research.inspect_url": "Inspected Web Source",
+  "web.search": "Searched Web",
+  "memory.lookup": "Checked Memory",
 };
 
 /**

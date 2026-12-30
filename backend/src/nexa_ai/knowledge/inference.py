@@ -845,6 +845,61 @@ class _WorkingMemory:
         matched.sort(key=lambda item: item.key_str)
         return matched
 
+    def get_functional_conflict_items(
+        self,
+        subject_entity_id: uuid.UUID,
+        relation_id: uuid.UUID,
+    ) -> list[_WMFact]:
+        """Return conflicting active base facts on a functional relation, if any."""
+        rel = self.resolver.relations_by_id.get(relation_id)
+        if rel is None or not rel.is_functional:
+            return []
+        keys = self._by_subject_relation.get((subject_entity_id, relation_id), ())
+        base_entries: list[_WMFact] = []
+        distinct_affirmed_targets: set[tuple[Any, ...]] = set()
+        has_disputed = False
+        for key_str in keys:
+            entry = self._facts_by_key.get(key_str)
+            if entry is None or not entry.is_base or entry.verification_status == "deprecated":
+                continue
+            base_entries.append(entry)
+            if entry.verification_status == "disputed":
+                has_disputed = True
+            if entry.key.polarity == "affirmed":
+                distinct_affirmed_targets.add(entry.key.target_key())
+        if has_disputed or len(distinct_affirmed_targets) > 1:
+            base_entries.sort(key=lambda item: item.key_str)
+            return base_entries
+        return []
+
+    def get_all_functional_conflicts_for_relation(
+        self,
+        relation_id: uuid.UUID,
+        *,
+        subject_entity_id: uuid.UUID | None = None,
+    ) -> list[list[_WMFact]]:
+        """Return conflict groups for active base facts on a functional relation."""
+        rel = self.resolver.relations_by_id.get(relation_id)
+        if rel is None or not rel.is_functional:
+            return []
+        if subject_entity_id is not None:
+            grp = self.get_functional_conflict_items(subject_entity_id, relation_id)
+            return [grp] if grp else []
+        seen_subjs: set[uuid.UUID] = set()
+        groups: list[list[_WMFact]] = []
+        for key_str in self._by_relation.get(relation_id, ()):
+            entry = self._facts_by_key.get(key_str)
+            if entry is None or not entry.is_base:
+                continue
+            sid = entry.key.subject_entity_id
+            if sid in seen_subjs:
+                continue
+            seen_subjs.add(sid)
+            grp = self.get_functional_conflict_items(sid, relation_id)
+            if grp:
+                groups.append(grp)
+        return groups
+
     def find_conflicts(
         self,
         candidate_key: CanonicalFactKey,
@@ -1251,6 +1306,8 @@ class _ConditionEvaluator:
         *,
         rule_scope: KnowledgeScope,
         initial_env: _MatchEnv | None = None,
+        rule_id: uuid.UUID | None = None,
+        conflicts_out: list[InferenceConflict] | None = None,
     ) -> tuple[list[_MatchEnv], list[str], bool]:
         """Return ``(matches, skipped_reasons, truncated_substitutions)``."""
         start = (
@@ -1272,6 +1329,8 @@ class _ConditionEvaluator:
             rule_scope=rule_scope,
             skipped=skipped,
             trunc_flag=trunc_flag,
+            rule_id=rule_id,
+            conflicts_out=conflicts_out,
         )
         results.sort(key=_env_sort_key)
         dedup_skipped = list(dict.fromkeys(skipped))
@@ -1285,6 +1344,8 @@ class _ConditionEvaluator:
         rule_scope: KnowledgeScope,
         skipped: list[str],
         trunc_flag: list[bool],
+        rule_id: uuid.UUID | None = None,
+        conflicts_out: list[InferenceConflict] | None = None,
     ) -> list[_MatchEnv]:
         if not envs:
             return []
@@ -1295,6 +1356,8 @@ class _ConditionEvaluator:
                 rule_scope=rule_scope,
                 skipped=skipped,
                 trunc_flag=trunc_flag,
+                rule_id=rule_id,
+                conflicts_out=conflicts_out,
             )
         if isinstance(node, EntityTypeNode):
             return self._eval_entity_type(
@@ -1313,13 +1376,20 @@ class _ConditionEvaluator:
             out: list[_MatchEnv] = []
             for env in envs:
                 sub_trunc = [False]
+                sub_skipped: list[str] = []
                 sub_matches = self._eval_node(
                     node.child,
                     envs=[env],
                     rule_scope=rule_scope,
-                    skipped=[],
+                    skipped=sub_skipped,
                     trunc_flag=sub_trunc,
+                    rule_id=rule_id,
+                    conflicts_out=conflicts_out,
                 )
+                conflicting_skips = [s for s in sub_skipped if s.startswith("conflicting_premise:")]
+                if conflicting_skips:
+                    skipped.extend(conflicting_skips)
+                    continue
                 if sub_trunc[0]:
                     trunc_flag[0] = True
                     skipped.append("negation_blocked_by_substitution_limit")
@@ -1340,6 +1410,8 @@ class _ConditionEvaluator:
                     rule_scope=rule_scope,
                     skipped=skipped,
                     trunc_flag=trunc_flag,
+                    rule_id=rule_id,
+                    conflicts_out=conflicts_out,
                 )
                 if not current:
                     return []
@@ -1350,6 +1422,8 @@ class _ConditionEvaluator:
                     rule_scope=rule_scope,
                     skipped=skipped,
                     trunc_flag=trunc_flag,
+                    rule_id=rule_id,
+                    conflicts_out=conflicts_out,
                 )
                 if not current:
                     return []
@@ -1365,6 +1439,8 @@ class _ConditionEvaluator:
                 rule_scope=rule_scope,
                 skipped=skipped,
                 trunc_flag=trunc_flag,
+                rule_id=rule_id,
+                conflicts_out=conflicts_out,
             )
             for item in branch_matches:
                 ek = _env_sort_key(item)
@@ -1435,6 +1511,8 @@ class _ConditionEvaluator:
         rule_scope: KnowledgeScope,
         skipped: list[str],
         trunc_flag: list[bool],
+        rule_id: uuid.UUID | None = None,
+        conflicts_out: list[InferenceConflict] | None = None,
     ) -> list[_MatchEnv]:
         rel = self._wm.resolver.resolve_relation(
             node.relation_slug,
@@ -1482,6 +1560,32 @@ class _ConditionEvaluator:
                         continue
                     subj_id = bound_s.entity_id
 
+            if (
+                conflicts_out is not None
+                and rel.is_functional
+                and "disputed" not in node.verification_statuses
+            ):
+                conflict_groups = self._wm.get_all_functional_conflicts_for_relation(
+                    rel.id,
+                    subject_entity_id=subj_id,
+                )
+                if conflict_groups:
+                    skipped.append(f"conflicting_premise:{rel.slug}")
+                    for grp in conflict_groups:
+                        conflicts_out.append(
+                            InferenceConflict(
+                                conflict_type="functional_conflict",
+                                resolution="marked_disputed",
+                                subject_entity_id=grp[0].key.subject_entity_id,
+                                relation_id=rel.id,
+                                candidate_key=grp[-1].key_str,
+                                existing_key=grp[0].key_str,
+                                candidate_rule_id=rule_id,
+                                existing_fact_id=grp[0].base_fact_id,
+                                existing_rule_id=None,
+                            )
+                        )
+
             obj_id = fixed_object_id
             obj_lit = fixed_literal
             if isinstance(node.object, VarTerm):
@@ -1502,6 +1606,31 @@ class _ConditionEvaluator:
                 min_confidence=node.min_confidence,
             )
             for fact in facts:
+                if (
+                    fact.is_base
+                    and "disputed" not in node.verification_statuses
+                ):
+                    conflicted_items = self._wm.get_functional_conflict_items(
+                        fact.key.subject_entity_id,
+                        rel.id,
+                    )
+                    if conflicted_items:
+                        skipped.append(f"conflicting_premise:{rel.slug}")
+                        if conflicts_out is not None:
+                            conflicts_out.append(
+                                InferenceConflict(
+                                    conflict_type="functional_conflict",
+                                    resolution="marked_disputed",
+                                    subject_entity_id=fact.key.subject_entity_id,
+                                    relation_id=rel.id,
+                                    candidate_key=conflicted_items[-1].key_str,
+                                    existing_key=conflicted_items[0].key_str,
+                                    candidate_rule_id=rule_id,
+                                    existing_fact_id=conflicted_items[0].base_fact_id,
+                                    existing_rule_id=None,
+                                )
+                            )
+                        continue
                 if obj_lit is not None:
                     if fact.key.object_entity_id is not None:
                         continue
@@ -1711,10 +1840,15 @@ def run_forward_chaining(
                     break
 
                 rule_evaluations += 1
+                premise_conflicts: list[InferenceConflict] = []
                 matches, skipped_reasons, subst_truncated = evaluator.evaluate(
                     rule.condition,
                     rule_scope=rule.scope,
+                    rule_id=rule.id,
+                    conflicts_out=premise_conflicts,
                 )
+                for p_conflict in premise_conflicts:
+                    _record_conflict(p_conflict)
                 if subst_truncated:
                     incomplete_due_to_truncation = True
                     skipped_reasons.append("max_substitutions_reached")
@@ -2488,15 +2622,18 @@ def run_backward_chaining(
         initial_bindings: dict[str, BoundValue],
         depth: int,
         visiting: frozenset[str],
+        skipped_out: list[str] | None = None,
     ) -> _ProveResult:
         """Prove ``node`` under ``initial_bindings`` via direct KB lookup + subgoal recursion."""
         # Fast direct evaluation for leaf nodes or when direct facts already satisfy node.
         if isinstance(node, EntityTypeNode):
-            matches, _, trunc = evaluator.evaluate(
+            matches, et_skipped, trunc = evaluator.evaluate(
                 node,
                 rule_scope=rule_scope,
                 initial_env=_MatchEnv(initial_bindings, frozenset(), frozenset(), (), 0),
             )
+            if skipped_out is not None and et_skipped:
+                skipped_out.extend(et_skipped)
             return [
                 (m.bindings, [], (), frozenset())
                 for m in matches
@@ -2512,13 +2649,20 @@ def run_backward_chaining(
                 if abort_reason[0] is None:
                     abort_reason[0] = "snapshot_truncated"
                 return [], True
+            sub_skipped: list[str] = []
             sub_res, sub_trunc = _prove_condition(
                 node.child,
                 rule_scope=rule_scope,
                 initial_bindings=initial_bindings,
                 depth=depth,
                 visiting=visiting,
+                skipped_out=sub_skipped,
             )
+            conflicting_skips = [s for s in sub_skipped if s.startswith("conflicting_premise:")]
+            if conflicting_skips:
+                if skipped_out is not None:
+                    skipped_out.extend(conflicting_skips)
+                return [], False
             if sub_trunc:
                 # Never treat truncated/incomplete search as proof of absence.
                 return [], True
@@ -2528,11 +2672,14 @@ def run_backward_chaining(
 
         if isinstance(node, FactPatternNode):
             # 1. Try direct facts first.
-            matches, _, trunc = evaluator.evaluate(
+            matches, fp_skipped, trunc = evaluator.evaluate(
                 node,
                 rule_scope=rule_scope,
                 initial_env=_MatchEnv(initial_bindings, frozenset(), frozenset(), (), 0),
+                conflicts_out=conflicts_list,
             )
+            if skipped_out is not None and fp_skipped:
+                skipped_out.extend(fp_skipped)
             results: list[
                 tuple[
                     dict[str, BoundValue],
@@ -2665,6 +2812,7 @@ def run_backward_chaining(
                         initial_bindings=bmap,
                         depth=depth,
                         visiting=visiting,
+                        skipped_out=skipped_out,
                     )
                     if child_trunc:
                         any_trunc = True
@@ -2692,6 +2840,7 @@ def run_backward_chaining(
                 initial_bindings=initial_bindings,
                 depth=depth,
                 visiting=visiting,
+                skipped_out=skipped_out,
             )
             if b_trunc:
                 any_trunc = True

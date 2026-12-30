@@ -26,11 +26,14 @@ from nexa_ai.api.v1.schemas import (
     CreateConversationRequest,
     CreateTurnRequest,
     CreateUserMessageRequest,
+    DeleteMessageResponse,
     MessageResponse,
     PageResponse,
     TurnResponse,
     UpdateConversationAgentRequest,
     UpdateConversationTitleRequest,
+    UpdateMessageFeedbackRequest,
+    UpdateUserMessageRequest,
 )
 from nexa_ai.api.v1.sse import TurnStreamingResponse, serialize_turn_stream_event
 from nexa_ai.communication import Conversation, ConversationService, EventDispatcher
@@ -381,6 +384,107 @@ async def create_user_message(
         )
     )
     return MessageResponse.from_model(message)
+
+
+@router.patch(
+    "/{conversation_id}/messages/{message_id}/feedback",
+    response_model=MessageResponse,
+    summary="Like, dislike, or clear feedback on an owned assistant response",
+)
+async def update_message_feedback(
+    conversation_id: uuid.UUID,
+    message_id: uuid.UUID,
+    payload: UpdateMessageFeedbackRequest,
+    actor: ActorContext = Depends(get_actor_context),  # noqa: B008
+    convo_service: ConversationService = Depends(get_conversation_service),  # noqa: B008
+) -> MessageResponse:
+    """Record or clear thumbs-up / thumbs-down feedback on an assistant message."""
+    message = await run_async_db_call(
+        convo_service.set_message_feedback(
+            conversation_id=conversation_id,
+            owner_id=actor.user_id,
+            message_id=message_id,
+            rating=payload.rating,
+            reason=payload.reason,
+        )
+    )
+    return MessageResponse.from_model(message)
+
+
+@router.patch(
+    "/{conversation_id}/messages/{message_id}",
+    response_model=MessageResponse,
+    summary="Edit an owned user message inside an active conversation",
+)
+async def update_user_message(
+    conversation_id: uuid.UUID,
+    message_id: uuid.UUID,
+    payload: UpdateUserMessageRequest,
+    actor: ActorContext = Depends(get_actor_context),  # noqa: B008
+    convo_service: ConversationService = Depends(get_conversation_service),  # noqa: B008
+    active_turn_guard: ActiveTurnGuard = Depends(get_active_turn_guard),  # noqa: B008
+) -> MessageResponse:
+    """Edit the content of a user-authored message unless a turn is actively streaming."""
+
+    def _ensure_no_active_turn() -> None:
+        if active_turn_guard.is_active(conversation_id, owner_id=actor.user_id):
+            raise ConflictError(
+                "Cannot edit messages while a turn is active for this conversation.",
+                error_code="active_turn_in_progress",
+                details={"conversation_id": str(conversation_id)},
+            )
+
+    _ensure_no_active_turn()
+    message = await run_async_db_call(
+        convo_service.update_user_message(
+            conversation_id=conversation_id,
+            owner_id=actor.user_id,
+            message_id=message_id,
+            content=payload.content,
+            pre_commit_guard=_ensure_no_active_turn,
+        )
+    )
+    return MessageResponse.from_model(message)
+
+
+@router.delete(
+    "/{conversation_id}/messages/{message_id}",
+    response_model=DeleteMessageResponse,
+    summary="Delete a message (or truncate following branch) in an owned active conversation",
+)
+async def delete_conversation_message(
+    conversation_id: uuid.UUID,
+    message_id: uuid.UUID,
+    truncate_following: Annotated[bool, Query()] = False,
+    actor: ActorContext = Depends(get_actor_context),  # noqa: B008
+    convo_service: ConversationService = Depends(get_conversation_service),  # noqa: B008
+    active_turn_guard: ActiveTurnGuard = Depends(get_active_turn_guard),  # noqa: B008
+) -> DeleteMessageResponse:
+    """Delete an owned conversation message or truncate from it forward."""
+
+    def _ensure_no_active_turn() -> None:
+        if active_turn_guard.is_active(conversation_id, owner_id=actor.user_id):
+            raise ConflictError(
+                "Cannot delete messages while a turn is active for this conversation.",
+                error_code="active_turn_in_progress",
+                details={"conversation_id": str(conversation_id)},
+            )
+
+    _ensure_no_active_turn()
+    deleted_count = await run_async_db_call(
+        convo_service.delete_message(
+            conversation_id=conversation_id,
+            owner_id=actor.user_id,
+            message_id=message_id,
+            truncate_following=truncate_following,
+            pre_commit_guard=_ensure_no_active_turn,
+        )
+    )
+    return DeleteMessageResponse(
+        conversation_id=conversation_id,
+        deleted_message_id=message_id,
+        deleted_count=deleted_count,
+    )
 
 
 async def _audit_concurrency_rejection(

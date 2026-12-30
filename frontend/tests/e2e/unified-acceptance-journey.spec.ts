@@ -42,13 +42,13 @@ test.describe("Final Unified Intelligence Acceptance Journey", () => {
 
     const firstAssistant = page.getByTestId("message-bubble-assistant").last();
     await expect(firstAssistant).toBeVisible({ timeout: 15_000 });
-    await expect(firstAssistant.getByTestId("message-intent-badge")).toContainText(
-      "Document & Source Lookup"
-    );
     await expect(
       firstAssistant.getByTestId("knowledge-grounding-toggle")
     ).toBeVisible();
     await firstAssistant.getByTestId("knowledge-grounding-toggle").click();
+    await expect(
+      firstAssistant.getByTestId("knowledge-grounding-panel")
+    ).toContainText("Document & Source Lookup");
     await expect(
       firstAssistant.getByTestId("knowledge-grounding-panel")
     ).toContainText("incident-runbook");
@@ -124,12 +124,17 @@ test.describe("Final Unified Intelligence Acceptance Journey", () => {
       "Check Enterprise Plan rules and calculate 120 * 1.15 for total cost."
     );
     await page.getByRole("button", { name: "Send message" }).click();
+    await expect(page.getByTestId("message-bubble-assistant")).toHaveCount(3, {
+      timeout: 15_000,
+    });
     const multiStepAssistant = page.getByTestId("message-bubble-assistant").last();
+    await multiStepAssistant.getByTestId("knowledge-grounding-toggle").click();
+    const multiPanel = multiStepAssistant.getByTestId("knowledge-grounding-panel");
+    await expect(multiPanel).toContainText(/Calculation.*succeeded/i, {
+      timeout: 15_000,
+    });
     await expect(
-      multiStepAssistant.getByTestId("message-tool-executions")
-    ).toContainText("math.evaluate_expression · succeeded", { timeout: 15_000 });
-    await expect(
-      multiStepAssistant.getByTestId("message-verification-badge")
+      multiPanel.getByTestId("reasoning-verification-status")
     ).toBeVisible();
 
     // 11. Request research with restricted URL -> verify SSRF safety note is visible honestly
@@ -193,9 +198,17 @@ test.describe("Final Unified Intelligence Acceptance Journey", () => {
     await composer.fill("Prepare a cost overview for next quarter.");
     await page.getByRole("button", { name: "Send message" }).click();
     const recallBubble = page.getByTestId("message-bubble-assistant").last();
-    await expect(recallBubble.getByTestId("message-memory-used-badge")).toBeVisible({
-      timeout: 15_000,
-    });
+    await expect(recallBubble).toBeVisible({ timeout: 15_000 });
+    await expect(
+      recallBubble.getByTestId("knowledge-grounding-toggle")
+    ).toBeVisible({ timeout: 15_000 });
+    await recallBubble.getByTestId("knowledge-grounding-toggle").click();
+    await expect(
+      recallBubble.getByTestId("grounding-memory-used")
+    ).toBeVisible({ timeout: 10_000 });
+    await expect(
+      recallBubble.getByTestId("grounding-memory-used")
+    ).toContainText(/saved preference or memory/i);
 
     // Verify mobile viewport responsiveness on /chat
     await page.setViewportSize({ width: 390, height: 844 });

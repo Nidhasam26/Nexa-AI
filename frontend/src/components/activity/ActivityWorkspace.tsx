@@ -188,8 +188,8 @@ export function ActivityWorkspace() {
   if (authStatus === "loading") {
     return (
       <div className="space-y-4">
-        <div className="h-24 animate-pulse rounded-2xl border border-slate-800/80 bg-[#0d152c]/70" />
-        <div className="h-64 animate-pulse rounded-2xl border border-slate-800/80 bg-[#0d152c]/60" />
+        <div className="h-24 animate-pulse rounded-2xl border border-[var(--nexa-border)] bg-[var(--nexa-surface)]" />
+        <div className="h-64 animate-pulse rounded-2xl border border-[var(--nexa-border)] bg-[var(--nexa-surface)]" />
       </div>
     );
   }
@@ -198,10 +198,10 @@ export function ActivityWorkspace() {
     return (
       <div className="mx-auto max-w-md py-6" data-testid="activity-auth-gate">
         <div className="mb-5 text-center">
-          <h1 className="text-2xl font-semibold text-white">
+          <h1 className="text-2xl font-semibold text-[var(--nexa-text-heading)]">
             Activity & History
           </h1>
-          <p className="mt-1 text-sm text-slate-400">
+          <p className="mt-1 text-sm text-[var(--nexa-text-muted)]">
             Sign in to view your real conversation timeline, knowledge updates,
             and rule changes.
           </p>
@@ -215,14 +215,14 @@ export function ActivityWorkspace() {
     <div data-testid="activity-workspace" className="space-y-6">
       <div className="nexa-panel flex flex-wrap items-start justify-between gap-4 p-5 sm:p-6">
         <div>
-          <span className="inline-flex items-center gap-1.5 rounded-full border border-cyan-400/30 bg-cyan-500/10 px-2.5 py-0.5 text-[10px] font-semibold uppercase tracking-[0.12em] text-cyan-200">
+          <span className="inline-flex items-center gap-1.5 rounded-full border border-sky-500/25 bg-sky-500/10 px-2.5 py-0.5 text-[10px] font-semibold uppercase tracking-[0.12em] text-sky-700 dark:border-cyan-400/30 dark:bg-cyan-500/10 dark:text-cyan-200">
             <IconActivity className="h-3.5 w-3.5" />
             Workspace Timeline
           </span>
-          <h1 className="mt-2 text-2xl font-semibold tracking-tight text-white">
+          <h1 className="mt-2 text-2xl font-semibold tracking-tight text-[var(--nexa-text-heading)]">
             Activity & History
           </h1>
-          <p className="mt-1 max-w-2xl text-sm text-slate-300">
+          <p className="mt-1 max-w-2xl text-sm text-[var(--nexa-text-secondary)]">
             Chronological log of your real Nexa-AI conversations, ingested
             knowledge sources, and active reasoning rules.
           </p>
@@ -277,7 +277,7 @@ export function ActivityWorkspace() {
               className={
                 active
                   ? "nexa-btn-primary px-3.5 py-2 text-xs"
-                  : "rounded-xl border border-slate-800/90 bg-[#0b1328]/80 px-3.5 py-2 text-xs font-medium text-slate-300 transition hover:border-slate-700 hover:text-white"
+                  : "nexa-btn-secondary px-3.5 py-2 text-xs"
               }
             >
               {tab.label}
@@ -289,22 +289,22 @@ export function ActivityWorkspace() {
       {errorBanner && (
         <div
           role="status"
-          className="rounded-xl border border-amber-500/35 bg-amber-950/30 px-4 py-3 text-xs text-amber-200"
+          className="rounded-xl border border-amber-500/35 bg-amber-50 px-4 py-3 text-xs text-amber-800 dark:bg-amber-950/30 dark:text-amber-200"
         >
           {errorBanner}
         </div>
       )}
 
       {loading && entries.length === 0 ? (
-        <div className="nexa-panel p-8 text-center text-xs text-slate-400">
+        <div className="nexa-panel p-8 text-center text-xs text-[var(--nexa-text-muted)]">
           Loading workspace history...
         </div>
       ) : filteredEntries.length === 0 ? (
         <div className="nexa-panel p-8 text-center">
-          <p className="text-sm font-semibold text-white">
+          <p className="text-sm font-semibold text-[var(--nexa-text-heading)]">
             No matching activity yet
           </p>
-          <p className="mt-1 text-xs text-slate-400">
+          <p className="mt-1 text-xs text-[var(--nexa-text-muted)]">
             Start a conversation, acquire knowledge, or define a rule to populate
             your timeline.
           </p>
@@ -329,10 +329,10 @@ export function ActivityWorkspace() {
                 <span
                   className={
                     item.category === "conversation"
-                      ? "mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-blue-400/30 bg-blue-500/10 text-blue-300"
+                      ? "mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-blue-500/30 bg-blue-500/10 text-blue-700 dark:border-blue-400/30 dark:text-blue-300"
                       : item.category === "source"
-                        ? "mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-cyan-400/30 bg-cyan-500/10 text-cyan-300"
-                        : "mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-indigo-400/30 bg-indigo-500/10 text-indigo-300"
+                        ? "mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-sky-500/30 bg-sky-500/10 text-sky-700 dark:border-cyan-400/30 dark:text-cyan-300"
+                        : "mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-indigo-500/30 bg-indigo-500/10 text-indigo-700 dark:border-indigo-400/30 dark:text-indigo-300"
                   }
                 >
                   {item.category === "conversation" ? (
@@ -345,21 +345,21 @@ export function ActivityWorkspace() {
                 </span>
                 <div className="min-w-0">
                   <div className="flex flex-wrap items-center gap-2">
-                    <p className="truncate text-sm font-semibold text-white">
+                    <p className="truncate text-sm font-semibold text-[var(--nexa-text-heading)]">
                       {item.title}
                     </p>
-                    <span className="rounded-full border border-slate-700/80 bg-[#070c1b] px-2 py-0.5 text-[10px] font-medium text-slate-300">
+                    <span className="rounded-full border border-[var(--nexa-border)] bg-[var(--nexa-inset)] px-2 py-0.5 text-[10px] font-medium text-[var(--nexa-text-secondary)]">
                       {item.statusLabel}
                     </span>
                   </div>
-                  <p className="mt-0.5 text-xs text-slate-400">
+                  <p className="mt-0.5 text-xs text-[var(--nexa-text-muted)]">
                     {item.subtitle}
                   </p>
                 </div>
               </div>
 
               <div className="flex items-center gap-3">
-                <span className="nexa-tabular text-[11px] text-slate-400">
+                <span className="nexa-tabular text-[11px] text-[var(--nexa-text-muted)]">
                   {item.timestamp
                     ? new Date(item.timestamp).toLocaleString()
                     : "—"}

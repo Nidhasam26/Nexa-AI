@@ -173,22 +173,22 @@ export function DashboardOverview() {
       {authStatus !== "authenticated" || !user ? (
         <>
           <section className="nexa-panel relative overflow-hidden p-6 sm:p-10">
-            <div className="pointer-events-none absolute -right-24 -top-24 h-72 w-72 rounded-full bg-blue-500/12 blur-3xl" />
-            <div className="pointer-events-none absolute -bottom-24 left-1/3 h-64 w-64 rounded-full bg-cyan-400/10 blur-3xl" />
+            <div className="pointer-events-none absolute -right-24 -top-24 h-72 w-72 rounded-full bg-blue-500/10 blur-3xl dark:bg-blue-500/12" />
+            <div className="pointer-events-none absolute -bottom-24 left-1/3 h-64 w-64 rounded-full bg-sky-400/10 blur-3xl dark:bg-cyan-400/10" />
 
             <div className="relative grid gap-8 lg:grid-cols-[minmax(0,1.25fr)_minmax(0,0.95fr)] lg:items-center">
               <div className="space-y-5">
-                <div className="inline-flex items-center gap-2 rounded-full border border-cyan-400/30 bg-cyan-500/10 px-3 py-1 text-[11px] font-semibold uppercase tracking-[0.14em] text-cyan-200">
+                <div className="inline-flex items-center gap-2 rounded-full border border-sky-500/25 bg-sky-500/10 px-3 py-1 text-[11px] font-semibold uppercase tracking-[0.14em] text-sky-700 dark:border-cyan-400/30 dark:bg-cyan-500/10 dark:text-cyan-200">
                   <NexaMark className="h-4 w-4" />
                   NEXA-AI · Beyond Artificial Conversation
                 </div>
 
-                <h1 className="text-3xl font-semibold tracking-tight text-white sm:text-5xl sm:leading-[1.1]">
+                <h1 className="text-3xl font-semibold tracking-tight text-[var(--nexa-text-heading)] sm:text-5xl sm:leading-[1.1]">
                   One intelligent assistant backed by structured knowledge and
                   deterministic rules.
                 </h1>
 
-                <p className="max-w-2xl text-sm leading-relaxed text-slate-300 sm:text-base">
+                <p className="max-w-2xl text-sm leading-relaxed text-[var(--nexa-text-secondary)] sm:text-base">
                   Ask questions, upload organization documents, encode exact IF
                   then THEN logic, and inspect every verified fact, derived
                   conclusion, and provenance citation in one unified workspace.
@@ -212,18 +212,18 @@ export function DashboardOverview() {
                   </Link>
                   <Link
                     href="/chat"
-                    className="inline-flex items-center gap-2 rounded-xl border border-slate-700/70 bg-slate-900/50 px-4 py-2.5 text-sm font-medium text-slate-200 transition hover:border-slate-500 hover:text-white"
+                    className="nexa-btn-secondary px-4 py-2.5 text-sm"
                   >
-                    <IconChat className="h-4 w-4 text-cyan-300" />
+                    <IconChat className="h-4 w-4 text-[var(--nexa-accent)]" />
                     Open Chat
                   </Link>
                 </div>
 
-                <div className="flex flex-wrap items-center gap-3 pt-2 text-xs text-slate-400">
-                  <span className="inline-flex items-center gap-1.5 rounded-lg border border-slate-800/90 bg-[#070c1b]/90 px-3 py-1.5">
+                <div className="flex flex-wrap items-center gap-3 pt-2 text-xs text-[var(--nexa-text-muted)]">
+                  <span className="nexa-inset inline-flex items-center gap-1.5 px-3 py-1.5">
                     <span
                       className={`h-2 w-2 rounded-full ${
-                        systemStatus ? "bg-emerald-400" : "bg-amber-400"
+                        systemStatus ? "bg-emerald-500 dark:bg-emerald-400" : "bg-amber-500 dark:bg-amber-400"
                       }`}
                     />
                     {systemStatus === "ok"
@@ -232,21 +232,21 @@ export function DashboardOverview() {
                         ? "Core Engine Online"
                         : "Auth-ready local intelligence workspace"}
                   </span>
-                  <span className="rounded-lg border border-slate-800/90 bg-[#070c1b]/90 px-3 py-1.5">
+                  <span className="nexa-inset px-3 py-1.5">
                     Provider-independent reasoning engine
                   </span>
-                  <span className="rounded-lg border border-slate-800/90 bg-[#070c1b]/90 px-3 py-1.5">
+                  <span className="nexa-inset px-3 py-1.5">
                     Full evidence provenance
                   </span>
                 </div>
               </div>
 
               <div className="nexa-inset space-y-3 p-5">
-                <div className="flex items-center justify-between border-b border-slate-800/80 pb-3">
-                  <span className="text-xs font-semibold uppercase tracking-[0.12em] text-cyan-300">
+                <div className="flex items-center justify-between border-b border-[var(--nexa-border)] pb-3">
+                  <span className="text-xs font-semibold uppercase tracking-[0.12em] text-[var(--nexa-accent-text)]">
                     Intelligence Pipeline
                   </span>
-                  <span className="rounded-full border border-blue-400/30 bg-blue-500/10 px-2.5 py-0.5 text-[11px] font-medium text-blue-200">
+                  <span className="rounded-full border border-blue-500/25 bg-blue-500/10 px-2.5 py-0.5 text-[11px] font-medium text-blue-700 dark:border-blue-400/30 dark:text-blue-200">
                     5-Stage Architecture
                   </span>
                 </div>
@@ -255,16 +255,16 @@ export function DashboardOverview() {
                   {PIPELINE_STEPS.map((item) => (
                     <li
                       key={item.step}
-                      className="flex items-start gap-3 rounded-xl border border-slate-800/80 bg-[#0a1124]/90 px-3.5 py-2.5"
+                      className="flex items-start gap-3 rounded-xl border border-[var(--nexa-border)] bg-[var(--nexa-surface)] px-3.5 py-2.5"
                     >
-                      <span className="nexa-tabular mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-md border border-cyan-400/30 bg-cyan-500/10 text-[11px] font-semibold text-cyan-300">
+                      <span className="nexa-tabular mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-md border border-[var(--nexa-border-accent)] bg-[var(--nexa-accent-soft)] text-[11px] font-semibold text-[var(--nexa-accent-text)]">
                         {item.step}
                       </span>
                       <div className="min-w-0">
-                        <p className="text-xs font-semibold text-white">
+                        <p className="text-xs font-semibold text-[var(--nexa-text-heading)]">
                           {item.title}
                         </p>
-                        <p className="mt-0.5 text-[11px] leading-relaxed text-slate-400">
+                        <p className="mt-0.5 text-[11px] leading-relaxed text-[var(--nexa-text-muted)]">
                           {item.detail}
                         </p>
                       </div>
@@ -277,52 +277,52 @@ export function DashboardOverview() {
 
           <section className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
             <div className="nexa-panel p-5">
-              <div className="mb-3 flex h-9 w-9 items-center justify-center rounded-xl border border-blue-400/30 bg-blue-500/10 text-blue-300">
+              <div className="mb-3 flex h-9 w-9 items-center justify-center rounded-xl border border-blue-500/25 bg-blue-500/10 text-blue-700 dark:border-blue-400/30 dark:text-blue-300">
                 <IconChat className="h-4.5 w-4.5" />
               </div>
-              <h2 className="text-sm font-semibold text-white">
+              <h2 className="text-sm font-semibold text-[var(--nexa-text-heading)]">
                 Unified Intent Routing
               </h2>
-              <p className="mt-1.5 text-xs leading-relaxed text-slate-400">
+              <p className="mt-1.5 text-xs leading-relaxed text-[var(--nexa-text-muted)]">
                 Ask naturally without picking bots or configuring modes. Nexa-AI
                 routes between facts, rules, documents, and general help.
               </p>
             </div>
 
             <div className="nexa-panel p-5">
-              <div className="mb-3 flex h-9 w-9 items-center justify-center rounded-xl border border-cyan-400/30 bg-cyan-500/10 text-cyan-300">
+              <div className="mb-3 flex h-9 w-9 items-center justify-center rounded-xl border border-sky-500/25 bg-sky-500/10 text-sky-700 dark:border-cyan-400/30 dark:text-cyan-300">
                 <IconKnowledge className="h-4.5 w-4.5" />
               </div>
-              <h2 className="text-sm font-semibold text-white">
+              <h2 className="text-sm font-semibold text-[var(--nexa-text-heading)]">
                 Structured Knowledge Graph
               </h2>
-              <p className="mt-1.5 text-xs leading-relaxed text-slate-400">
+              <p className="mt-1.5 text-xs leading-relaxed text-[var(--nexa-text-muted)]">
                 Store entities, subject-relation-object triples, Markdown notes,
                 CSV imports, and JSON bundles with strict source attribution.
               </p>
             </div>
 
             <div className="nexa-panel p-5">
-              <div className="mb-3 flex h-9 w-9 items-center justify-center rounded-xl border border-indigo-400/30 bg-indigo-500/10 text-indigo-300">
+              <div className="mb-3 flex h-9 w-9 items-center justify-center rounded-xl border border-indigo-500/25 bg-indigo-500/10 text-indigo-700 dark:border-indigo-400/30 dark:text-indigo-300">
                 <IconRules className="h-4.5 w-4.5" />
               </div>
-              <h2 className="text-sm font-semibold text-white">
+              <h2 className="text-sm font-semibold text-[var(--nexa-text-heading)]">
                 Deterministic Rule Engine
               </h2>
-              <p className="mt-1.5 text-xs leading-relaxed text-slate-400">
+              <p className="mt-1.5 text-xs leading-relaxed text-[var(--nexa-text-muted)]">
                 Define declarative Datalog-style IF then THEN rules for alerts,
                 compliance checks, derived conclusions, and conflict detection.
               </p>
             </div>
 
             <div className="nexa-panel p-5">
-              <div className="mb-3 flex h-9 w-9 items-center justify-center rounded-xl border border-emerald-400/30 bg-emerald-500/10 text-emerald-300">
+              <div className="mb-3 flex h-9 w-9 items-center justify-center rounded-xl border border-emerald-500/25 bg-emerald-500/10 text-emerald-700 dark:border-emerald-400/30 dark:text-emerald-300">
                 <IconShieldCheck className="h-4.5 w-4.5" />
               </div>
-              <h2 className="text-sm font-semibold text-white">
+              <h2 className="text-sm font-semibold text-[var(--nexa-text-heading)]">
                 Transparent Provenance
               </h2>
-              <p className="mt-1.5 text-xs leading-relaxed text-slate-400">
+              <p className="mt-1.5 text-xs leading-relaxed text-[var(--nexa-text-muted)]">
                 Every grounded response exposes its used facts, tool traces,
                 confidence levels, contradictions, and source records.
               </p>
@@ -336,25 +336,25 @@ export function DashboardOverview() {
             <div className="relative flex flex-wrap items-start justify-between gap-4">
               <div className="max-w-3xl space-y-2.5">
                 <div className="flex flex-wrap items-center gap-2">
-                  <span className="inline-flex items-center gap-1.5 rounded-full border border-cyan-400/30 bg-cyan-500/10 px-3 py-1 text-[11px] font-semibold uppercase tracking-[0.12em] text-cyan-200">
+                  <span className="inline-flex items-center gap-1.5 rounded-full border border-[var(--nexa-border-accent)] bg-[var(--nexa-accent-soft)] px-3 py-1 text-[11px] font-semibold uppercase tracking-[0.12em] text-[var(--nexa-accent-soft-text)]">
                     <span
                       className={`h-2 w-2 rounded-full ${
-                        systemStatus ? "bg-emerald-400" : "bg-sky-400"
+                        systemStatus ? "bg-emerald-500 dark:bg-emerald-400" : "bg-[var(--nexa-accent)]"
                       }`}
                     />
                     Nexa-AI Active · Unified Intelligence
                   </span>
                   {systemStatus && (
-                    <span className="rounded-full border border-emerald-400/30 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-medium text-emerald-200">
+                    <span className="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-medium text-emerald-700 dark:text-emerald-200">
                       {systemStatus === "ok" ? "System Ready" : "Core Engine Online"}
                     </span>
                   )}
                 </div>
 
-                <h1 className="text-2xl font-semibold tracking-tight text-white sm:text-3xl">
+                <h1 className="text-2xl font-semibold tracking-tight text-[var(--nexa-text-heading)] sm:text-3xl">
                   Welcome back, {user.display_name}
                 </h1>
-                <p className="text-sm leading-relaxed text-slate-300">
+                <p className="text-sm leading-relaxed text-[var(--nexa-text-secondary)]">
                   Manage your private knowledge base, configure declarative
                   reasoning rules, and ask Nexa-AI grounded questions with full
                   evidence provenance.
@@ -374,7 +374,7 @@ export function DashboardOverview() {
                   href="/knowledge"
                   className="nexa-btn-secondary px-4 py-2 text-xs sm:text-sm"
                 >
-                  <IconPlus className="h-4 w-4 text-cyan-300" />
+                  <IconPlus className="h-4 w-4 text-[var(--nexa-accent)]" />
                   Add Knowledge
                 </Link>
               </div>
@@ -384,7 +384,7 @@ export function DashboardOverview() {
           {loadError && (
             <div
               role="status"
-              className="rounded-xl border border-amber-500/35 bg-amber-950/30 px-4 py-3 text-xs text-amber-200"
+              className="rounded-xl border border-amber-500/35 bg-amber-50 px-4 py-3 text-xs text-amber-800 dark:bg-amber-950/30 dark:text-amber-200"
             >
               {loadError}
             </div>
@@ -396,84 +396,84 @@ export function DashboardOverview() {
           >
             <Link
               href="/knowledge"
-              className="nexa-panel group p-5 transition hover:border-cyan-400/45"
+              className="nexa-panel group p-5 transition hover:border-[var(--nexa-border-accent)]"
             >
               <div className="flex items-center justify-between">
-                <p className="text-xs font-medium text-slate-400">
+                <p className="text-xs font-medium text-[var(--nexa-text-muted)]">
                   Knowledge Sources
                 </p>
-                <IconKnowledge className="h-4 w-4 text-cyan-300" />
+                <IconKnowledge className="h-4 w-4 text-[var(--nexa-accent)]" />
               </div>
               <p
                 data-testid="dashboard-stat-sources"
-                className="nexa-tabular mt-2 text-3xl font-semibold text-white"
+                className="nexa-tabular mt-2 text-3xl font-semibold text-[var(--nexa-text-heading)]"
               >
                 {formatMetric(metrics.sourceCount)}
               </p>
-              <p className="mt-1 text-[11px] text-slate-400 group-hover:text-cyan-200">
-                Active documents, CSVs & bundles
+              <p className="mt-1 text-[11px] text-[var(--nexa-text-muted)] group-hover:text-[var(--nexa-accent-text)]">
+                Active documents, CSVs &amp; bundles
               </p>
             </Link>
 
             <Link
               href="/knowledge?tab=facts"
-              className="nexa-panel group p-5 transition hover:border-emerald-400/45"
+              className="nexa-panel group p-5 transition hover:border-emerald-500/45"
             >
               <div className="flex items-center justify-between">
-                <p className="text-xs font-medium text-slate-400">
+                <p className="text-xs font-medium text-[var(--nexa-text-muted)]">
                   Structured Facts
                 </p>
-                <IconShieldCheck className="h-4 w-4 text-emerald-300" />
+                <IconShieldCheck className="h-4 w-4 text-emerald-600 dark:text-emerald-300" />
               </div>
               <p
                 data-testid="dashboard-stat-facts"
-                className="nexa-tabular mt-2 text-3xl font-semibold text-white"
+                className="nexa-tabular mt-2 text-3xl font-semibold text-[var(--nexa-text-heading)]"
               >
                 {formatMetric(metrics.factCount)}
               </p>
-              <p className="mt-1 text-[11px] text-slate-400 group-hover:text-emerald-200">
-                Inspect & verify provenance
+              <p className="mt-1 text-[11px] text-[var(--nexa-text-muted)] group-hover:text-emerald-700 dark:group-hover:text-emerald-200">
+                Inspect &amp; verify provenance
               </p>
             </Link>
 
             <Link
               href="/rules"
-              className="nexa-panel group p-5 transition hover:border-indigo-400/45"
+              className="nexa-panel group p-5 transition hover:border-indigo-500/45"
             >
               <div className="flex items-center justify-between">
-                <p className="text-xs font-medium text-slate-400">
+                <p className="text-xs font-medium text-[var(--nexa-text-muted)]">
                   Reasoning Rules
                 </p>
-                <IconRules className="h-4 w-4 text-indigo-300" />
+                <IconRules className="h-4 w-4 text-indigo-600 dark:text-indigo-300" />
               </div>
               <p
                 data-testid="dashboard-stat-rules"
-                className="nexa-tabular mt-2 text-3xl font-semibold text-white"
+                className="nexa-tabular mt-2 text-3xl font-semibold text-[var(--nexa-text-heading)]"
               >
                 {formatMetric(metrics.ruleCount)}
               </p>
-              <p className="mt-1 text-[11px] text-slate-400 group-hover:text-indigo-200">
-                Active deterministic IF -&gt; THEN logic
+              <p className="mt-1 text-[11px] text-[var(--nexa-text-muted)] group-hover:text-indigo-700 dark:group-hover:text-indigo-200">
+                Active deterministic IF → THEN logic
               </p>
             </Link>
 
             <Link
               href="/chat"
-              className="nexa-panel group p-5 transition hover:border-blue-400/45"
+              className="nexa-panel group p-5 transition hover:border-blue-500/45"
             >
               <div className="flex items-center justify-between">
-                <p className="text-xs font-medium text-slate-400">
+                <p className="text-xs font-medium text-[var(--nexa-text-muted)]">
                   Conversations
                 </p>
-                <IconChat className="h-4 w-4 text-blue-300" />
+                <IconChat className="h-4 w-4 text-blue-600 dark:text-blue-300" />
               </div>
               <p
                 data-testid="dashboard-stat-conversations"
-                className="nexa-tabular mt-2 text-3xl font-semibold text-white"
+                className="nexa-tabular mt-2 text-3xl font-semibold text-[var(--nexa-text-heading)]"
               >
                 {formatMetric(metrics.conversationCount)}
               </p>
-              <p className="mt-1 text-[11px] text-slate-400 group-hover:text-blue-200">
+              <p className="mt-1 text-[11px] text-[var(--nexa-text-muted)] group-hover:text-blue-700 dark:group-hover:text-blue-200">
                 Resume or start unified chat
               </p>
             </Link>
@@ -485,16 +485,16 @@ export function DashboardOverview() {
           >
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
-                <h2 className="text-sm font-semibold text-white">
+                <h2 className="text-sm font-semibold text-[var(--nexa-text-heading)]">
                   Unified Intelligent Workflow
                 </h2>
-                <p className="mt-1 text-xs text-slate-400">
+                <p className="mt-1 text-xs text-[var(--nexa-text-muted)]">
                   Three steps to get verified, rule-checked answers from Nexa-AI.
                 </p>
               </div>
               <Link
                 href="/activity"
-                className="inline-flex items-center gap-1.5 text-xs font-medium text-cyan-300 hover:underline"
+                className="inline-flex items-center gap-1.5 text-xs font-medium text-[var(--nexa-accent-text)] hover:underline"
               >
                 <IconActivity className="h-3.5 w-3.5" />
                 View full activity history
@@ -504,20 +504,20 @@ export function DashboardOverview() {
             <div className="mt-4 grid gap-3 md:grid-cols-3">
               <div className="nexa-inset flex flex-col justify-between p-4">
                 <div>
-                  <span className="inline-flex items-center rounded-md border border-cyan-400/30 bg-cyan-500/10 px-2 py-0.5 text-[11px] font-semibold text-cyan-200">
+                  <span className="inline-flex items-center rounded-md border border-sky-500/25 bg-sky-500/10 px-2 py-0.5 text-[11px] font-semibold text-sky-700 dark:border-cyan-400/30 dark:text-cyan-200">
                     Step 1
                   </span>
-                  <h3 className="mt-2 text-sm font-semibold text-white">
+                  <h3 className="mt-2 text-sm font-semibold text-[var(--nexa-text-heading)]">
                     Add Knowledge
                   </h3>
-                  <p className="mt-1 text-xs leading-relaxed text-slate-400">
+                  <p className="mt-1 text-xs leading-relaxed text-[var(--nexa-text-muted)]">
                     Ingest JSON bundles, CSV triples, or Markdown notes in the
                     Knowledge Base to establish facts with source proof.
                   </p>
                 </div>
                 <Link
                   href="/knowledge"
-                  className="mt-3 inline-flex items-center gap-1 text-xs font-semibold text-cyan-300 hover:text-cyan-200"
+                  className="mt-3 inline-flex items-center gap-1 text-xs font-semibold text-[var(--nexa-accent-text)] hover:underline"
                 >
                   Open Knowledge Base
                   <IconArrowRight className="h-3.5 w-3.5" />
@@ -526,20 +526,20 @@ export function DashboardOverview() {
 
               <div className="nexa-inset flex flex-col justify-between p-4">
                 <div>
-                  <span className="inline-flex items-center rounded-md border border-indigo-400/30 bg-indigo-500/10 px-2 py-0.5 text-[11px] font-semibold text-indigo-200">
+                  <span className="inline-flex items-center rounded-md border border-indigo-500/25 bg-indigo-500/10 px-2 py-0.5 text-[11px] font-semibold text-indigo-700 dark:border-indigo-400/30 dark:text-indigo-200">
                     Step 2
                   </span>
-                  <h3 className="mt-2 text-sm font-semibold text-white">
+                  <h3 className="mt-2 text-sm font-semibold text-[var(--nexa-text-heading)]">
                     Define Rules
                   </h3>
-                  <p className="mt-1 text-xs leading-relaxed text-slate-400">
+                  <p className="mt-1 text-xs leading-relaxed text-[var(--nexa-text-muted)]">
                     Build IF then THEN rules and test forward deterministic
                     inference before enabling them across conversations.
                   </p>
                 </div>
                 <Link
                   href="/rules"
-                  className="mt-3 inline-flex items-center gap-1 text-xs font-semibold text-indigo-300 hover:text-indigo-200"
+                  className="mt-3 inline-flex items-center gap-1 text-xs font-semibold text-indigo-700 hover:underline dark:text-indigo-300"
                 >
                   Open Rules Studio
                   <IconArrowRight className="h-3.5 w-3.5" />
@@ -548,20 +548,20 @@ export function DashboardOverview() {
 
               <div className="nexa-inset flex flex-col justify-between p-4">
                 <div>
-                  <span className="inline-flex items-center rounded-md border border-blue-400/30 bg-blue-500/10 px-2 py-0.5 text-[11px] font-semibold text-blue-200">
+                  <span className="inline-flex items-center rounded-md border border-blue-500/25 bg-blue-500/10 px-2 py-0.5 text-[11px] font-semibold text-blue-700 dark:border-blue-400/30 dark:text-blue-200">
                     Step 3
                   </span>
-                  <h3 className="mt-2 text-sm font-semibold text-white">
+                  <h3 className="mt-2 text-sm font-semibold text-[var(--nexa-text-heading)]">
                     Ask Nexa-AI
                   </h3>
-                  <p className="mt-1 text-xs leading-relaxed text-slate-400">
+                  <p className="mt-1 text-xs leading-relaxed text-[var(--nexa-text-muted)]">
                     Chat naturally. Nexa-AI routes your intent, retrieves facts,
                     runs deterministic rules, and attaches live evidence.
                   </p>
                 </div>
                 <Link
                   href="/chat"
-                  className="mt-3 inline-flex items-center gap-1 text-xs font-semibold text-blue-300 hover:text-blue-200"
+                  className="mt-3 inline-flex items-center gap-1 text-xs font-semibold text-blue-700 hover:underline dark:text-blue-300"
                 >
                   Open Chat Workspace
                   <IconArrowRight className="h-3.5 w-3.5" />
@@ -576,12 +576,12 @@ export function DashboardOverview() {
               className="nexa-panel p-6"
             >
               <div className="flex items-center justify-between gap-2">
-                <h2 className="text-sm font-semibold text-white">
+                <h2 className="text-sm font-semibold text-[var(--nexa-text-heading)]">
                   Recent Conversations
                 </h2>
                 <Link
                   href="/chat"
-                  className="text-xs font-medium text-cyan-300 hover:underline"
+                  className="text-xs font-medium text-[var(--nexa-accent-text)] hover:underline"
                 >
                   Open Chat
                 </Link>
@@ -589,7 +589,7 @@ export function DashboardOverview() {
 
               {metrics.recentConversations.length === 0 ? (
                 <div className="nexa-inset mt-4 px-4 py-6 text-center">
-                  <p className="text-xs text-slate-300">
+                  <p className="text-xs text-[var(--nexa-text-secondary)]">
                     {loading
                       ? "Loading recent conversations..."
                       : "No active conversations yet. Start a conversation to interact with Nexa-AI."}
@@ -608,16 +608,16 @@ export function DashboardOverview() {
                   {metrics.recentConversations.map((conv) => (
                     <li
                       key={conv.id}
-                      className="flex items-center justify-between gap-3 rounded-xl border border-slate-800/90 bg-[#070c1b]/90 px-3.5 py-2.5"
+                      className="nexa-inset flex items-center justify-between gap-3 px-3.5 py-2.5"
                     >
                       <div className="min-w-0">
                         <Link
                           href={`/chat?conversation=${encodeURIComponent(conv.id)}`}
-                          className="block truncate text-xs font-medium text-slate-100 hover:text-cyan-300"
+                          className="block truncate text-xs font-medium text-[var(--nexa-text-heading)] hover:text-[var(--nexa-accent-text)]"
                         >
                           {conv.title || "Untitled conversation"}
                         </Link>
-                        <p className="mt-0.5 text-[11px] text-slate-400">
+                        <p className="mt-0.5 text-[11px] text-[var(--nexa-text-muted)]">
                           {conv.agent?.name
                             ? `Legacy thread (${conv.agent.name})`
                             : "Nexa-AI Unified Assistant"}
@@ -628,7 +628,7 @@ export function DashboardOverview() {
                       </div>
                       <Link
                         href={`/chat?conversation=${encodeURIComponent(conv.id)}`}
-                        className="shrink-0 rounded-lg border border-slate-700/80 px-2.5 py-1 text-[11px] font-medium text-slate-200 transition hover:border-cyan-400/50 hover:text-cyan-200"
+                        className="nexa-btn-secondary shrink-0 px-2.5 py-1 text-[11px]"
                       >
                         Resume
                       </Link>
@@ -643,19 +643,19 @@ export function DashboardOverview() {
               className="nexa-panel p-6"
             >
               <div className="flex items-center justify-between gap-2">
-                <h2 className="text-sm font-semibold text-white">
-                  Recent Knowledge & Rules
+                <h2 className="text-sm font-semibold text-[var(--nexa-text-heading)]">
+                  Recent Knowledge &amp; Rules
                 </h2>
                 <div className="flex items-center gap-3 text-xs">
                   <Link
                     href="/knowledge"
-                    className="font-medium text-cyan-300 hover:underline"
+                    className="font-medium text-[var(--nexa-accent-text)] hover:underline"
                   >
                     Knowledge
                   </Link>
                   <Link
                     href="/rules"
-                    className="font-medium text-indigo-300 hover:underline"
+                    className="font-medium text-indigo-700 hover:underline dark:text-indigo-300"
                   >
                     Rules
                   </Link>
@@ -664,7 +664,7 @@ export function DashboardOverview() {
 
               {metrics.recentSources.length === 0 &&
               metrics.recentRules.length === 0 ? (
-                <div className="nexa-inset mt-4 px-4 py-6 text-center text-xs text-slate-300">
+                <div className="nexa-inset mt-4 px-4 py-6 text-center text-xs text-[var(--nexa-text-secondary)]">
                   {loading
                     ? "Loading recent knowledge items..."
                     : "No knowledge sources or rules added yet."}
@@ -674,17 +674,17 @@ export function DashboardOverview() {
                   {metrics.recentSources.slice(0, 3).map((src) => (
                     <div
                       key={src.id}
-                      className="flex items-center justify-between gap-2 rounded-xl border border-slate-800/90 bg-[#070c1b]/90 px-3.5 py-2.5 text-xs"
+                      className="nexa-inset flex items-center justify-between gap-2 px-3.5 py-2.5 text-xs"
                     >
                       <div className="min-w-0">
-                        <p className="truncate font-medium text-white">
+                        <p className="truncate font-medium text-[var(--nexa-text-heading)]">
                           {src.title}
                         </p>
-                        <p className="mt-0.5 text-[11px] text-slate-400">
+                        <p className="mt-0.5 text-[11px] text-[var(--nexa-text-muted)]">
                           Source · {src.source_type}
                         </p>
                       </div>
-                      <span className="shrink-0 rounded-full border border-cyan-400/30 bg-cyan-500/10 px-2.5 py-0.5 text-[10px] font-medium text-cyan-200">
+                      <span className="shrink-0 rounded-full border border-[var(--nexa-border-accent)] bg-[var(--nexa-accent-soft)] px-2.5 py-0.5 text-[10px] font-medium text-[var(--nexa-accent-text)]">
                         {src.status}
                       </span>
                     </div>
@@ -692,17 +692,17 @@ export function DashboardOverview() {
                   {metrics.recentRules.slice(0, 3).map((rule) => (
                     <div
                       key={rule.id}
-                      className="flex items-center justify-between gap-2 rounded-xl border border-slate-800/90 bg-[#070c1b]/90 px-3.5 py-2.5 text-xs"
+                      className="nexa-inset flex items-center justify-between gap-2 px-3.5 py-2.5 text-xs"
                     >
                       <div className="min-w-0">
-                        <p className="truncate font-medium text-white">
+                        <p className="truncate font-medium text-[var(--nexa-text-heading)]">
                           {rule.name}
                         </p>
-                        <p className="mt-0.5 text-[11px] text-slate-400">
+                        <p className="mt-0.5 text-[11px] text-[var(--nexa-text-muted)]">
                           Rule · Priority {rule.priority}
                         </p>
                       </div>
-                      <span className="shrink-0 rounded-full border border-emerald-400/30 bg-emerald-500/10 px-2.5 py-0.5 text-[10px] font-medium text-emerald-200">
+                      <span className="shrink-0 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-200">
                         {rule.is_enabled ? "Enabled" : "Paused"}
                       </span>
                     </div>
@@ -712,18 +712,19 @@ export function DashboardOverview() {
             </div>
           </section>
 
-          <section className="nexa-inset flex flex-wrap items-center justify-between gap-3 px-5 py-3.5 text-xs text-slate-300">
+          <section className="nexa-inset flex flex-wrap items-center justify-between gap-3 px-5 py-3.5 text-xs text-[var(--nexa-text-secondary)]">
             <span className="inline-flex items-center gap-2">
-              <IconTool className="h-4 w-4 text-cyan-300" />
+              <IconTool className="h-4 w-4 text-[var(--nexa-accent)]" />
               All conversations automatically route through Nexa-AI Intent
               Understanding, Verified Facts, Deterministic Rules, and Controlled
               Tools.
             </span>
             <Link
               href="/account"
-              className="font-medium text-cyan-300 hover:underline"
+              className="inline-flex items-center gap-1 font-medium text-[var(--nexa-accent-text)] hover:underline"
             >
-              Manage Account & Sessions -&gt;
+              Manage Account &amp; Sessions
+              <IconArrowRight className="h-3.5 w-3.5" />
             </Link>
           </section>
         </>

@@ -1722,7 +1722,11 @@ class KnowledgeSemanticOutboxRepository:
             self._session.flush()
         return len(jobs)
 
-    def count_by_status(self) -> dict[OutboxStatus, int]:
+    def count_by_status(
+        self,
+        *,
+        source_ids: Sequence[uuid.UUID] | None = None,
+    ) -> dict[OutboxStatus, int]:
         """Return aggregate job counts keyed by outbox status."""
         counts: dict[OutboxStatus, int] = {
             "pending": 0,
@@ -1733,7 +1737,13 @@ class KnowledgeSemanticOutboxRepository:
         stmt = select(
             KnowledgeSemanticOutbox.status,
             func.count(KnowledgeSemanticOutbox.id),
-        ).group_by(KnowledgeSemanticOutbox.status)
+        )
+        if source_ids is not None:
+            id_list = list(source_ids)
+            if not id_list:
+                return counts
+            stmt = stmt.where(KnowledgeSemanticOutbox.source_id.in_(id_list))
+        stmt = stmt.group_by(KnowledgeSemanticOutbox.status)
         for status_val, cnt in self._session.execute(stmt).all():
             if status_val in counts:
                 counts[status_val] = int(cnt)

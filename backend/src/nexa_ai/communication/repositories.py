@@ -6,7 +6,7 @@ to ``ConversationService`` / ``UnitOfWork``.
 
 import uuid
 
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 
 from nexa_ai.communication.models import Conversation, ConversationStatus, Message
 from nexa_ai.core.exceptions import ValidationError
@@ -124,6 +124,48 @@ class MessageRepository(BaseRepository[Message, uuid.UUID]):
         newest_first = list(self._session.scalars(stmt).all())
         newest_first.reverse()
         return tuple(newest_first)
+
+    def get_for_conversation(
+        self,
+        message_id: uuid.UUID,
+        conversation_id: uuid.UUID,
+    ) -> Message | None:
+        """Fetch a single message strictly scoped to ``conversation_id``."""
+        stmt = self._base_select().where(
+            Message.id == message_id,
+            Message.conversation_id == conversation_id,
+        )
+        return self._execute_scalar_one_or_none(stmt)
+
+    def get_latest_for_conversation(
+        self,
+        conversation_id: uuid.UUID,
+    ) -> Message | None:
+        """Return the highest-sequence remaining message for ``conversation_id``."""
+        stmt = (
+            self._base_select()
+            .where(Message.conversation_id == conversation_id)
+            .order_by(Message.sequence_number.desc(), Message.id.desc())
+            .limit(1)
+        )
+        return self._execute_scalar_one_or_none(stmt)
+
+    def delete_from_sequence(
+        self,
+        conversation_id: uuid.UUID,
+        min_sequence: int,
+    ) -> int:
+        """Delete messages in ``conversation_id`` with ``sequence_number >= min_sequence``."""
+        stmt = delete(Message).where(
+            Message.conversation_id == conversation_id,
+            Message.sequence_number >= min_sequence,
+        )
+        result = self._session.execute(stmt)
+        return int(getattr(result, "rowcount", 0) or 0)
+
+    def delete_message_instance(self, message: Message) -> None:
+        """Delete a single persisted ``Message`` within the active unit of work."""
+        self._session.delete(message)
 
 
 __all__ = ["ConversationRepository", "MessageRepository"]

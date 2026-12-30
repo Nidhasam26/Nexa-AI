@@ -5,11 +5,14 @@ import type {
   Conversation,
   CreateConversationRequest,
   CreateTurnRequest,
+  DeleteMessageResponse,
   ListableConversationStatus,
   Message,
   TurnResponse,
   UpdateConversationAgentRequest,
   UpdateConversationTitleRequest,
+  UpdateMessageFeedbackRequest,
+  UpdateUserMessageRequest,
 } from "@/types/chat";
 
 export interface ListConversationsParams {
@@ -179,6 +182,51 @@ export function executeConversationTurn(
       body: payload,
       auth: true,
       timeoutMs: 60000,
+    }
+  );
+}
+
+export function setMessageFeedback(
+  conversationId: string,
+  messageId: string,
+  payload: UpdateMessageFeedbackRequest
+): Promise<Message> {
+  return apiRequest<Message>(
+    `/api/v1/conversations/${encodeURIComponent(conversationId)}/messages/${encodeURIComponent(messageId)}/feedback`,
+    {
+      method: "PATCH",
+      body: payload,
+      auth: true,
+    }
+  );
+}
+
+export function updateUserMessage(
+  conversationId: string,
+  messageId: string,
+  payload: UpdateUserMessageRequest
+): Promise<Message> {
+  return apiRequest<Message>(
+    `/api/v1/conversations/${encodeURIComponent(conversationId)}/messages/${encodeURIComponent(messageId)}`,
+    {
+      method: "PATCH",
+      body: payload,
+      auth: true,
+    }
+  );
+}
+
+export function deleteConversationMessage(
+  conversationId: string,
+  messageId: string,
+  options: { truncateFollowing?: boolean } = {}
+): Promise<DeleteMessageResponse> {
+  const query = options.truncateFollowing ? "?truncate_following=true" : "";
+  return apiRequest<DeleteMessageResponse>(
+    `/api/v1/conversations/${encodeURIComponent(conversationId)}/messages/${encodeURIComponent(messageId)}${query}`,
+    {
+      method: "DELETE",
+      auth: true,
     }
   );
 }

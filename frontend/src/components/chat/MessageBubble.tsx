@@ -1,21 +1,26 @@
 "use client";
 
 import dynamic from "next/dynamic";
-import { Fragment, useState } from "react";
+import { Fragment, useEffect, useRef, useState } from "react";
 import { type MascotMood, NexaMascot } from "@/components/brand/NexaMascot";
 import {
   extractAutonomousAcquisition,
   extractIntentRoute,
   extractKnowledgeGrounding,
   extractMemoryProposal,
-  extractMemoryUsage,
   extractResearchSummary,
   extractToolExecutions,
   extractVerificationSummary,
-  formatFriendlyIntentLabel,
-  parseActivatedRuleRef,
-  summarizeKnowledgeClassification,
 } from "@/lib/groundingMetadata";
+import {
+  copyTextToClipboard,
+  extractMessageEdited,
+  extractMessageFeedback,
+  extractReplyTo,
+  isSpeechSynthesisSupported,
+  speakResponseText,
+  stopSpeechSynthesis,
+} from "@/lib/messageActions";
 import {
   cancelAutonomousProposal,
   resolveAutonomousProposal,
@@ -31,7 +36,11 @@ import {
   type InlineMarkdownToken,
 } from "@/lib/markdownRenderer";
 import type { AgentScope } from "@/types/agent";
-import type { Message, ProviderModelMeta } from "@/types/chat";
+import type {
+  Message,
+  MessageFeedbackRating,
+  ProviderModelMeta,
+} from "@/types/chat";
 import type { EvidenceSectionKey } from "@/types/grounding";
 
 const KnowledgeEvidencePanel = dynamic(
@@ -42,12 +51,12 @@ const KnowledgeEvidencePanel = dynamic(
 );
 
 const CODE_TOKEN_CLASSES: Record<CodeTokenKind, string> = {
-  comment: "text-slate-500 italic",
-  string: "text-emerald-300",
-  keyword: "text-cyan-300 font-medium",
-  number: "text-amber-300",
-  type: "text-sky-300",
-  plain: "text-slate-200",
+  comment: "text-slate-500 dark:text-slate-400 italic",
+  string: "text-emerald-700 dark:text-emerald-300",
+  keyword: "text-sky-700 dark:text-cyan-300 font-medium",
+  number: "text-amber-700 dark:text-amber-300",
+  type: "text-blue-700 dark:text-sky-300",
+  plain: "text-slate-800 dark:text-slate-200",
 };
 
 function renderInlineTokens(tokens: InlineMarkdownToken[]): React.ReactNode {
@@ -59,26 +68,26 @@ function renderInlineTokens(tokens: InlineMarkdownToken[]): React.ReactNode {
         return (
           <code
             key={idx}
-            className="rounded bg-slate-800/90 px-1.5 py-0.5 font-mono text-[0.85em] text-cyan-300"
+            className="rounded-md border border-[var(--nexa-border)] bg-[var(--nexa-inset)] px-1.5 py-0.5 font-mono text-[0.84em] text-[var(--nexa-accent-text)]"
           >
             {token.value}
           </code>
         );
       case "strong":
         return (
-          <strong key={idx} className="font-semibold text-white">
+          <strong key={idx} className="font-semibold text-[var(--nexa-text-heading)]">
             {renderInlineTokens(token.children)}
           </strong>
         );
       case "em":
         return (
-          <em key={idx} className="italic text-slate-200">
+          <em key={idx} className="italic text-[var(--nexa-text-secondary)]">
             {renderInlineTokens(token.children)}
           </em>
         );
       case "strike":
         return (
-          <del key={idx} className="text-slate-400 line-through">
+          <del key={idx} className="text-[var(--nexa-text-muted)] line-through">
             {renderInlineTokens(token.children)}
           </del>
         );
@@ -89,7 +98,7 @@ function renderInlineTokens(tokens: InlineMarkdownToken[]): React.ReactNode {
             href={token.href}
             target="_blank"
             rel="noopener noreferrer"
-            className="text-cyan-300 underline decoration-cyan-400/50 underline-offset-2 transition hover:text-cyan-200"
+            className="text-[var(--nexa-accent-text)] underline decoration-sky-500/40 underline-offset-2 transition hover:text-[var(--nexa-accent)] dark:decoration-cyan-400/50"
           >
             {token.label}
           </a>
@@ -116,15 +125,15 @@ function CodeBlock({ language, code }: { language: string; code: string }) {
   };
 
   return (
-    <div className="my-3 overflow-hidden rounded-xl border border-slate-800 bg-slate-950/95">
-      <div className="flex items-center justify-between border-b border-slate-800/80 bg-slate-900/70 px-3.5 py-1.5 text-[11px]">
-        <span className="font-mono uppercase tracking-wider text-slate-400">
+    <div className="my-3.5 overflow-hidden rounded-xl border border-[var(--nexa-border)] bg-[var(--nexa-code-bg)]">
+      <div className="flex items-center justify-between border-b border-[var(--nexa-border)] bg-[var(--nexa-code-header)] px-3.5 py-1.5 text-[11px]">
+        <span className="font-mono uppercase tracking-wider text-[var(--nexa-text-muted)]">
           {language}
         </span>
         <button
           type="button"
           onClick={() => void handleCopy()}
-          className="rounded px-2 py-0.5 font-medium text-slate-400 transition hover:bg-slate-800 hover:text-slate-100"
+          className="rounded px-2 py-0.5 font-medium text-[var(--nexa-text-secondary)] transition hover:bg-[var(--nexa-surface-hover)] hover:text-[var(--nexa-text-heading)]"
         >
           {copied ? "Copied" : "Copy"}
         </button>
@@ -145,7 +154,7 @@ function CodeBlock({ language, code }: { language: string; code: string }) {
 function SafeMessageBody({ content }: { content: string }) {
   const blocks = parseMarkdownBlocks(content);
   return (
-    <div className="space-y-2.5 break-words text-[14.5px] leading-[1.65] text-slate-100">
+    <div className="space-y-3 break-words text-[14.5px] leading-[1.68] text-[var(--nexa-text)]">
       {blocks.map((block, idx) => {
         switch (block.kind) {
           case "code":
@@ -159,10 +168,10 @@ function SafeMessageBody({ content }: { content: string }) {
           case "heading": {
             const cls =
               block.level === 1
-                ? "text-base font-bold text-white pt-1"
+                ? "text-base font-bold text-[var(--nexa-text-heading)] pt-1.5"
                 : block.level === 2
-                  ? "text-[15px] font-semibold text-white pt-0.5"
-                  : "text-sm font-semibold text-cyan-100 pt-0.5";
+                  ? "text-[15px] font-semibold text-[var(--nexa-text-heading)] pt-1"
+                  : "text-sm font-semibold text-[var(--nexa-accent-text)] pt-0.5";
             return (
               <p key={idx} className={cls}>
                 {renderInlineTokens(parseInlineMarkdown(block.text))}
@@ -173,7 +182,7 @@ function SafeMessageBody({ content }: { content: string }) {
             return (
               <blockquote
                 key={idx}
-                className="border-l-2 border-cyan-400/50 bg-slate-900/50 py-1.5 pl-3 pr-2 text-xs leading-relaxed text-slate-300"
+                className="rounded-r-lg border-l-2 border-[var(--nexa-accent)] bg-[var(--nexa-inset)] py-2 pl-3.5 pr-3 text-xs leading-relaxed text-[var(--nexa-text-secondary)]"
               >
                 <div className="whitespace-pre-wrap">
                   {renderInlineTokens(parseInlineMarkdown(block.text))}
@@ -182,7 +191,7 @@ function SafeMessageBody({ content }: { content: string }) {
             );
           case "unordered-list":
             return (
-              <ul key={idx} className="list-disc space-y-1 pl-5 text-slate-200">
+              <ul key={idx} className="list-disc space-y-1.5 pl-5 text-[var(--nexa-text)]">
                 {block.items.map((item, i) => (
                   <li key={i}>{renderInlineTokens(parseInlineMarkdown(item))}</li>
                 ))}
@@ -190,7 +199,7 @@ function SafeMessageBody({ content }: { content: string }) {
             );
           case "ordered-list":
             return (
-              <ol key={idx} className="list-decimal space-y-1 pl-5 text-slate-200">
+              <ol key={idx} className="list-decimal space-y-1.5 pl-5 text-[var(--nexa-text)]">
                 {block.items.map((item, i) => (
                   <li key={i}>{renderInlineTokens(parseInlineMarkdown(item))}</li>
                 ))}
@@ -200,11 +209,11 @@ function SafeMessageBody({ content }: { content: string }) {
             return (
               <div
                 key={idx}
-                className="nexa-scroll my-2 overflow-x-auto rounded-lg border border-slate-400/20 bg-slate-950/70"
+                className="nexa-scroll my-2.5 overflow-x-auto rounded-xl border border-[var(--nexa-border)] bg-[var(--nexa-code-bg)]"
               >
                 <table className="w-full border-collapse text-left text-xs">
                   <thead>
-                    <tr className="border-b border-slate-400/20 bg-slate-900/75 text-slate-200">
+                    <tr className="border-b border-[var(--nexa-border)] bg-[var(--nexa-inset)] text-[var(--nexa-text-heading)]">
                       {block.headers.map((header, hIdx) => (
                         <th key={hIdx} className="px-3 py-2 font-semibold">
                           {renderInlineTokens(parseInlineMarkdown(header))}
@@ -212,9 +221,9 @@ function SafeMessageBody({ content }: { content: string }) {
                       ))}
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-slate-800/70 text-slate-300">
+                  <tbody className="divide-y divide-[var(--nexa-border)] text-[var(--nexa-text-secondary)]">
                     {block.rows.map((row, rIdx) => (
-                      <tr key={rIdx} className="hover:bg-slate-900/40">
+                      <tr key={rIdx} className="hover:bg-[var(--nexa-surface-hover)]">
                         {row.map((cell, cIdx) => (
                           <td key={cIdx} className="px-3 py-2 align-top">
                             {renderInlineTokens(parseInlineMarkdown(cell))}
@@ -227,7 +236,7 @@ function SafeMessageBody({ content }: { content: string }) {
               </div>
             );
           case "hr":
-            return <hr key={idx} className="border-slate-400/15" />;
+            return <hr key={idx} className="border-[var(--nexa-border)]" />;
           case "paragraph":
             return (
               <p key={idx} className="whitespace-pre-wrap">
@@ -288,7 +297,7 @@ export function extractAssistantMetadata(
       : undefined;
   const agentVersion =
     typeof meta.agent_version === "number" &&
-    Number.isInteger(meta.agent_version)
+      Number.isInteger(meta.agent_version)
       ? meta.agent_version
       : undefined;
   const agentScope: AgentScope | undefined =
@@ -322,15 +331,61 @@ function formatMessageTime(iso: string): string {
 interface MessageBubbleProps {
   message: Message;
   isOptimistic?: boolean;
+  isArchived?: boolean;
+  isBusyTurn?: boolean;
+  isHighlighted?: boolean;
   onRegenerate?: () => void;
+  onReply?: (message: Message) => void;
+  onShare?: (message: Message) => void;
+  onSetFeedback?: (
+    messageId: string,
+    rating: MessageFeedbackRating | null
+  ) => Promise<boolean>;
+  onEditMessage?: (messageId: string, content: string) => Promise<boolean>;
+  onEditAndResubmit?: (messageId: string, content: string) => Promise<boolean>;
+  onDeleteMessage?: (messageId: string) => Promise<boolean>;
+  onJumpToMessage?: (messageId: string) => void;
 }
 
 export function MessageBubble({
   message,
   isOptimistic = false,
+  isArchived = false,
+  isBusyTurn = false,
+  isHighlighted = false,
   onRegenerate,
+  onReply,
+  onShare,
+  onSetFeedback,
+  onEditMessage,
+  onEditAndResubmit,
+  onDeleteMessage,
+  onJumpToMessage,
 }: MessageBubbleProps) {
   const [copied, setCopied] = useState(false);
+  const [actionFeedback, setActionFeedback] = useState<string | null>(null);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [confirmingDelete, setConfirmingDelete] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [feedbackBusy, setFeedbackBusy] = useState(false);
+  const [editing, setEditing] = useState(false);
+  const [editDraft, setEditDraft] = useState(message.content);
+  const [editSaving, setEditSaving] = useState(false);
+  const [editError, setEditError] = useState<string | null>(null);
+  const [readingAloud, setReadingAloud] = useState(false);
+  const [speechSupported, setSpeechSupported] = useState(false);
+  const menuContainerRef = useRef<HTMLDivElement | null>(null);
+  const menuButtonRef = useRef<HTMLButtonElement | null>(null);
+  const editTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const readingAloudRef = useRef(false);
+
+  useEffect(() => {
+    setSpeechSupported(isSpeechSynthesisSupported());
+  }, []);
+
+  useEffect(() => {
+    readingAloudRef.current = readingAloud;
+  }, [readingAloud]);
   const [evidenceExpandSignal, setEvidenceExpandSignal] = useState<{
     seq: number;
     open: boolean;
@@ -344,56 +399,366 @@ export function MessageBubble({
   const [acqActionNote, setAcqActionNote] = useState<string | null>(null);
   const [acqError, setAcqError] = useState<string | null>(null);
 
-  const handleCopyMessage = async () => {
-    if (typeof navigator === "undefined" || !navigator.clipboard) {
+  useEffect(() => {
+    if (!editing) {
+      setEditDraft(message.content);
+    } else {
+      setTimeout(() => editTextareaRef.current?.focus(), 0);
+    }
+  }, [editing, message.content]);
+
+  useEffect(() => {
+    if (!menuOpen) {
       return;
     }
-    try {
-      await navigator.clipboard.writeText(message.content);
+    const items = menuContainerRef.current?.querySelectorAll<HTMLButtonElement>(
+      '[role="menuitem"]:not([disabled])'
+    );
+    items?.[0]?.focus();
+
+    const handleOutside = (event: MouseEvent) => {
+      if (
+        menuContainerRef.current &&
+        !menuContainerRef.current.contains(event.target as Node)
+      ) {
+        setMenuOpen(false);
+      }
+    };
+    const handleEscape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.stopPropagation();
+        setMenuOpen(false);
+        setTimeout(() => menuButtonRef.current?.focus(), 0);
+      }
+    };
+    window.addEventListener("mousedown", handleOutside);
+    window.addEventListener("keydown", handleEscape, true);
+    return () => {
+      window.removeEventListener("mousedown", handleOutside);
+      window.removeEventListener("keydown", handleEscape, true);
+    };
+  }, [menuOpen]);
+
+  useEffect(() => {
+    return () => {
+      if (readingAloudRef.current) {
+        stopSpeechSynthesis();
+      }
+    };
+  }, []);
+
+  const replyTo = extractReplyTo(message);
+  const currentFeedback = extractMessageFeedback(message);
+  const editedMeta = extractMessageEdited(message);
+
+  const showTempStatus = (label: string) => {
+    setActionFeedback(label);
+    setTimeout(() => {
+      setActionFeedback((curr) => (curr === label ? null : curr));
+    }, 2200);
+  };
+
+  const handleCopyMessage = async () => {
+    const ok = await copyTextToClipboard(message.content);
+    if (ok) {
       setCopied(true);
       setTimeout(() => setCopied(false), 1800);
-    } catch {
-      // Ignore clipboard failures.
+    } else {
+      showTempStatus("Clipboard unavailable");
+    }
+  };
+
+  const handleTriggerFeedback = async (rating: MessageFeedbackRating) => {
+    if (!onSetFeedback || feedbackBusy || isOptimistic) {
+      return;
+    }
+    setFeedbackBusy(true);
+    try {
+      const nextRating = currentFeedback?.rating === rating ? null : rating;
+      const ok = await onSetFeedback(message.id, nextRating);
+      if (!ok) {
+        showTempStatus("Could not save rating");
+      }
+    } finally {
+      setFeedbackBusy(false);
+    }
+  };
+
+  const handleConfirmDelete = async () => {
+    if (!onDeleteMessage || deleting || isBusyTurn) {
+      return;
+    }
+    setDeleting(true);
+    try {
+      const ok = await onDeleteMessage(message.id);
+      if (!ok) {
+        showTempStatus("Delete failed");
+      } else {
+        setConfirmingDelete(false);
+      }
+    } finally {
+      setDeleting(false);
+    }
+  };
+
+  const handleSaveUserEdit = async (resubmit: boolean) => {
+    const trimmed = editDraft.trim();
+    if (!trimmed) {
+      setEditError("Message cannot be empty.");
+      return;
+    }
+    if (editSaving || isBusyTurn) {
+      return;
+    }
+    setEditSaving(true);
+    setEditError(null);
+    try {
+      const fn = resubmit ? onEditAndResubmit : onEditMessage;
+      if (!fn) {
+        return;
+      }
+      const ok = await fn(message.id, trimmed);
+      if (ok) {
+        setEditing(false);
+      } else {
+        setEditError("Could not update this message.");
+      }
+    } finally {
+      setEditSaving(false);
+    }
+  };
+
+  const handleToggleReadAloud = () => {
+    if (!speechSupported) {
+      return;
+    }
+    if (readingAloud) {
+      stopSpeechSynthesis();
+      setReadingAloud(false);
+      return;
+    }
+    const started = speakResponseText(message.content, {
+      onEnd: () => setReadingAloud(false),
+      onError: () => {
+        setReadingAloud(false);
+        showTempStatus("Speech playback stopped");
+      },
+    });
+    if (started) {
+      setReadingAloud(true);
+      setMenuOpen(false);
+    } else {
+      showTempStatus("Speech unavailable");
     }
   };
 
   if (message.role === "user") {
+    const canModifyUserMessage =
+      !isOptimistic && !isArchived && !isBusyTurn;
     return (
       <div
+        id={`msg-${message.id}`}
         data-testid="message-bubble-user"
-        className="flex justify-end"
+        className={`group flex flex-col items-end transition ${isHighlighted ? "rounded-2xl ring-2 ring-[var(--nexa-accent)]/70 ring-offset-2 ring-offset-[var(--nexa-canvas)]" : ""
+          }`}
       >
         <div
+          style={{ background: "var(--nexa-user-bubble-bg)" }}
           className={
             isOptimistic
-              ? "max-w-[85%] rounded-2xl rounded-tr-xs border border-cyan-400/20 bg-gradient-to-br from-blue-600/20 to-cyan-500/10 px-4 py-3 text-slate-100 opacity-80 sm:max-w-[75%]"
-              : "max-w-[85%] rounded-2xl rounded-tr-xs border border-cyan-400/25 bg-gradient-to-br from-blue-600/25 via-blue-500/18 to-cyan-500/12 px-4 py-3 text-slate-100 shadow-xs sm:max-w-[75%]"
+              ? "max-w-[85%] rounded-2xl rounded-tr-sm border border-[var(--nexa-user-bubble-border)] px-4 py-3 text-[var(--nexa-user-bubble-text)] opacity-80 sm:max-w-[75%]"
+              : "max-w-[85%] rounded-2xl rounded-tr-sm border border-[var(--nexa-user-bubble-border)] px-4 py-3 text-[var(--nexa-user-bubble-text)] shadow-xs sm:max-w-[75%]"
           }
         >
-          <div className="whitespace-pre-wrap break-words text-sm leading-relaxed">
-            {message.content}
-          </div>
-          <div className="mt-1.5 flex items-center justify-end gap-2 text-[11px] text-blue-200/70">
+          {replyTo && (
+            <button
+              type="button"
+              data-testid="message-reply-quote"
+              onClick={() => onJumpToMessage?.(replyTo.message_id)}
+              className="mb-2 flex w-full flex-col items-start rounded-lg border-l-2 border-[var(--nexa-accent)] bg-black/5 px-2.5 py-1.5 text-left text-[11px] transition hover:bg-black/10 dark:bg-white/5 dark:hover:bg-white/10"
+            >
+              <span className="font-semibold text-[var(--nexa-accent-text)]">
+                Replying to {replyTo.role === "assistant" ? "NEXA-AI" : "You"}
+              </span>
+              <span className="line-clamp-2 text-[var(--nexa-text-secondary)]">
+                {replyTo.excerpt}
+              </span>
+            </button>
+          )}
+
+          {editing ? (
+            <div data-testid="user-edit-form" className="min-w-[240px] space-y-2 sm:min-w-[340px]">
+              <textarea
+                ref={editTextareaRef}
+                value={editDraft}
+                onChange={(event) => {
+                  setEditDraft(event.target.value);
+                  if (editError) setEditError(null);
+                }}
+                onKeyDown={(event) => {
+                  if (event.key === "Escape") {
+                    event.stopPropagation();
+                    setEditing(false);
+                    setEditError(null);
+                  }
+                }}
+                rows={3}
+                aria-label="Edit user message"
+                data-testid="user-edit-textarea"
+                className="nexa-scroll w-full resize-y rounded-lg border border-[var(--nexa-border-accent)] bg-[var(--nexa-surface-elevated)] px-3 py-2 text-sm text-[var(--nexa-text)] focus:outline-none"
+              />
+              {editError && (
+                <p className="text-xs text-rose-600 dark:text-rose-300">
+                  {editError}
+                </p>
+              )}
+              <div className="flex flex-wrap items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditing(false);
+                    setEditError(null);
+                  }}
+                  disabled={editSaving}
+                  className="rounded-lg border border-[var(--nexa-border-strong)] px-2.5 py-1 text-xs text-[var(--nexa-text-secondary)] hover:text-[var(--nexa-text-heading)]"
+                >
+                  Cancel
+                </button>
+                {onEditMessage && (
+                  <button
+                    type="button"
+                    data-testid="user-edit-save-button"
+                    disabled={editSaving || !editDraft.trim()}
+                    onClick={() => void handleSaveUserEdit(false)}
+                    className="nexa-btn-secondary rounded-lg px-2.5 py-1 text-xs disabled:opacity-50"
+                  >
+                    {editSaving ? "Saving..." : "Save edit"}
+                  </button>
+                )}
+                {onEditAndResubmit && (
+                  <button
+                    type="button"
+                    data-testid="user-edit-resubmit-button"
+                    disabled={editSaving || !editDraft.trim()}
+                    onClick={() => void handleSaveUserEdit(true)}
+                    className="nexa-btn-primary rounded-lg px-2.5 py-1 text-xs disabled:opacity-50"
+                  >
+                    {editSaving ? "Updating..." : "Save & Resubmit"}
+                  </button>
+                )}
+              </div>
+            </div>
+          ) : (
+            <div className="whitespace-pre-wrap break-words text-[14.5px] leading-relaxed">
+              {message.content}
+            </div>
+          )}
+
+          <div className="mt-1.5 flex items-center justify-end gap-2 text-[11px] text-[var(--nexa-accent-text)] opacity-85">
+            {editedMeta.edited && (
+              <span
+                data-testid="message-edited-badge"
+                title={editedMeta.editedAt ? `Edited ${editedMeta.editedAt}` : "Edited"}
+                className="font-mono text-[10px] font-medium opacity-95"
+              >
+                Edited
+              </span>
+            )}
             <span>{isOptimistic ? "Sending..." : formatMessageTime(message.created_at)}</span>
           </div>
         </div>
+
+        {!editing && (
+          <div className="mt-1 flex flex-wrap items-center justify-end gap-1 px-1 text-[11px] text-[var(--nexa-text-muted)]">
+            {actionFeedback && (
+              <span className="mr-1 text-[var(--nexa-accent-text)]">{actionFeedback}</span>
+            )}
+            {confirmingDelete ? (
+              <div
+                data-testid="user-delete-confirm"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/35 bg-rose-50 px-2 py-0.5 text-rose-800 dark:bg-rose-950/40 dark:text-rose-200"
+              >
+                <span>Delete message?</span>
+                <button
+                  type="button"
+                  data-testid="user-delete-confirm-button"
+                  disabled={deleting}
+                  onClick={() => void handleConfirmDelete()}
+                  className="font-semibold text-rose-700 hover:underline dark:text-rose-200"
+                >
+                  {deleting ? "Deleting..." : "Confirm"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmingDelete(false)}
+                  className="text-[var(--nexa-text-muted)] hover:underline"
+                >
+                  Cancel
+                </button>
+              </div>
+            ) : (
+              <div className="flex items-center gap-1 opacity-100 transition-opacity sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100">
+                <button
+                  type="button"
+                  data-testid="user-copy-button"
+                  onClick={() => void handleCopyMessage()}
+                  className="rounded-md px-1.5 py-0.5 transition hover:bg-[var(--nexa-surface-hover)] hover:text-[var(--nexa-text-heading)]"
+                >
+                  {copied ? "Copied" : "Copy"}
+                </button>
+                {onReply && !isArchived && !isOptimistic && (
+                  <button
+                    type="button"
+                    data-testid="user-reply-button"
+                    onClick={() => onReply(message)}
+                    className="rounded-md px-1.5 py-0.5 transition hover:bg-[var(--nexa-surface-hover)] hover:text-[var(--nexa-text-heading)]"
+                  >
+                    Reply
+                  </button>
+                )}
+                {canModifyUserMessage && onEditMessage && (
+                  <button
+                    type="button"
+                    data-testid="user-edit-button"
+                    onClick={() => {
+                      setEditDraft(message.content);
+                      setEditError(null);
+                      setEditing(true);
+                    }}
+                    className="rounded-md px-1.5 py-0.5 transition hover:bg-[var(--nexa-surface-hover)] hover:text-[var(--nexa-text-heading)]"
+                  >
+                    Edit
+                  </button>
+                )}
+                {canModifyUserMessage && onDeleteMessage && (
+                  <button
+                    type="button"
+                    data-testid="user-delete-button"
+                    onClick={() => setConfirmingDelete(true)}
+                    className="rounded-md px-1.5 py-0.5 transition hover:bg-rose-500/10 hover:text-rose-600 dark:hover:text-rose-300"
+                  >
+                    Delete
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        )}
       </div>
     );
   }
 
   const assistantMeta = extractAssistantMetadata(message);
   const grounding = extractKnowledgeGrounding(message);
-  const classification = grounding
-    ? summarizeKnowledgeClassification(grounding)
-    : null;
   const showGroundingPanel = grounding !== null;
   const toolExecutions = extractToolExecutions(message);
   const intentRoute = extractIntentRoute(message);
-  const memoryUsage = extractMemoryUsage(message);
   const memoryProposal = extractMemoryProposal(message);
   const autonomousAcq = extractAutonomousAcquisition(message);
   const researchSummary = extractResearchSummary(message);
   const verificationSummary = extractVerificationSummary(message);
+  // Keep helper callable cleanly without exposing model/token clutter on default surface.
+  void assistantMeta;
 
   const handleResolveAutonomous = async (action: ProposalResolutionAction) => {
     if (!autonomousAcq?.proposalId || acqBusy) return;
@@ -478,8 +843,10 @@ export function MessageBubble({
 
   return (
     <div
+      id={`msg-${message.id}`}
       data-testid="message-bubble-assistant"
-      className="group flex items-start gap-3 sm:gap-3.5"
+      className={`group flex items-start gap-3 transition sm:gap-3.5 ${isHighlighted ? "rounded-2xl ring-2 ring-[var(--nexa-accent)]/70 ring-offset-2 ring-offset-[var(--nexa-canvas)]" : ""
+        }`}
     >
       <NexaMascot
         size="avatar"
@@ -488,167 +855,49 @@ export function MessageBubble({
         className="mt-0.5 shrink-0"
       />
       <div className="min-w-0 flex-1">
-        <div className="rounded-2xl rounded-tl-xs border border-slate-400/[0.14] bg-[#0b1224]/88 px-4 py-3.5 text-slate-100 shadow-[0_6px_22px_-16px_rgba(2,6,23,0.8)]">
-          {(intentRoute || classification) && (
-            <div className="mb-2.5 flex flex-wrap items-center gap-1.5">
-              {intentRoute && (
-                <span
-                  data-testid="message-intent-badge"
-                  className="inline-flex items-center gap-1.5 font-mono text-[10px] font-medium uppercase tracking-wider text-cyan-300/85"
-                >
-                  <span className="h-1 w-1 rounded-full bg-cyan-400/90" />
-                  {formatFriendlyIntentLabel(intentRoute.intent)}
-                </span>
-              )}
-
-              {classification?.hasStoredFacts && (
-                <button
-                  type="button"
-                  data-testid="epistemic-badge-stored-fact"
-                  onClick={() => openEvidenceAt("knowledge_retrieved")}
-                  className="inline-flex items-center gap-1 rounded-md border border-cyan-400/30 bg-cyan-400/10 px-1.5 py-0.5 font-mono text-[10px] font-medium text-cyan-200 transition hover:border-cyan-300/60 hover:bg-cyan-400/15"
-                >
-                  Stored Fact · {classification.storedFactCount}
-                </button>
-              )}
-
-              {classification?.hasInferredConclusions && (
-                <button
-                  type="button"
-                  data-testid="epistemic-badge-inferred"
-                  onClick={() => openEvidenceAt("reasoning_process")}
-                  className="inline-flex items-center gap-1 rounded-md border border-purple-400/35 bg-purple-500/12 px-1.5 py-0.5 font-mono text-[10px] font-medium text-purple-200 transition hover:border-purple-300/60 hover:bg-purple-500/20"
-                >
-                  Inferred Conclusion · {classification.inferredCount}
-                </button>
-              )}
-
-              {classification?.hasActivatedRules && (
-                <button
-                  type="button"
-                  data-testid="epistemic-badge-rule-activated"
-                  onClick={() => openEvidenceAt("reasoning_process")}
-                  title={`Inspect activated rule${classification.activatedRules.length > 1 ? "s" : ""}: ${classification.activatedRules.join(", ")}`}
-                  className="inline-flex items-center gap-1 rounded-md border border-teal-400/35 bg-teal-500/10 px-1.5 py-0.5 font-mono text-[10px] font-medium text-teal-200 transition hover:border-teal-300/60 hover:bg-teal-500/20"
-                >
-                  Rule Activated ·{" "}
-                  {classification.activatedRules.length === 1
-                    ? parseActivatedRuleRef(classification.activatedRules[0]).slug
-                    : classification.activatedRules.length}
-                </button>
-              )}
-
-              {classification?.hasConflicts && (
-                <button
-                  type="button"
-                  data-testid="epistemic-badge-conflict"
-                  onClick={() => openEvidenceAt("conflicts_limitations")}
-                  className="inline-flex items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/14 px-1.5 py-0.5 font-mono text-[10px] font-medium text-amber-200 transition hover:border-amber-400/70 hover:bg-amber-500/20"
-                >
-                  Conflicting Knowledge · {classification.conflictCount}
-                </button>
-              )}
-
-              {classification?.hasInsufficientEvidence && (
-                <button
-                  type="button"
-                  data-testid="epistemic-badge-insufficient"
-                  onClick={() => openEvidenceAt("conflicts_limitations")}
-                  className="inline-flex items-center gap-1 rounded-md border border-slate-400/30 bg-slate-800/70 px-1.5 py-0.5 font-mono text-[10px] font-medium text-slate-300 transition hover:border-amber-400/45 hover:text-amber-200"
-                >
-                  Insufficient Evidence
-                </button>
-              )}
-            </div>
-          )}
+        <div className="rounded-2xl rounded-tl-sm border border-[var(--nexa-assistant-border)] bg-[var(--nexa-assistant-bg)] px-4 py-3.5 text-[var(--nexa-text)] shadow-[var(--nexa-panel-shadow)] sm:px-5 sm:py-4">
           <SafeMessageBody content={message.content} />
         </div>
-        {showGroundingPanel && (
-          <KnowledgeEvidencePanel
-            message={message}
-            toolExecutions={toolExecutions}
-            intentRoute={intentRoute}
-            expandSignal={evidenceExpandSignal}
-          />
-        )}
-        {toolExecutions.length > 0 && (
-          <div
-            data-testid="message-tool-executions"
-            className="mt-2 flex flex-wrap items-center gap-1.5 px-1 text-[10px]"
-          >
-            <span className="font-medium text-slate-400">
-              Tools used:
-            </span>
-            {toolExecutions.map((item, idx) => (
-              <span
-                key={`${item.tool}-${idx}`}
-                title={
-                  item.error
-                    ? `${item.tool}: ${item.status} (${item.error})`
-                    : `${item.tool}: ${item.status}`
-                }
-                className={`max-w-full break-words rounded-md border px-2 py-0.5 font-mono ${
-                  item.status === "succeeded"
-                    ? "border-emerald-400/25 bg-emerald-400/10 text-emerald-300"
-                    : "border-amber-400/30 bg-amber-400/10 text-amber-200"
-                }`}
-              >
-                {item.tool} · {item.status}
-              </span>
-            ))}
-          </div>
-        )}
-        {(memoryUsage || (memoryProposal && memoryApproveState !== "dismissed")) && (
+        {memoryProposal && memoryApproveState !== "dismissed" && (
           <div
             data-testid="message-memory-controls"
             className="mt-2 flex flex-wrap items-center gap-2 px-1 text-[10px]"
           >
-            {memoryUsage && (
-              <span
-                data-testid="message-memory-used-badge"
-                title={`Memory keys: ${memoryUsage.keys.join(", ")}`}
-                className="rounded-md border border-indigo-400/30 bg-indigo-500/10 px-2 py-0.5 font-mono text-indigo-200"
-              >
-                Memory · {memoryUsage.count}
+            <div
+              data-testid="message-memory-proposal"
+              className="flex flex-wrap items-center gap-2 rounded-lg border border-[var(--nexa-border-accent)] bg-[var(--nexa-accent-soft)] px-2.5 py-1 text-[var(--nexa-text)]"
+            >
+              <span>
+                Save memory ({memoryProposal.memoryKey}):{" "}
+                <strong className="font-medium text-[var(--nexa-text-heading)]">
+                  {memoryProposal.content}
+                </strong>
               </span>
-            )}
-            {memoryProposal && memoryApproveState !== "dismissed" && (
-              <div
-                data-testid="message-memory-proposal"
-                className="flex flex-wrap items-center gap-2 rounded-lg border border-cyan-400/25 bg-cyan-500/10 px-2.5 py-1 text-slate-200"
-              >
-                <span>
-                  Save memory ({memoryProposal.memoryKey}):{" "}
-                  <strong className="font-medium text-white">
-                    {memoryProposal.content}
-                  </strong>
-                </span>
-                {memoryApproveState === "saved" ? (
-                  <span className="font-semibold text-emerald-300">Saved</span>
-                ) : (
-                  <>
-                    <button
-                      type="button"
-                      disabled={memoryApproveState === "saving"}
-                      onClick={() => void handleApproveMemoryProposal()}
-                      className="rounded border border-cyan-300/40 bg-cyan-500/20 px-2 py-0.5 font-medium text-cyan-100 hover:bg-cyan-500/30"
-                    >
-                      {memoryApproveState === "saving" ? "Saving..." : "Approve"}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setMemoryApproveState("dismissed")}
-                      className="rounded border border-slate-600 px-2 py-0.5 text-slate-300 hover:text-white"
-                    >
-                      Dismiss
-                    </button>
-                    {memoryApproveState === "error" && (
-                      <span className="text-rose-300">Failed to save</span>
-                    )}
-                  </>
-                )}
-              </div>
-            )}
+              {memoryApproveState === "saved" ? (
+                <span className="font-semibold text-emerald-700 dark:text-emerald-300">Saved</span>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    disabled={memoryApproveState === "saving"}
+                    onClick={() => void handleApproveMemoryProposal()}
+                    className="rounded border border-sky-500/40 bg-sky-500/15 px-2 py-0.5 font-medium text-sky-800 hover:bg-sky-500/25 dark:border-cyan-300/40 dark:bg-cyan-500/20 dark:text-cyan-100"
+                  >
+                    {memoryApproveState === "saving" ? "Saving..." : "Approve"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setMemoryApproveState("dismissed")}
+                    className="rounded border border-[var(--nexa-border-strong)] px-2 py-0.5 text-[var(--nexa-text-muted)] hover:text-[var(--nexa-text-heading)]"
+                  >
+                    Dismiss
+                  </button>
+                  {memoryApproveState === "error" && (
+                    <span className="text-rose-700 dark:text-rose-300">Failed to save</span>
+                  )}
+                </>
+              )}
+            </div>
           </div>
         )}
         {autonomousAcq && (() => {
@@ -658,47 +907,46 @@ export function MessageBubble({
           const isRejected = effectiveStage === "rejected" || effectiveStage === "cancelled";
           const isPersisted = effectiveStage === "persisted" || effectiveStage === "partially_persisted";
           const borderTone = isConflict
-            ? "border-amber-400/35 bg-amber-950/20"
+            ? "border-amber-500/35 bg-amber-50 dark:border-amber-400/35 dark:bg-amber-950/20"
             : isAwaiting
-              ? "border-cyan-400/35 bg-cyan-950/20"
+              ? "border-sky-500/35 bg-sky-50 dark:border-cyan-400/35 dark:bg-cyan-950/20"
               : isRejected
-                ? "border-rose-400/30 bg-rose-950/15"
-                : "border-emerald-400/25 bg-emerald-950/15";
+                ? "border-rose-500/30 bg-rose-50 dark:border-rose-400/30 dark:bg-rose-950/15"
+                : "border-emerald-500/25 bg-emerald-50 dark:border-emerald-400/25 dark:bg-emerald-950/15";
           return (
             <div
               data-testid="message-autonomous-acquisition"
               data-lifecycle-stage={effectiveStage}
-              className={`mt-2.5 rounded-xl border px-3.5 py-2.5 text-xs text-slate-200 ${borderTone}`}
+              className={`mt-2.5 rounded-xl border px-3.5 py-2.5 text-xs text-[var(--nexa-text)] ${borderTone}`}
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="font-semibold text-white">
+                  <span className="font-semibold text-[var(--nexa-text-heading)]">
                     Knowledge Acquisition · {autonomousAcq.title}
                   </span>
-                  <span className="rounded border border-slate-500/40 bg-slate-900/70 px-1.5 py-0.5 font-mono text-[10px] uppercase text-slate-300">
+                  <span className="rounded border border-[var(--nexa-border-strong)] bg-[var(--nexa-surface)] px-1.5 py-0.5 font-mono text-[10px] uppercase text-[var(--nexa-text-secondary)]">
                     {autonomousAcq.originalFormat}
                   </span>
                   <span
                     data-testid="autonomous-lifecycle-badge"
-                    className={`rounded border px-1.5 py-0.5 font-mono text-[10px] ${
-                      isConflict
-                        ? "border-amber-400/40 bg-amber-500/15 text-amber-200"
+                    className={`rounded border px-1.5 py-0.5 font-mono text-[10px] ${isConflict
+                        ? "border-amber-500/40 bg-amber-500/15 text-amber-800 dark:text-amber-200"
                         : isAwaiting
-                          ? "border-cyan-400/40 bg-cyan-500/15 text-cyan-200"
+                          ? "border-sky-500/40 bg-sky-500/15 text-sky-800 dark:text-cyan-200"
                           : isRejected
-                            ? "border-rose-400/35 bg-rose-500/15 text-rose-200"
-                            : "border-emerald-400/35 bg-emerald-500/15 text-emerald-200"
-                    }`}
+                            ? "border-rose-500/35 bg-rose-500/15 text-rose-800 dark:text-rose-200"
+                            : "border-emerald-500/35 bg-emerald-500/15 text-emerald-800 dark:text-emerald-200"
+                      }`}
                   >
                     {effectiveStage.replace(/_/g, " ")}
                   </span>
                   {autonomousAcq.deduplicated && (
-                    <span className="rounded border border-slate-500/35 bg-slate-800/80 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
+                    <span className="rounded border border-[var(--nexa-border)] bg-[var(--nexa-surface)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--nexa-text-muted)]">
                       duplicate prevented
                     </span>
                   )}
                 </div>
-                <div className="flex flex-wrap items-center gap-2 font-mono text-[10px] text-slate-300">
+                <div className="flex flex-wrap items-center gap-2 font-mono text-[10px] text-[var(--nexa-text-secondary)]">
                   {autonomousAcq.counts.factsExtracted > 0 && (
                     <span>{autonomousAcq.counts.factsExtracted} fact(s)</span>
                   )}
@@ -709,7 +957,7 @@ export function MessageBubble({
                     <span>{autonomousAcq.counts.segments} segment(s)</span>
                   )}
                   {autonomousAcq.counts.conflicts > 0 && (
-                    <span className="text-amber-300">
+                    <span className="text-amber-700 dark:text-amber-300">
                       {autonomousAcq.counts.conflicts} conflict(s)
                     </span>
                   )}
@@ -717,7 +965,7 @@ export function MessageBubble({
               </div>
 
               {autonomousAcq.summaryText && (
-                <p className="mt-1.5 text-[12px] text-slate-300">
+                <p className="mt-1.5 text-[12px] text-[var(--nexa-text-secondary)]">
                   {autonomousAcq.summaryText}
                 </p>
               )}
@@ -725,16 +973,16 @@ export function MessageBubble({
               {autonomousAcq.injectionWarnings.length > 0 && (
                 <p
                   data-testid="autonomous-injection-warning"
-                  className="mt-1.5 rounded border border-amber-400/35 bg-amber-500/10 px-2 py-1 text-[11px] text-amber-200"
+                  className="mt-1.5 rounded border border-amber-500/35 bg-amber-500/10 px-2 py-1 text-[11px] text-amber-800 dark:text-amber-200"
                 >
                   Security notice: {autonomousAcq.injectionWarnings[0]}
                 </p>
               )}
 
               {autonomousAcq.factSummaries.length > 0 && (
-                <ul className="mt-2 space-y-1 text-[11px] text-slate-300">
+                <ul className="mt-2 space-y-1 text-[11px] text-[var(--nexa-text-secondary)]">
                   {autonomousAcq.factSummaries.map((item, i) => (
-                    <li key={i} className="font-mono text-cyan-100/90">
+                    <li key={i} className="font-mono text-sky-800 dark:text-cyan-100/90">
                       • {item}
                     </li>
                   ))}
@@ -742,7 +990,7 @@ export function MessageBubble({
               )}
 
               {autonomousAcq.ruleSummaries.length > 0 && (
-                <ul className="mt-1.5 space-y-1 text-[11px] text-teal-200/90">
+                <ul className="mt-1.5 space-y-1 text-[11px] text-teal-800 dark:text-teal-200/90">
                   {autonomousAcq.ruleSummaries.map((item, i) => (
                     <li key={i} className="font-mono">
                       • Rule: {item}
@@ -754,7 +1002,7 @@ export function MessageBubble({
               {autonomousAcq.conflictSummaries.length > 0 && (
                 <div
                   data-testid="autonomous-conflict-list"
-                  className="mt-2 space-y-1 rounded border border-amber-400/30 bg-amber-500/10 p-2 text-[11px] text-amber-100"
+                  className="mt-2 space-y-1 rounded border border-amber-500/30 bg-amber-500/10 p-2 text-[11px] text-amber-900 dark:text-amber-100"
                 >
                   {autonomousAcq.conflictSummaries.map((c, i) => (
                     <p key={i}>Conflict: {c}</p>
@@ -763,7 +1011,7 @@ export function MessageBubble({
               )}
 
               {autonomousAcq.ambiguityMessages.length > 0 && (
-                <div className="mt-2 space-y-1 rounded border border-cyan-400/25 bg-cyan-500/10 p-2 text-[11px] text-cyan-100">
+                <div className="mt-2 space-y-1 rounded border border-sky-500/25 bg-sky-500/10 p-2 text-[11px] text-sky-900 dark:text-cyan-100">
                   {autonomousAcq.ambiguityMessages.map((a, i) => (
                     <p key={i}>Clarification needed: {a}</p>
                   ))}
@@ -771,14 +1019,14 @@ export function MessageBubble({
               )}
 
               {autonomousAcq.archivedRules.length > 0 && (
-                <p className="mt-1.5 font-mono text-[11px] text-slate-300">
+                <p className="mt-1.5 font-mono text-[11px] text-[var(--nexa-text-secondary)]">
                   Archived rules:{" "}
                   {autonomousAcq.archivedRules.map((r) => r.name).join(", ")}
                 </p>
               )}
 
               {autonomousAcq.archivedFacts && autonomousAcq.archivedFacts.length > 0 && (
-                <p className="mt-1.5 font-mono text-[11px] text-slate-300">
+                <p className="mt-1.5 font-mono text-[11px] text-[var(--nexa-text-secondary)]">
                   Archived facts: {autonomousAcq.archivedFacts.join(", ")}
                 </p>
               )}
@@ -786,13 +1034,13 @@ export function MessageBubble({
               {acqActionNote && (
                 <p
                   data-testid="autonomous-resolution-note"
-                  className="mt-2 text-[11px] font-medium text-emerald-300"
+                  className="mt-2 text-[11px] font-medium text-emerald-700 dark:text-emerald-300"
                 >
                   {acqActionNote}
                 </p>
               )}
               {acqError && (
-                <p className="mt-2 text-[11px] text-rose-300">{acqError}</p>
+                <p className="mt-2 text-[11px] text-rose-700 dark:text-rose-300">{acqError}</p>
               )}
 
               {autonomousAcq.proposalId && !acqActionNote && (
@@ -804,7 +1052,7 @@ export function MessageBubble({
                         disabled={acqBusy}
                         data-testid="autonomous-keep-existing-btn"
                         onClick={() => void handleResolveAutonomous("keep_existing")}
-                        className="rounded border border-slate-500/50 bg-slate-900/70 px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:border-slate-300 disabled:opacity-50"
+                        className="rounded border border-[var(--nexa-border-strong)] bg-[var(--nexa-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--nexa-text)] hover:border-[var(--nexa-border-accent)] disabled:opacity-50"
                       >
                         Keep Existing
                       </button>
@@ -813,7 +1061,7 @@ export function MessageBubble({
                         disabled={acqBusy}
                         data-testid="autonomous-replace-existing-btn"
                         onClick={() => void handleResolveAutonomous("replace_existing")}
-                        className="rounded border border-amber-400/45 bg-amber-500/20 px-2.5 py-1 text-[11px] font-semibold text-amber-100 hover:bg-amber-500/30 disabled:opacity-50"
+                        className="rounded border border-amber-500/45 bg-amber-500/15 px-2.5 py-1 text-[11px] font-semibold text-amber-900 hover:bg-amber-500/25 disabled:opacity-50 dark:text-amber-100"
                       >
                         Replace Existing
                       </button>
@@ -822,7 +1070,7 @@ export function MessageBubble({
                         disabled={acqBusy}
                         data-testid="autonomous-keep-disputed-btn"
                         onClick={() => void handleResolveAutonomous("keep_both_disputed")}
-                        className="rounded border border-cyan-400/35 bg-cyan-500/15 px-2.5 py-1 text-[11px] text-cyan-100 hover:bg-cyan-500/25 disabled:opacity-50"
+                        className="rounded border border-sky-500/35 bg-sky-500/10 px-2.5 py-1 text-[11px] text-sky-900 hover:bg-sky-500/20 disabled:opacity-50 dark:text-cyan-100"
                       >
                         Keep Both Disputed
                       </button>
@@ -835,7 +1083,7 @@ export function MessageBubble({
                         disabled={acqBusy}
                         data-testid="autonomous-confirm-btn"
                         onClick={() => void handleResolveAutonomous("confirm_all")}
-                        className="rounded border border-cyan-400/45 bg-cyan-500/20 px-2.5 py-1 text-[11px] font-semibold text-cyan-100 hover:bg-cyan-500/30 disabled:opacity-50"
+                        className="rounded border border-sky-500/45 bg-sky-500/15 px-2.5 py-1 text-[11px] font-semibold text-sky-900 hover:bg-sky-500/25 disabled:opacity-50 dark:text-cyan-100"
                       >
                         Confirm &amp; Save
                       </button>
@@ -844,7 +1092,7 @@ export function MessageBubble({
                         disabled={acqBusy}
                         data-testid="autonomous-verify-btn"
                         onClick={() => void handleResolveAutonomous("verify_all")}
-                        className="rounded border border-emerald-400/45 bg-emerald-500/20 px-2.5 py-1 text-[11px] font-semibold text-emerald-100 hover:bg-emerald-500/30 disabled:opacity-50"
+                        className="rounded border border-emerald-500/45 bg-emerald-500/15 px-2.5 py-1 text-[11px] font-semibold text-emerald-900 hover:bg-emerald-500/25 disabled:opacity-50 dark:text-emerald-100"
                       >
                         Verify &amp; Activate
                       </button>
@@ -853,7 +1101,7 @@ export function MessageBubble({
                         disabled={acqBusy}
                         data-testid="autonomous-cancel-btn"
                         onClick={() => void handleCancelAutonomous()}
-                        className="rounded border border-slate-600 px-2.5 py-1 text-[11px] text-slate-300 hover:text-white disabled:opacity-50"
+                        className="rounded border border-[var(--nexa-border-strong)] px-2.5 py-1 text-[11px] text-[var(--nexa-text-secondary)] hover:text-[var(--nexa-text-heading)] disabled:opacity-50"
                       >
                         Cancel
                       </button>
@@ -868,7 +1116,7 @@ export function MessageBubble({
                           disabled={acqBusy}
                           data-testid="autonomous-verify-btn"
                           onClick={() => void handleResolveAutonomous("verify_all")}
-                          className="rounded border border-emerald-400/35 bg-emerald-500/15 px-2.5 py-1 text-[11px] font-medium text-emerald-200 hover:bg-emerald-500/25 disabled:opacity-50"
+                          className="rounded border border-emerald-500/35 bg-emerald-500/15 px-2.5 py-1 text-[11px] font-medium text-emerald-800 hover:bg-emerald-500/25 disabled:opacity-50 dark:text-emerald-200"
                         >
                           Mark Verified
                         </button>
@@ -877,7 +1125,7 @@ export function MessageBubble({
                           disabled={acqBusy}
                           data-testid="autonomous-reject-btn"
                           onClick={() => void handleResolveAutonomous("reject")}
-                          className="rounded border border-rose-400/35 bg-rose-500/10 px-2.5 py-1 text-[11px] text-rose-200 hover:bg-rose-500/20 disabled:opacity-50"
+                          className="rounded border border-rose-500/35 bg-rose-500/10 px-2.5 py-1 text-[11px] text-rose-800 hover:bg-rose-500/20 disabled:opacity-50 dark:text-rose-200"
                         >
                           Reject
                         </button>
@@ -889,7 +1137,7 @@ export function MessageBubble({
                       disabled={acqBusy}
                       data-testid="autonomous-retry-btn"
                       onClick={() => void handleRetryAutonomous()}
-                      className="rounded border border-cyan-400/40 bg-cyan-500/15 px-2.5 py-1 text-[11px] font-medium text-cyan-100 hover:bg-cyan-500/25 disabled:opacity-50"
+                      className="rounded border border-sky-500/40 bg-sky-500/15 px-2.5 py-1 text-[11px] font-medium text-sky-900 hover:bg-sky-500/25 disabled:opacity-50 dark:text-cyan-100"
                     >
                       Retry Extraction
                     </button>
@@ -904,18 +1152,18 @@ export function MessageBubble({
             data-testid="message-research-citations"
             className="mt-2 flex flex-wrap items-center gap-1.5 px-1 text-[10px]"
           >
-            <span className="font-medium text-slate-400">
+            <span className="font-medium text-[var(--nexa-text-muted)]">
               Web sources ({researchSummary.sourceCount}):
             </span>
             {researchSummary.hasContradictions && (
-              <span className="rounded border border-amber-400/35 bg-amber-500/15 px-1.5 py-0.5 font-medium text-amber-200">
+              <span className="rounded border border-amber-500/35 bg-amber-500/10 px-1.5 py-0.5 font-medium text-amber-800 dark:text-amber-200">
                 Discrepancies detected across sources
               </span>
             )}
             {researchSummary.errorReason && (
               <span
                 data-testid="message-research-status-note"
-                className="rounded border border-amber-400/35 bg-amber-500/15 px-1.5 py-0.5 font-medium text-amber-200"
+                className="rounded border border-amber-500/35 bg-amber-500/10 px-1.5 py-0.5 font-medium text-amber-800 dark:text-amber-200"
               >
                 {researchSummary.errorReason === "ssrf_blocked"
                   ? "Restricted/private URL blocked by SSRF security policy"
@@ -944,7 +1192,7 @@ export function MessageBubble({
                 href={cite.url}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="max-w-[240px] truncate rounded-md border border-sky-400/30 bg-sky-500/10 px-2 py-0.5 text-sky-200 transition hover:border-sky-300/60 hover:bg-sky-500/20"
+                className="max-w-[240px] truncate rounded-full border border-sky-500/30 bg-sky-500/10 px-2.5 py-0.5 text-sky-800 transition hover:border-sky-500/60 hover:bg-sky-500/20 dark:border-sky-400/30 dark:text-sky-200"
                 title={cite.url}
               >
                 {cite.title}
@@ -952,67 +1200,220 @@ export function MessageBubble({
             ))}
           </div>
         )}
-        <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 px-1 text-[11px] text-slate-500">
-          <span>{formatMessageTime(message.created_at)}</span>
-          {assistantMeta && (
-            <span className="font-mono text-slate-400">
-              {assistantMeta.provider} · {assistantMeta.model}
-            </span>
-          )}
-          {verificationSummary && (
-            <span
-              data-testid="message-verification-badge"
-              title={`Verification status: ${verificationSummary.status} (${verificationSummary.attempts} attempt)`}
-              className={`rounded border px-1.5 py-0.5 font-mono text-[10px] ${
-                verificationSummary.passed
-                  ? "border-emerald-400/25 bg-emerald-400/10 text-emerald-300"
-                  : "border-amber-400/35 bg-amber-500/10 text-amber-200"
-              }`}
+        <div className="mt-2 flex flex-wrap items-center justify-between gap-2 px-1 text-[11px] text-[var(--nexa-text-muted)]">
+          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+            <span>{formatMessageTime(message.created_at)}</span>
+          </div>
+
+          {confirmingDelete ? (
+            <div
+              data-testid="assistant-delete-confirm"
+              className="inline-flex items-center gap-2 rounded-lg border border-rose-500/35 bg-rose-50 px-2.5 py-0.5 text-rose-800 dark:bg-rose-950/40 dark:text-rose-200"
             >
-              {verificationSummary.corrected
-                ? "Verified · Self-Corrected"
-                : verificationSummary.passed
-                  ? "Verified"
-                  : "Verification Warning"}
-            </span>
-          )}
-          {assistantMeta?.agentSlug && (
-            <span
-              data-testid="message-agent-provenance"
-              className="rounded border border-cyan-400/25 bg-cyan-400/10 px-1.5 py-0.5 font-mono text-[10px] text-cyan-300"
+              <span>Delete response?</span>
+              <button
+                type="button"
+                data-testid="assistant-delete-confirm-button"
+                disabled={deleting}
+                onClick={() => void handleConfirmDelete()}
+                className="font-semibold text-rose-700 hover:underline dark:text-rose-200"
+              >
+                {deleting ? "Deleting..." : "Confirm"}
+              </button>
+              <button
+                type="button"
+                onClick={() => setConfirmingDelete(false)}
+                className="text-[var(--nexa-text-muted)] hover:underline"
+              >
+                Cancel
+              </button>
+            </div>
+          ) : (
+            <div
+              aria-label="Message actions"
+              className="flex flex-wrap items-center gap-1 opacity-100 transition-opacity sm:opacity-75 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100"
             >
-              agent:{assistantMeta.agentSlug}
-              {assistantMeta.agentVersion !== undefined
-                ? ` v${assistantMeta.agentVersion}`
-                : ""}
-            </span>
-          )}
-          {assistantMeta?.latencyMs !== undefined && (
-            <span className="font-mono">
-              {Math.round(assistantMeta.latencyMs)}ms
-            </span>
-          )}
-          {assistantMeta?.totalTokens !== undefined && (
-            <span className="font-mono">{assistantMeta.totalTokens} tok</span>
-          )}
-          <button
-            type="button"
-            onClick={() => void handleCopyMessage()}
-            className="text-slate-400 opacity-85 transition hover:text-slate-100 focus:opacity-100 sm:opacity-60 sm:group-hover:opacity-100"
-          >
-            {copied ? "Copied" : "Copy"}
-          </button>
-          {onRegenerate && (
-            <button
-              type="button"
-              data-testid="regenerate-response-button"
-              onClick={onRegenerate}
-              className="text-slate-400 opacity-85 transition hover:text-cyan-200 focus:opacity-100 sm:opacity-60 sm:group-hover:opacity-100"
-            >
-              Regenerate
-            </button>
+              {actionFeedback && (
+                <span role="status" className="mr-1 text-[var(--nexa-accent-text)]">
+                  {actionFeedback}
+                </span>
+              )}
+              <button
+                type="button"
+                data-testid="assistant-copy-button"
+                onClick={() => void handleCopyMessage()}
+                className="rounded-md px-1.5 py-0.5 transition hover:bg-[var(--nexa-surface-hover)] hover:text-[var(--nexa-text-heading)]"
+              >
+                {copied ? "Copied" : "Copy"}
+              </button>
+              {onReply && !isArchived && (
+                <button
+                  type="button"
+                  data-testid="assistant-reply-button"
+                  onClick={() => onReply(message)}
+                  className="rounded-md px-1.5 py-0.5 transition hover:bg-[var(--nexa-surface-hover)] hover:text-[var(--nexa-text-heading)]"
+                >
+                  Reply
+                </button>
+              )}
+              {onRegenerate && (
+                <button
+                  type="button"
+                  data-testid="regenerate-response-button"
+                  onClick={onRegenerate}
+                  className="rounded-md px-1.5 py-0.5 transition hover:bg-[var(--nexa-surface-hover)] hover:text-[var(--nexa-accent-text)]"
+                >
+                  Regenerate
+                </button>
+              )}
+              {onSetFeedback && (
+                <>
+                  <button
+                    type="button"
+                    data-testid="feedback-like-button"
+                    aria-label="Like response"
+                    aria-pressed={currentFeedback?.rating === "like"}
+                    disabled={feedbackBusy}
+                    onClick={() => void handleTriggerFeedback("like")}
+                    className={`rounded-md px-1.5 py-0.5 transition ${currentFeedback?.rating === "like"
+                        ? "bg-emerald-500/15 font-semibold text-emerald-700 dark:text-emerald-300"
+                        : "hover:bg-[var(--nexa-surface-hover)] hover:text-[var(--nexa-text-heading)]"
+                      }`}
+                  >
+                    Like
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="feedback-dislike-button"
+                    aria-label="Dislike response"
+                    aria-pressed={currentFeedback?.rating === "dislike"}
+                    disabled={feedbackBusy}
+                    onClick={() => void handleTriggerFeedback("dislike")}
+                    className={`rounded-md px-1.5 py-0.5 transition ${currentFeedback?.rating === "dislike"
+                        ? "bg-rose-500/15 font-semibold text-rose-700 dark:text-rose-300"
+                        : "hover:bg-[var(--nexa-surface-hover)] hover:text-[var(--nexa-text-heading)]"
+                      }`}
+                  >
+                    Dislike
+                  </button>
+                </>
+              )}
+              <div ref={menuContainerRef} className="relative">
+                <button
+                  ref={menuButtonRef}
+                  type="button"
+                  data-testid="assistant-more-actions-button"
+                  aria-label="More message actions"
+                  aria-haspopup="menu"
+                  aria-expanded={menuOpen}
+                  onClick={() => setMenuOpen((prev) => !prev)}
+                  className="inline-flex h-8 w-8 items-center justify-center rounded-md transition hover:bg-[var(--nexa-surface-hover)] hover:text-[var(--nexa-text-heading)] sm:h-6 sm:w-6"
+                >
+                  ⋯
+                </button>
+                {menuOpen && (
+                  <div
+                    role="menu"
+                    data-testid="assistant-actions-menu"
+                    onKeyDown={(event) => {
+                      const items = Array.from(
+                        menuContainerRef.current?.querySelectorAll<HTMLButtonElement>(
+                          '[role="menuitem"]:not([disabled])'
+                        ) ?? []
+                      );
+                      if (items.length === 0) return;
+                      const currentIdx = items.indexOf(
+                        document.activeElement as HTMLButtonElement
+                      );
+                      if (event.key === "ArrowDown") {
+                        event.preventDefault();
+                        items[(currentIdx + 1) % items.length]?.focus();
+                      } else if (event.key === "ArrowUp") {
+                        event.preventDefault();
+                        items[(currentIdx - 1 + items.length) % items.length]?.focus();
+                      } else if (event.key === "Home") {
+                        event.preventDefault();
+                        items[0]?.focus();
+                      } else if (event.key === "End") {
+                        event.preventDefault();
+                        items[items.length - 1]?.focus();
+                      }
+                    }}
+                    className="absolute right-0 bottom-8 z-30 min-w-[180px] rounded-xl border border-[var(--nexa-border-strong)] bg-[var(--nexa-surface-elevated)] p-1 text-xs text-[var(--nexa-text)] shadow-xl sm:bottom-7"
+                  >
+                    {onShare && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        data-testid="menu-share-response"
+                        onClick={() => {
+                          setMenuOpen(false);
+                          onShare(message);
+                        }}
+                        className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left transition hover:bg-[var(--nexa-surface-hover)]"
+                      >
+                        <span>Share response</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      role="menuitem"
+                      data-testid="menu-read-aloud"
+                      disabled={!speechSupported}
+                      onClick={handleToggleReadAloud}
+                      className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left transition hover:bg-[var(--nexa-surface-hover)] disabled:cursor-not-allowed disabled:opacity-45"
+                    >
+                      <span>
+                        {!speechSupported
+                          ? "Read aloud (unsupported)"
+                          : readingAloud
+                            ? "Stop reading aloud"
+                            : "Read aloud"}
+                      </span>
+                    </button>
+                    {showGroundingPanel && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        data-testid="menu-view-evidence"
+                        onClick={() => {
+                          setMenuOpen(false);
+                          openEvidenceAt("reasoning_process");
+                        }}
+                        className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left transition hover:bg-[var(--nexa-surface-hover)]"
+                      >
+                        <span>View reasoning</span>
+                      </button>
+                    )}
+                    {onDeleteMessage && !isArchived && !isBusyTurn && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        data-testid="menu-delete-message"
+                        onClick={() => {
+                          setMenuOpen(false);
+                          setConfirmingDelete(true);
+                        }}
+                        className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-rose-600 transition hover:bg-rose-500/10 dark:text-rose-300"
+                      >
+                        <span>Delete response</span>
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
           )}
         </div>
+        {showGroundingPanel && (
+          <KnowledgeEvidencePanel
+            message={message}
+            toolExecutions={toolExecutions}
+            intentRoute={intentRoute}
+            verificationSummary={verificationSummary}
+            expandSignal={evidenceExpandSignal}
+          />
+        )}
       </div>
     </div>
   );
@@ -1040,11 +1441,13 @@ export function StreamingDraftBubble({
   stopping,
   phase = "connecting",
   mascotMood,
-  providerModel,
+  providerModel: _providerModel,
   agentName = null,
   groundingEnabled = false,
   toolsEnabled = false,
 }: StreamingDraftBubbleProps) {
+  void _providerModel;
+  void agentName;
   const resolvedPhase: StreamingActivityPhase = stopping
     ? "stopping"
     : text
@@ -1079,7 +1482,7 @@ export function StreamingDraftBubble({
     resolvedPhase === "stopping"
       ? "cancelled"
       : mascotMood ??
-        (resolvedPhase === "generating" ? "generating" : "thinking");
+      (resolvedPhase === "generating" ? "generating" : "thinking");
 
   return (
     <div
@@ -1095,45 +1498,37 @@ export function StreamingDraftBubble({
         className="mt-0.5 shrink-0"
       />
       <div className="min-w-0 flex-1">
-        <div className="rounded-2xl rounded-tl-xs border border-cyan-400/30 bg-[#0b1224]/92 px-4 py-3.5 text-slate-100 shadow-[0_8px_24px_-16px_rgba(56,189,248,0.2)]">
+        <div className="rounded-2xl rounded-tl-sm border border-[var(--nexa-border-accent)] bg-[var(--nexa-assistant-bg)] px-5 py-4 text-[var(--nexa-text)] shadow-[var(--nexa-panel-shadow)]">
           {text ? (
             <div className="break-words text-sm leading-relaxed">
               <SafeMessageBody content={text} />
               <span
                 aria-hidden="true"
-                className="nexa-stream-caret ml-0.5 inline-block h-4 w-1.5 align-middle rounded-xs bg-cyan-400"
+                className="nexa-stream-caret ml-0.5 inline-block h-4 w-1.5 align-middle rounded-xs bg-[var(--nexa-accent)]"
               />
             </div>
           ) : (
             <div
               data-testid="streaming-activity-indicator"
-              className="space-y-1.5 text-sm text-slate-300"
+              className="space-y-1.5 text-sm text-[var(--nexa-text-secondary)]"
             >
               <div className="flex items-center gap-2.5">
-                <span className="inline-flex h-2 w-2 shrink-0 animate-pulse rounded-full bg-cyan-400 motion-reduce:animate-none" />
-                <span className="font-medium text-slate-100">
+                <span className="inline-flex h-2 w-2 shrink-0 animate-pulse rounded-full bg-[var(--nexa-accent)] motion-reduce:animate-none" />
+                <span className="font-medium text-[var(--nexa-text-heading)]">
                   {preStreamActivity}
                 </span>
               </div>
               {resolvedPhase === "orchestrating" && (
-                <p className="text-[11px] text-slate-400">
+                <p className="text-[11px] text-[var(--nexa-text-muted)]">
                   Waiting for server response stream — activity will update automatically as tokens arrive.
                 </p>
               )}
             </div>
           )}
         </div>
-        <div className="mt-1.5 flex flex-wrap items-center gap-2 px-1 text-[11px] text-cyan-300/90">
-          <span className="inline-flex h-1.5 w-1.5 animate-pulse rounded-full bg-cyan-400 motion-reduce:animate-none" />
+        <div className="mt-1.5 flex flex-wrap items-center gap-2 px-1 text-[11px] text-[var(--nexa-accent-text)]">
+          <span className="inline-flex h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--nexa-accent)] motion-reduce:animate-none" />
           <span>{streamFooterActivity}</span>
-          {agentName && (
-            <span className="text-slate-400">· {agentName}</span>
-          )}
-          {providerModel && (
-            <span className="font-mono text-slate-400">
-              · {providerModel.provider} · {providerModel.model}
-            </span>
-          )}
         </div>
       </div>
     </div>

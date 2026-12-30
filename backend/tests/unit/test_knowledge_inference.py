@@ -1565,3 +1565,84 @@ def test_attendance_below_minimum_unresolved_vocabulary_and_numeric_thresholds(
     assert res_70.derived_facts[0].subject_entity_id == student_70.id
     assert res_70.derived_facts[0].object_entity_id == inelig_ent.id
     assert res_70.derived_facts[0].premise_fact_ids == (f_att_70.id,)
+
+    # Conflicting / disputed functional premise on attendance must block arbitrary inference.
+    student_conflict = kb_svc.create_entity(
+        slug="student-conflict",
+        name="Student Conflict",
+        entity_type="student",
+        actor_user_id=user_a,
+    )
+    kb_svc.create_fact(
+        subject_entity_id=student_conflict.id,
+        relation_id=rel_att.id,
+        object_value="68",
+        object_datatype="number",
+        verification_status="unverified",
+        evidence=[EvidenceInput(source_id=src.id, locator="att-c1")],
+        actor_user_id=user_a,
+    )
+    kb_svc.create_fact(
+        subject_entity_id=student_conflict.id,
+        relation_id=rel_att.id,
+        object_value="82",
+        object_datatype="number",
+        verification_status="unverified",
+        evidence=[EvidenceInput(source_id=src.id, locator="att-c2")],
+        actor_user_id=user_a,
+    )
+    res_conflict = inf_svc.run_forward(actor_user_id=user_a, rule_ids=[rule.id])
+    assert not any(d.subject_entity_id == student_conflict.id for d in res_conflict.derived_facts)
+    assert any(
+        c.conflict_type == "functional_conflict" and c.subject_entity_id == student_conflict.id
+        for c in res_conflict.conflicts
+    )
+
+    # NotNode over a conflicted functional relation must NOT treat the conflicted fact as absent.
+    missing_att_rule = rule_svc.create_rule(
+        slug="missing-attendance-flag",
+        name="Missing Attendance Check",
+        condition=AndNode(
+            children=(
+                EntityTypeNode(
+                    entity=VarTerm("?s"),
+                    entity_type="student",
+                ),
+                NotNode(
+                    child=FactPatternNode(
+                        subject=VarTerm("?s"),
+                        relation_slug="attendance",
+                        object=LiteralTerm("68", "number"),
+                    ),
+                ),
+            )
+        ),
+        conclusions=[
+            AssertFactConclusion(
+                subject=VarTerm("?s"),
+                relation_slug="examination-eligibility",
+                object=EntityRefTerm("ineligible"),
+            )
+        ],
+        actor_user_id=user_a,
+    )
+    res_not_conflict = inf_svc.run_forward(actor_user_id=user_a, rule_ids=[missing_att_rule.id])
+    assert not any(
+        d.subject_entity_id == student_conflict.id for d in res_not_conflict.derived_facts
+    )
+
+    # Backward-chaining NotNode over a conflicted functional premise must also block false proof.
+    res_bk_not = inf_svc.prove_fact(
+        BackwardChainQuery(
+            subject_entity_id=student_conflict.id,
+            relation_id=rel_elig.id,
+            object_entity_id=inelig_ent.id,
+        ),
+        actor_user_id=user_a,
+        rule_ids=[missing_att_rule.id],
+    )
+    assert res_bk_not.status != "proved"
+    assert any(
+        c.conflict_type == "functional_conflict" and c.subject_entity_id == student_conflict.id
+        for c in res_bk_not.conflicts
+    )

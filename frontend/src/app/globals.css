@@ -1,42 +1,159 @@
 @import "tailwindcss";
+@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *, .dark, .dark *));
 
 :root {
   color-scheme: dark;
-  --nexa-canvas: #060a16;
-  --nexa-rail: #090f20;
-  --nexa-surface: #0e162b;
-  --nexa-surface-hover: #131e38;
-  --nexa-inset: #070b18;
+  --nexa-canvas: #0b0f19;
+  --nexa-rail: #0b1120;
+  --nexa-surface: #0f172a;
+  --nexa-surface-elevated: #162036;
+  --nexa-surface-hover: rgba(30, 41, 59, 0.72);
+  --nexa-surface-active: rgba(56, 189, 248, 0.14);
+  --nexa-inset: #080d1a;
+  --nexa-header-bg: rgba(7, 11, 20, 0.88);
   --nexa-border: rgba(148, 163, 184, 0.14);
-  --nexa-border-strong: rgba(56, 189, 248, 0.28);
+  --nexa-border-strong: rgba(148, 163, 184, 0.28);
+  --nexa-border-accent: rgba(56, 189, 248, 0.34);
+  --nexa-text: #f1f5f9;
+  --nexa-text-heading: #ffffff;
+  --nexa-text-secondary: #cbd5e1;
+  --nexa-text-muted: #94a3b8;
   --nexa-accent: #38bdf8;
   --nexa-electric: #3b82f6;
+  --nexa-accent-strong: #0ea5e9;
+  --nexa-accent-text: #7dd3fc;
+  --nexa-accent-soft: rgba(56, 189, 248, 0.12);
+  --nexa-accent-soft-text: #bae6fd;
+  --nexa-user-bubble-bg: linear-gradient(135deg, rgba(30, 58, 138, 0.44), rgba(14, 116, 144, 0.28));
+  --nexa-user-bubble-border: rgba(56, 189, 248, 0.28);
+  --nexa-user-bubble-text: #f8fafc;
+  --nexa-assistant-bg: rgba(15, 23, 42, 0.56);
+  --nexa-assistant-border: rgba(148, 163, 184, 0.12);
+  --nexa-code-bg: #070b15;
+  --nexa-code-header: #0d1426;
+  --nexa-dot: rgba(56, 189, 248, 0.055);
+  --nexa-ambient-glow: rgba(37, 99, 235, 0.14);
+  --nexa-panel-highlight: rgba(255, 255, 255, 0.05);
+  --nexa-panel-shadow: 0 18px 40px -22px rgba(2, 6, 23, 0.85);
+  --nexa-elevated-shadow: 0 20px 44px -16px rgba(2, 6, 23, 0.82);
+  --nexa-btn-sec-bg: rgba(15, 23, 42, 0.78);
+  --nexa-btn-sec-hover: rgba(30, 41, 59, 0.92);
+  --nexa-btn-sec-text: #e2e8f0;
+  --nexa-scroll-thumb: rgba(100, 116, 139, 0.45);
+  --nexa-scroll-thumb-hover: rgba(148, 163, 184, 0.7);
+}
+
+:root[data-theme="light"],
+:root.light {
+  color-scheme: light;
+  --nexa-canvas: #f8fafc;
+  --nexa-rail: #f1f5f9;
+  --nexa-surface: #ffffff;
+  --nexa-surface-elevated: #ffffff;
+  --nexa-surface-hover: rgba(15, 23, 42, 0.045);
+  --nexa-surface-active: rgba(2, 132, 199, 0.10);
+  --nexa-inset: #f1f5f9;
+  --nexa-header-bg: rgba(248, 250, 252, 0.90);
+  --nexa-border: rgba(15, 23, 42, 0.09);
+  --nexa-border-strong: rgba(15, 23, 42, 0.18);
+  --nexa-border-accent: rgba(2, 132, 199, 0.28);
+  --nexa-text: #0f172a;
+  --nexa-text-heading: #090e1a;
+  --nexa-text-secondary: #334155;
+  --nexa-text-muted: #64748b;
+  --nexa-accent: #0284c7;
+  --nexa-electric: #2563eb;
+  --nexa-accent-strong: #0369a1;
+  --nexa-accent-text: #0369a1;
+  --nexa-accent-soft: rgba(2, 132, 199, 0.09);
+  --nexa-accent-soft-text: #075985;
+  --nexa-user-bubble-bg: #eff6ff;
+  --nexa-user-bubble-border: rgba(37, 99, 235, 0.20);
+  --nexa-user-bubble-text: #0f172a;
+  --nexa-assistant-bg: #ffffff;
+  --nexa-assistant-border: rgba(15, 23, 42, 0.08);
+  --nexa-code-bg: #f8fafc;
+  --nexa-code-header: #e2e8f0;
+  --nexa-dot: rgba(15, 23, 42, 0.045);
+  --nexa-ambient-glow: rgba(14, 165, 233, 0.07);
+  --nexa-panel-highlight: rgba(255, 255, 255, 0.9);
+  --nexa-panel-shadow: 0 2px 10px -2px rgba(15, 23, 42, 0.06), 0 1px 3px rgba(15, 23, 42, 0.04);
+  --nexa-elevated-shadow: 0 16px 36px -12px rgba(15, 23, 42, 0.14), 0 4px 10px rgba(15, 23, 42, 0.05);
+  --nexa-btn-sec-bg: #ffffff;
+  --nexa-btn-sec-hover: #f1f5f9;
+  --nexa-btn-sec-text: #1e293b;
+  --nexa-scroll-thumb: rgba(100, 116, 139, 0.35);
+  --nexa-scroll-thumb-hover: rgba(71, 85, 105, 0.55);
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme="dark"]):not(.dark) {
+    color-scheme: light;
+    --nexa-canvas: #f8fafc;
+    --nexa-rail: #f1f5f9;
+    --nexa-surface: #ffffff;
+    --nexa-surface-elevated: #ffffff;
+    --nexa-surface-hover: rgba(15, 23, 42, 0.045);
+    --nexa-surface-active: rgba(2, 132, 199, 0.10);
+    --nexa-inset: #f1f5f9;
+    --nexa-header-bg: rgba(248, 250, 252, 0.90);
+    --nexa-border: rgba(15, 23, 42, 0.09);
+    --nexa-border-strong: rgba(15, 23, 42, 0.18);
+    --nexa-border-accent: rgba(2, 132, 199, 0.28);
+    --nexa-text: #0f172a;
+    --nexa-text-heading: #090e1a;
+    --nexa-text-secondary: #334155;
+    --nexa-text-muted: #64748b;
+    --nexa-accent: #0284c7;
+    --nexa-electric: #2563eb;
+    --nexa-accent-strong: #0369a1;
+    --nexa-accent-text: #0369a1;
+    --nexa-accent-soft: rgba(2, 132, 199, 0.09);
+    --nexa-accent-soft-text: #075985;
+    --nexa-user-bubble-bg: #eff6ff;
+    --nexa-user-bubble-border: rgba(37, 99, 235, 0.20);
+    --nexa-user-bubble-text: #0f172a;
+    --nexa-assistant-bg: #ffffff;
+    --nexa-assistant-border: rgba(15, 23, 42, 0.08);
+    --nexa-code-bg: #f8fafc;
+    --nexa-code-header: #e2e8f0;
+    --nexa-dot: rgba(15, 23, 42, 0.045);
+    --nexa-ambient-glow: rgba(14, 165, 233, 0.07);
+    --nexa-panel-highlight: rgba(255, 255, 255, 0.9);
+    --nexa-panel-shadow: 0 2px 10px -2px rgba(15, 23, 42, 0.06), 0 1px 3px rgba(15, 23, 42, 0.04);
+    --nexa-elevated-shadow: 0 16px 36px -12px rgba(15, 23, 42, 0.14), 0 4px 10px rgba(15, 23, 42, 0.05);
+    --nexa-btn-sec-bg: #ffffff;
+    --nexa-btn-sec-hover: #f1f5f9;
+    --nexa-btn-sec-text: #1e293b;
+    --nexa-scroll-thumb: rgba(100, 116, 139, 0.35);
+    --nexa-scroll-thumb-hover: rgba(71, 85, 105, 0.55);
+  }
 }
 
 html,
 body {
   background-color: var(--nexa-canvas);
-  color: #f1f5f9;
+  color: var(--nexa-text);
   font-family: "Inter", "Segoe UI Variable", "Segoe UI", ui-sans-serif, system-ui, -apple-system, sans-serif;
   font-feature-settings: "cv02", "cv03", "cv04", "cv11";
 }
 
 body {
   background-image:
-    radial-gradient(rgba(56, 189, 248, 0.06) 1px, transparent 1px),
-    radial-gradient(ellipse 75% 45% at 50% -18%, rgba(37, 99, 235, 0.16), transparent 72%);
+    radial-gradient(var(--nexa-dot) 1px, transparent 1px),
+    radial-gradient(ellipse 75% 45% at 50% -18%, var(--nexa-ambient-glow), transparent 72%);
   background-size: 28px 28px, 100% 100%;
   background-position: 0 0, 0 0;
 }
 
-/* Layered Midnight/Navy Studio Surfaces */
+/* Layered Studio Surfaces */
 .nexa-panel {
   border-radius: 1rem;
   background-color: var(--nexa-surface);
   border: 1px solid var(--nexa-border);
   box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.05),
-    0 18px 42px -20px rgba(2, 6, 23, 0.85);
+    inset 0 1px 0 var(--nexa-panel-highlight),
+    var(--nexa-panel-shadow);
 }
 
 .nexa-rail {
@@ -47,7 +164,7 @@ body {
 .nexa-inset {
   border-radius: 0.75rem;
   background-color: var(--nexa-inset);
-  border: 1px solid rgba(148, 163, 184, 0.12);
+  border: 1px solid var(--nexa-border);
 }
 
 .nexa-btn-primary {
@@ -57,20 +174,28 @@ body {
   gap: 0.375rem;
   white-space: nowrap;
   border-radius: 0.75rem;
-  background: linear-gradient(135deg, #38bdf8 0%, #3b82f6 100%);
-  color: #030712;
+  background: linear-gradient(135deg, #0ea5e9 0%, #2563eb 100%);
+  color: #ffffff;
   font-weight: 600;
   transition: filter 150ms ease, transform 120ms ease, box-shadow 150ms ease;
+  box-shadow:
+    0 4px 14px -4px rgba(14, 165, 233, 0.38),
+    inset 0 1px 0 rgba(255, 255, 255, 0.25);
+}
+
+.dark .nexa-btn-primary {
+  background: linear-gradient(135deg, #38bdf8 0%, #3b82f6 100%);
+  color: #030712;
   box-shadow:
     0 4px 16px -4px rgba(56, 189, 248, 0.35),
     inset 0 1px 0 rgba(255, 255, 255, 0.35);
 }
 
 .nexa-btn-primary:hover:not(:disabled) {
-  filter: brightness(1.08);
+  filter: brightness(1.07);
   box-shadow:
-    0 6px 20px -4px rgba(56, 189, 248, 0.45),
-    inset 0 1px 0 rgba(255, 255, 255, 0.45);
+    0 6px 20px -4px rgba(14, 165, 233, 0.45),
+    inset 0 1px 0 rgba(255, 255, 255, 0.35);
 }
 
 .nexa-btn-secondary {
@@ -80,27 +205,27 @@ body {
   gap: 0.375rem;
   white-space: nowrap;
   border-radius: 0.75rem;
-  background-color: rgba(15, 23, 42, 0.72);
-  border: 1px solid rgba(148, 163, 184, 0.22);
-  color: #e2e8f0;
+  background-color: var(--nexa-btn-sec-bg);
+  border: 1px solid var(--nexa-border-strong);
+  color: var(--nexa-btn-sec-text);
   font-weight: 500;
   transition: background-color 150ms ease, border-color 150ms ease, color 150ms ease;
 }
 
 .nexa-btn-secondary:hover:not(:disabled) {
-  background-color: rgba(30, 41, 59, 0.85);
-  border-color: rgba(56, 189, 248, 0.4);
-  color: #ffffff;
+  background-color: var(--nexa-btn-sec-hover);
+  border-color: var(--nexa-border-accent);
+  color: var(--nexa-text-heading);
 }
 
 .nexa-tabular {
   font-variant-numeric: tabular-nums;
 }
 
-/* Subtle dark scrollbars */
+/* Subtle scrollbars */
 .nexa-scroll {
   scrollbar-width: thin;
-  scrollbar-color: rgba(100, 116, 139, 0.45) transparent;
+  scrollbar-color: var(--nexa-scroll-thumb) transparent;
 }
 
 .nexa-scroll::-webkit-scrollbar {
@@ -113,12 +238,12 @@ body {
 }
 
 .nexa-scroll::-webkit-scrollbar-thumb {
-  background-color: rgba(100, 116, 139, 0.45);
+  background-color: var(--nexa-scroll-thumb);
   border-radius: 9999px;
 }
 
 .nexa-scroll::-webkit-scrollbar-thumb:hover {
-  background-color: rgba(148, 163, 184, 0.7);
+  background-color: var(--nexa-scroll-thumb-hover);
 }
 
 @keyframes nexa-caret-blink {

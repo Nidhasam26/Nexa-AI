@@ -393,7 +393,8 @@ NEXA-AI/
 │   ├── docker/                       # backend.Dockerfile, frontend.Dockerfile, qdrant.Dockerfile
 │   ├── nginx/                        # nexa-ai.conf (TLS + HSTS reverse proxy)
 │   └── scripts/                      # backup/restore_postgres.(ps1|sh) & backup/restore_qdrant.(ps1|sh)
-├── docs/                             # Handover, user guide, architecture ADRs, operations runbook
+├── docs/                             # Handover, user guide, architecture ADRs, operations runbook, reports/
+│   └── reports/                      # Historical milestone, audit & review reports
 ├── FINAL-PRODUCT-ACCEPTANCE-REPORT.md
 ├── RELEASE-READINESS-CHECKLIST.md
 ├── FINAL-DEMO-GUIDE.md

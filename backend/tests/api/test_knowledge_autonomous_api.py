@@ -823,3 +823,225 @@ async def test_multi_domain_knowledge_building_contradictions_followups_and_isol
         kg_recall_b = recall_b.json()["assistant_message"]["metadata"]["knowledge_grounding"]
         assert kg_recall_b["counts"]["unverified_facts"] == 0
         assert kg_recall_b["counts"]["verified_facts"] == 0
+
+
+@pytest.mark.asyncio
+async def test_conversational_conditional_rule_acquisition_and_deterministic_inference(
+    tmp_path: Path,
+) -> None:
+    """Verify paired conversational IF rules persist as AST rules and fire at 68%, 82%, 75%."""
+    async with _open_app(tmp_path) as (_app, client):
+        headers_a = await _signup_headers(client, "rule_acq_a@example.com")
+        headers_b = await _signup_headers(client, "rule_acq_b@example.com")
+
+        conv_resp = await client.post(
+            "/api/v1/conversations",
+            headers=headers_a,
+            json={
+                "title": "Conversational Rule Acquisition",
+                "metadata": {"unified_assistant": True},
+            },
+        )
+        assert conv_resp.status_code == 201
+        conv_id = conv_resp.json()["id"]
+
+        # 1. Teach both eligibility rules directly -> persisted as active AST KnowledgeRules
+        teach_rules = await client.post(
+            f"/api/v1/conversations/{conv_id}/turns",
+            headers=headers_a,
+            json={
+                "content": (
+                    "If a student's attendance is below 75%, they are ineligible "
+                    "for the examination. If attendance is 75% or above, they are eligible."
+                )
+            },
+        )
+        assert teach_rules.status_code == 201, teach_rules.text
+        teach_meta = teach_rules.json()["assistant_message"]["metadata"]
+        acq_meta = teach_meta["autonomous_acquisition"]
+        assert acq_meta["intent"] == "learn_statement"
+        assert acq_meta["lifecycle_stage"] == "persisted"
+        assert acq_meta["counts"]["rules_identified"] == 2
+        assert acq_meta["counts"]["rules_activated"] == 2
+
+        rules_list_resp = await client.get(
+            "/api/v1/knowledge/rules",
+            headers=headers_a,
+            params={"scope": "user", "status": "active"},
+        )
+        assert rules_list_resp.status_code == 200
+        user_rules = rules_list_resp.json()["items"]
+        assert len(user_rules) == 2
+        rule_by_slug = {r["slug"]: r for r in user_rules}
+        assert "attendance-ineligible" in rule_by_slug
+        assert "attendance-eligible" in rule_by_slug
+        rule_inelig = rule_by_slug["attendance-ineligible"]
+        rule_elig = rule_by_slug["attendance-eligible"]
+        assert rule_inelig["is_enabled"] is True
+        assert rule_elig["is_enabled"] is True
+        assert rule_inelig["metadata"]["epistemic_origin"] == "user_confirmed"
+        assert rule_inelig["metadata"]["verification_status"] == "unverified"
+        assert rule_elig["metadata"]["verification_status"] == "unverified"
+
+        async def _assert_boundary_case(
+            *,
+            instruction: str,
+            expected_att: str,
+            expected_target_slug: str,
+            expected_rule: dict[str, Any],
+        ) -> None:
+            upd = await client.post(
+                f"/api/v1/conversations/{conv_id}/turns",
+                headers=headers_a,
+                json={"content": instruction},
+            )
+            assert upd.status_code == 201, upd.text
+            assert (
+                upd.json()["assistant_message"]["metadata"]["autonomous_acquisition"][
+                    "lifecycle_stage"
+                ]
+                == "persisted"
+            )
+
+            rels_resp = await client.get("/api/v1/knowledge/relations", headers=headers_a)
+            assert rels_resp.status_code == 200
+            att_rel_ids = {
+                r["id"] for r in rels_resp.json()["items"] if r["slug"] == "attendance"
+            }
+            facts_resp = await client.get(
+                "/api/v1/knowledge/facts",
+                headers=headers_a,
+                params={"scope": "user", "status": "active"},
+            )
+            assert facts_resp.status_code == 200
+            att_facts = [
+                f
+                for f in facts_resp.json()["items"]
+                if f["relation_id"] in att_rel_ids
+                and f["object_value"] == expected_att
+                and f["verification_status"] == "unverified"
+            ]
+            assert len(att_facts) == 1
+            att_fact_id = att_facts[0]["id"]
+
+            # Direct deterministic forward-inference endpoint verification (persist_derived=False)
+            fwd_resp = await client.post(
+                "/api/v1/knowledge/reasoning/forward",
+                headers=headers_a,
+                json={"include_system": True, "persist_derived": False},
+            )
+            assert fwd_resp.status_code == 200, fwd_resp.text
+            fwd_data = fwd_resp.json()
+            assert fwd_data["termination_reason"] == "fixpoint"
+            assert fwd_data["trace"]["stats"]["facts_derived"] == 1
+            assert len(fwd_data["derived_facts"]) == 1
+            derived = fwd_data["derived_facts"][0]
+            assert derived["derived_by_rule_id"] == expected_rule["id"]
+            assert derived["derived_by_rule_slug"] == expected_rule["slug"]
+            assert att_fact_id in derived["premise_fact_ids"]
+            trace_steps = fwd_data["trace"]["steps"]
+            assert any(
+                st["rule_id"] == expected_rule["id"]
+                and st["matched"]
+                and st["match_count"] >= 1
+                and att_fact_id in st["premise_fact_ids"]
+                for st in trace_steps
+            )
+            print(
+                f"\n[LIVE_PROOF att={expected_att}%] stored_fact_id={att_fact_id} "
+                f"executable_rule_ids=[{rule_inelig['id']}, {rule_elig['id']}] "
+                f"activated_rule_id={derived['derived_by_rule_id']} "
+                f"({derived['derived_by_rule_slug']}) "
+                f"derived_fact_count={fwd_data['trace']['stats']['facts_derived']} "
+                f"conclusion={expected_target_slug} trace_steps={len(trace_steps)} "
+                f"premise_fact_ids={derived['premise_fact_ids']}"
+            )
+
+            # Query through unified /chat turn and inspect deterministic provenance + tool result
+            q_resp = await client.post(
+                f"/api/v1/conversations/{conv_id}/turns",
+                headers=headers_a,
+                json={"content": "Is Zorvan eligible for the examination?"},
+            )
+            assert q_resp.status_code == 201, q_resp.text
+            q_meta = q_resp.json()["assistant_message"]["metadata"]
+            kg = q_meta["knowledge_grounding"]
+            assert kg["counts"]["derived_facts"] == 1
+            assert kg["termination_reason"] == "fixpoint"
+            assert f"{expected_rule['slug']}@v{expected_rule['version']}" in kg["rule_refs"]
+            assert any(expected_target_slug in s.lower() for s in kg["derived_summaries"])
+            run_inf_tools = [
+                t
+                for t in q_meta.get("tool_executions", [])
+                if t.get("tool") == "knowledge.run_inference"
+            ]
+            assert run_inf_tools and run_inf_tools[0]["status"] == "succeeded"
+
+        # Test A: 68% -> Ineligible
+        await _assert_boundary_case(
+            instruction="Remember that Zorvan has 68% attendance.",
+            expected_att="68",
+            expected_target_slug="ineligible",
+            expected_rule=rule_inelig,
+        )
+
+        # Test B: 82% -> Eligible (supersedes 68%)
+        await _assert_boundary_case(
+            instruction="Update Zorvan's attendance to 82%.",
+            expected_att="82",
+            expected_target_slug="eligible",
+            expected_rule=rule_elig,
+        )
+
+        # Test C: 75% boundary -> Eligible (supersedes 82%; < 75 does not fire)
+        await _assert_boundary_case(
+            instruction="Update Zorvan's attendance to 75%.",
+            expected_att="75",
+            expected_target_slug="eligible",
+            expected_rule=rule_elig,
+        )
+
+        # Ambiguous qualitative rule must NOT be activated into an executable rule
+        amb_resp = await client.post(
+            f"/api/v1/conversations/{conv_id}/turns",
+            headers=headers_a,
+            json={"content": "If attendance is low, the student is ineligible."},
+        )
+        assert amb_resp.status_code == 201
+        amb_acq = amb_resp.json()["assistant_message"]["metadata"]["autonomous_acquisition"]
+        assert amb_acq["lifecycle_stage"] == "awaiting_confirmation"
+        assert amb_acq["counts"]["rules_activated"] == 0
+
+        # Conflicting threshold / opposite conclusion / boundary shift flag conflicts cleanly
+        for conflict_text in (
+            "If a student's attendance is below 85%, they are ineligible.",
+            "If a student's attendance is below 75%, they are eligible.",
+            "If a student's attendance is at most 75%, they are ineligible.",
+        ):
+            conf_resp = await client.post(
+                f"/api/v1/conversations/{conv_id}/turns",
+                headers=headers_a,
+                json={"content": conflict_text},
+            )
+            assert conf_resp.status_code == 201, conflict_text
+            conf_acq = conf_resp.json()["assistant_message"]["metadata"][
+                "autonomous_acquisition"
+            ]
+            assert conf_acq["lifecycle_stage"] == "conflict_detected", conflict_text
+            assert conf_acq["counts"]["rules_activated"] == 0, conflict_text
+
+        # Strict tenant isolation: User B sees zero rules and derives zero facts
+        b_fwd = await client.post(
+            "/api/v1/knowledge/reasoning/forward",
+            headers=headers_b,
+            json={"include_system": True, "persist_derived": False},
+        )
+        assert b_fwd.status_code == 200
+        assert b_fwd.json()["derived_facts"] == []
+        b_rules = await client.get(
+            "/api/v1/knowledge/rules",
+            headers=headers_b,
+            params={"scope": "user", "status": "active"},
+        )
+        assert b_rules.status_code == 200
+        assert b_rules.json()["items"] == []

@@ -1147,8 +1147,8 @@ export function KnowledgeWorkspace() {
   if (authStatus === "loading") {
     return (
       <div className="space-y-4">
-        <div className="h-8 w-56 animate-pulse rounded-lg bg-slate-800/80" />
-        <div className="h-48 animate-pulse rounded-2xl border border-slate-800 bg-slate-900/50" />
+        <div className="h-8 w-56 animate-pulse rounded-lg bg-[var(--nexa-surface)]" />
+        <div className="h-48 animate-pulse rounded-2xl border border-[var(--nexa-border)] bg-[var(--nexa-surface)]" />
       </div>
     );
   }
@@ -1157,8 +1157,8 @@ export function KnowledgeWorkspace() {
     return (
       <div className="mx-auto max-w-md py-6">
         <div className="mb-5 text-center">
-          <h1 className="text-2xl font-bold text-white">Knowledge Base</h1>
-          <p className="mt-1 text-sm text-slate-400">
+          <h1 className="text-2xl font-bold text-[var(--nexa-text-heading)]">Knowledge Base</h1>
+          <p className="mt-1 text-sm text-[var(--nexa-text-muted)]">
             Sign in to acquire structured knowledge, browse verified facts, and
             inspect provenance sources.
           </p>
@@ -1172,13 +1172,13 @@ export function KnowledgeWorkspace() {
     <div className="space-y-6" data-testid="knowledge-workspace">
       <div className="nexa-panel flex flex-wrap items-start justify-between gap-4 p-5 sm:p-6">
         <div>
-          <span className="inline-flex items-center rounded-full border border-cyan-400/30 bg-cyan-500/10 px-2.5 py-0.5 text-[10px] font-semibold uppercase tracking-[0.12em] text-cyan-200">
+          <span className="inline-flex items-center rounded-full border border-cyan-400/30 bg-cyan-500/10 px-2.5 py-0.5 text-[10px] font-semibold uppercase tracking-[0.12em] text-sky-800 dark:text-cyan-200">
             Structured Knowledge Base
           </span>
-          <h1 className="mt-2 text-2xl font-semibold tracking-tight text-white">
+          <h1 className="mt-2 text-2xl font-semibold tracking-tight text-[var(--nexa-text-heading)]">
             Knowledge Management
           </h1>
-          <p className="mt-1 max-w-2xl text-sm text-slate-300">
+          <p className="mt-1 max-w-2xl text-sm text-[var(--nexa-text-secondary)]">
             Add company documents, CSV tables, or structured facts so Nexa-AI
             grounds every answer in verified evidence and cites exact sources.
           </p>
@@ -1193,7 +1193,7 @@ export function KnowledgeWorkspace() {
           </button>
           <Link
             href="/rules"
-            className="nexa-btn-secondary border-indigo-400/35 bg-indigo-500/10 px-3.5 py-2 text-xs text-indigo-100 hover:border-indigo-400/60"
+            className="nexa-btn-secondary border-indigo-400/35 bg-indigo-500/10 px-3.5 py-2 text-xs text-indigo-900 dark:text-indigo-100 hover:border-indigo-400/60"
           >
             Define Rules <span aria-hidden="true">-&gt;</span>
           </Link>
@@ -1210,7 +1210,7 @@ export function KnowledgeWorkspace() {
       <div
         role="tablist"
         aria-label="Knowledge sections"
-        className="flex flex-wrap gap-2 border-b border-slate-800/80 pb-3"
+        className="flex flex-wrap gap-2 border-b border-[var(--nexa-border)] pb-3"
       >
         {(
           [
@@ -1237,7 +1237,7 @@ export function KnowledgeWorkspace() {
               className={
                 selected
                   ? "nexa-btn-primary px-3.5 py-2 text-xs"
-                  : "rounded-xl border border-slate-800/90 bg-[#0b1328]/80 px-3.5 py-2 text-xs font-medium text-slate-300 transition hover:border-slate-700 hover:text-white"
+                  : "rounded-xl border border-[var(--nexa-border)] bg-[var(--nexa-surface)] px-3.5 py-2 text-xs font-medium text-[var(--nexa-text-secondary)] transition hover:border-[var(--nexa-border-strong)] hover:text-[var(--nexa-text-heading)]"
               }
             >
               {tab.label}
@@ -1250,13 +1250,13 @@ export function KnowledgeWorkspace() {
         <div
           role="status"
           data-testid="knowledge-status-banner"
-          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-500/35 bg-emerald-950/30 px-4 py-3 text-xs text-emerald-200"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-500/35 bg-emerald-50 dark:bg-emerald-950/30 px-4 py-3 text-xs text-emerald-800 dark:text-emerald-200"
         >
           <span>{statusBanner}</span>
           <button
             type="button"
             onClick={() => setStatusBanner(null)}
-            className="font-semibold text-emerald-300 underline-offset-2 hover:underline"
+            className="font-semibold text-emerald-700 dark:text-emerald-300 underline-offset-2 hover:underline"
           >
             Dismiss
           </button>
@@ -1267,13 +1267,13 @@ export function KnowledgeWorkspace() {
         <div
           role="alert"
           data-testid="knowledge-error-banner"
-          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-500/35 bg-rose-950/35 px-4 py-3 text-xs text-rose-200"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-500/35 bg-rose-50 dark:bg-rose-950/35 px-4 py-3 text-xs text-rose-800 dark:text-rose-200"
         >
           <span>{errorBanner}</span>
           <button
             type="button"
             onClick={() => setErrorBanner(null)}
-            className="font-semibold text-rose-300 underline-offset-2 hover:underline"
+            className="font-semibold text-rose-700 dark:text-rose-300 underline-offset-2 hover:underline"
           >
             Dismiss
           </button>
@@ -1285,14 +1285,14 @@ export function KnowledgeWorkspace() {
         <div className="grid gap-6 lg:grid-cols-12">
           <section className="nexa-panel min-w-0 space-y-4 p-5 lg:col-span-5">
             <div>
-              <h2 className="text-base font-semibold text-white">
+              <h2 className="text-base font-semibold text-[var(--nexa-text-heading)]">
                 Ingestion Studio
               </h2>
-              <p className="mt-0.5 text-xs leading-relaxed text-slate-400">
+              <p className="mt-0.5 text-xs leading-relaxed text-[var(--nexa-text-muted)]">
                 Add company hierarchies, policies, technical docs, or research
                 notes. Everything stays isolated with strict source provenance.
               </p>
-              <div className="mt-2 flex flex-wrap gap-1.5 text-[10px] text-cyan-200">
+              <div className="mt-2 flex flex-wrap gap-1.5 text-[10px] text-sky-800 dark:text-cyan-200">
                 <span className="rounded-md border border-cyan-400/25 bg-cyan-500/10 px-2 py-0.5">
                   Company & Org
                 </span>
@@ -1323,8 +1323,8 @@ export function KnowledgeWorkspace() {
                   onClick={() => setAcqMode(m.id)}
                   className={
                     acqMode === m.id
-                      ? "rounded-lg bg-slate-800 px-3 py-1.5 text-xs font-semibold text-sky-300 ring-1 ring-sky-500/40"
-                      : "rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-1.5 text-xs font-medium text-slate-400 hover:text-slate-200"
+                      ? "rounded-lg bg-[var(--nexa-surface)] px-3 py-1.5 text-xs font-semibold text-sky-700 dark:text-sky-300 ring-1 ring-sky-500/40"
+                      : "rounded-lg border border-[var(--nexa-border)] bg-[var(--nexa-inset)] px-3 py-1.5 text-xs font-medium text-[var(--nexa-text-muted)] hover:text-[var(--nexa-text-heading)]"
                   }
                 >
                   {m.label}
@@ -1340,7 +1340,7 @@ export function KnowledgeWorkspace() {
               <div>
                 <label
                   htmlFor="acq-title"
-                  className="block text-xs font-medium text-slate-300"
+                  className="block text-xs font-medium text-[var(--nexa-text-secondary)]"
                 >
                   Source Title
                 </label>
@@ -1352,14 +1352,14 @@ export function KnowledgeWorkspace() {
                   value={acqTitle}
                   onChange={(e) => setAcqTitle(e.target.value)}
                   placeholder="e.g. Company Organization Handbook"
-                  className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white placeholder:text-slate-500 focus:border-sky-500 focus:outline-none"
+                  className="mt-1 w-full rounded-lg border border-[var(--nexa-border-strong)] bg-[var(--nexa-inset)] px-3 py-2 text-xs text-[var(--nexa-text-heading)] placeholder:text-slate-500 focus:border-sky-500 focus:outline-none"
                 />
               </div>
 
               <div>
                 <label
                   htmlFor="acq-uri"
-                  className="block text-xs font-medium text-slate-300"
+                  className="block text-xs font-medium text-[var(--nexa-text-secondary)]"
                 >
                   Source URI (optional)
                 </label>
@@ -1370,7 +1370,7 @@ export function KnowledgeWorkspace() {
                   value={acqUri}
                   onChange={(e) => setAcqUri(e.target.value)}
                   placeholder="https://example.org/handbook"
-                  className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white placeholder:text-slate-500 focus:border-sky-500 focus:outline-none"
+                  className="mt-1 w-full rounded-lg border border-[var(--nexa-border-strong)] bg-[var(--nexa-inset)] px-3 py-2 text-xs text-[var(--nexa-text-heading)] placeholder:text-slate-500 focus:border-sky-500 focus:outline-none"
                 />
               </div>
 
@@ -1378,7 +1378,7 @@ export function KnowledgeWorkspace() {
                 <div>
                   <label
                     htmlFor="acq-json"
-                    className="block text-xs font-medium text-slate-300"
+                    className="block text-xs font-medium text-[var(--nexa-text-secondary)]"
                   >
                     Structured JSON Bundle
                   </label>
@@ -1391,17 +1391,17 @@ export function KnowledgeWorkspace() {
                     placeholder={
                       '{\n  "entities": [\n    {"slug": "student", "name": "Student", "entity_type": "student"},\n    {"slug": "section-q", "name": "Section Q", "entity_type": "section"}\n  ],\n  "relations": [\n    {"slug": "belongs-to", "name": "Belongs To"},\n    {"slug": "attendance", "name": "Attendance", "is_functional": true}\n  ],\n  "facts": [\n    {"subject_slug": "student", "relation_slug": "belongs-to", "object_slug": "section-q", "verification_status": "verified"},\n    {"subject_slug": "student", "relation_slug": "attendance", "object_value": "68", "object_datatype": "number", "verification_status": "verified"}\n  ]\n}'
                     }
-                    className="nexa-scroll mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-[11px] text-slate-100 placeholder:text-slate-500 focus:border-sky-500 focus:outline-none"
+                    className="nexa-scroll mt-1 w-full rounded-lg border border-[var(--nexa-border-strong)] bg-[var(--nexa-inset)] px-3 py-2 font-mono text-[11px] text-[var(--nexa-text)] placeholder:text-slate-500 focus:border-sky-500 focus:outline-none"
                   />
-                  <p className="mt-1.5 text-[11px] text-slate-400">
+                  <p className="mt-1.5 text-[11px] text-[var(--nexa-text-muted)]">
                     For entity links, set{" "}
-                    <code className="text-cyan-300">object_slug</code> and omit{" "}
-                    <code className="text-cyan-300">object_value</code> /{" "}
-                    <code className="text-cyan-300">object_datatype</code>. For
+                    <code className="text-sky-700 dark:text-cyan-300">object_slug</code> and omit{" "}
+                    <code className="text-sky-700 dark:text-cyan-300">object_value</code> /{" "}
+                    <code className="text-sky-700 dark:text-cyan-300">object_datatype</code>. For
                     literal values, pass a string{" "}
-                    <code className="text-cyan-300">object_value</code> with{" "}
-                    <code className="text-cyan-300">object_datatype</code> in{" "}
-                    <code className="text-cyan-300">
+                    <code className="text-sky-700 dark:text-cyan-300">object_value</code> with{" "}
+                    <code className="text-sky-700 dark:text-cyan-300">object_datatype</code> in{" "}
+                    <code className="text-sky-700 dark:text-cyan-300">
                       string | number | boolean | datetime | json
                     </code>
                     .
@@ -1413,7 +1413,7 @@ export function KnowledgeWorkspace() {
                 <div>
                   <label
                     htmlFor="acq-csv"
-                    className="block text-xs font-medium text-slate-300"
+                    className="block text-xs font-medium text-[var(--nexa-text-secondary)]"
                   >
                     CSV SPO Triples
                   </label>
@@ -1426,16 +1426,16 @@ export function KnowledgeWorkspace() {
                     placeholder={
                       "subject_slug,relation_slug,object_slug,object_value,object_datatype,confidence,verification_status,excerpt\nengineering,employee-count,,25,number,1.0,verified,Handbook section 2"
                     }
-                    className="nexa-scroll mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-[11px] text-slate-100 placeholder:text-slate-500 focus:border-sky-500 focus:outline-none"
+                    className="nexa-scroll mt-1 w-full rounded-lg border border-[var(--nexa-border-strong)] bg-[var(--nexa-inset)] px-3 py-2 font-mono text-[11px] text-[var(--nexa-text)] placeholder:text-slate-500 focus:border-sky-500 focus:outline-none"
                   />
-                  <p className="mt-1.5 text-[11px] text-slate-400">
-                    Leave <code className="text-cyan-300">object_value</code> and{" "}
-                    <code className="text-cyan-300">object_datatype</code> blank
-                    when using <code className="text-cyan-300">object_slug</code>;
+                  <p className="mt-1.5 text-[11px] text-[var(--nexa-text-muted)]">
+                    Leave <code className="text-sky-700 dark:text-cyan-300">object_value</code> and{" "}
+                    <code className="text-sky-700 dark:text-cyan-300">object_datatype</code> blank
+                    when using <code className="text-sky-700 dark:text-cyan-300">object_slug</code>;
                     supported literal{" "}
-                    <code className="text-cyan-300">object_datatype</code>{" "}
+                    <code className="text-sky-700 dark:text-cyan-300">object_datatype</code>{" "}
                     values:{" "}
-                    <code className="text-cyan-300">
+                    <code className="text-sky-700 dark:text-cyan-300">
                       string | number | boolean | datetime | json
                     </code>
                     .
@@ -1449,7 +1449,7 @@ export function KnowledgeWorkspace() {
                     <div>
                       <label
                         htmlFor="acq-doc-format"
-                        className="block text-xs font-medium text-slate-300"
+                        className="block text-xs font-medium text-[var(--nexa-text-secondary)]"
                       >
                         Format
                       </label>
@@ -1464,7 +1464,7 @@ export function KnowledgeWorkspace() {
                               : "markdown"
                           )
                         }
-                        className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-2 text-xs text-white focus:border-sky-500 focus:outline-none"
+                        className="mt-1 w-full rounded-lg border border-[var(--nexa-border-strong)] bg-[var(--nexa-inset)] px-2.5 py-2 text-xs text-[var(--nexa-text-heading)] focus:border-sky-500 focus:outline-none"
                       >
                         <option value="markdown">Markdown</option>
                         <option value="plain_text">Plain text</option>
@@ -1473,7 +1473,7 @@ export function KnowledgeWorkspace() {
                     <div>
                       <label
                         htmlFor="acq-doc-type"
-                        className="block text-xs font-medium text-slate-300"
+                        className="block text-xs font-medium text-[var(--nexa-text-secondary)]"
                       >
                         Source Type
                       </label>
@@ -1484,7 +1484,7 @@ export function KnowledgeWorkspace() {
                         onChange={(e) =>
                           setAcqDocType(e.target.value as SourceType)
                         }
-                        className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-2 text-xs text-white focus:border-sky-500 focus:outline-none"
+                        className="mt-1 w-full rounded-lg border border-[var(--nexa-border-strong)] bg-[var(--nexa-inset)] px-2.5 py-2 text-xs text-[var(--nexa-text-heading)] focus:border-sky-500 focus:outline-none"
                       >
                         <option value="document">document</option>
                         <option value="manual">manual</option>
@@ -1494,7 +1494,7 @@ export function KnowledgeWorkspace() {
                   <div>
                     <label
                       htmlFor="acq-doc-content"
-                      className="block text-xs font-medium text-slate-300"
+                      className="block text-xs font-medium text-[var(--nexa-text-secondary)]"
                     >
                       Document Content
                     </label>
@@ -1505,7 +1505,7 @@ export function KnowledgeWorkspace() {
                       value={acqDocContent}
                       onChange={(e) => setAcqDocContent(e.target.value)}
                       placeholder="# Heading&#10;&#10;Paste Markdown or plain text document content..."
-                      className="nexa-scroll mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100 placeholder:text-slate-500 focus:border-sky-500 focus:outline-none"
+                      className="nexa-scroll mt-1 w-full rounded-lg border border-[var(--nexa-border-strong)] bg-[var(--nexa-inset)] px-3 py-2 text-xs text-[var(--nexa-text)] placeholder:text-slate-500 focus:border-sky-500 focus:outline-none"
                     />
                   </div>
                 </div>
@@ -1524,12 +1524,12 @@ export function KnowledgeWorkspace() {
             {lastAcquisition && (
               <div
                 data-testid="acquisition-summary-card"
-                className="nexa-inset p-3.5 text-[11px] text-slate-300"
+                className="nexa-inset p-3.5 text-[11px] text-[var(--nexa-text-secondary)]"
               >
-                <p className="font-semibold text-cyan-200">
+                <p className="font-semibold text-sky-800 dark:text-cyan-200">
                   Ingestion Summary ({lastAcquisition.source.title})
                 </p>
-                <p className="nexa-tabular mt-1 text-slate-400">
+                <p className="nexa-tabular mt-1 text-[var(--nexa-text-muted)]">
                   Entities: +{lastAcquisition.entities_created} (reused{" "}
                   {lastAcquisition.entities_reused}) · Relations: +
                   {lastAcquisition.relations_created} (reused{" "}
@@ -1545,10 +1545,10 @@ export function KnowledgeWorkspace() {
           <section className="nexa-panel min-w-0 space-y-4 p-5 lg:col-span-7">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
-                <h2 className="text-base font-semibold text-white">
+                <h2 className="text-base font-semibold text-[var(--nexa-text-heading)]">
                   Knowledge Sources
                 </h2>
-                <p className="nexa-tabular text-[11px] text-slate-400">
+                <p className="nexa-tabular text-[11px] text-[var(--nexa-text-muted)]">
                   Showing {visibleSources.length} of {sourcesTotal} source
                   {sourcesTotal === 1 ? "" : "s"}
                 </p>
@@ -1560,7 +1560,7 @@ export function KnowledgeWorkspace() {
                   placeholder="Search sources..."
                   value={sourceSearch}
                   onChange={(e) => setSourceSearch(e.target.value)}
-                  className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white placeholder:text-slate-500 focus:border-cyan-400/60 focus:outline-none"
+                  className="rounded-lg border border-[var(--nexa-border-strong)] bg-[var(--nexa-inset)] px-2.5 py-1.5 text-xs text-[var(--nexa-text-heading)] placeholder:text-slate-500 focus:border-cyan-400/60 focus:outline-none"
                 />
                 <select
                   aria-label="Filter sources by status"
@@ -1570,7 +1570,7 @@ export function KnowledgeWorkspace() {
                       e.target.value === "archived" ? "archived" : "active"
                     )
                   }
-                  className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200 focus:border-cyan-400/60 focus:outline-none"
+                  className="rounded-lg border border-[var(--nexa-border-strong)] bg-[var(--nexa-inset)] px-2.5 py-1.5 text-xs text-[var(--nexa-text)] focus:border-cyan-400/60 focus:outline-none"
                 >
                   <option value="active">Active</option>
                   <option value="archived">Archived</option>
@@ -1585,7 +1585,7 @@ export function KnowledgeWorkspace() {
                         : "all"
                     )
                   }
-                  className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200 focus:border-cyan-400/60 focus:outline-none"
+                  className="rounded-lg border border-[var(--nexa-border-strong)] bg-[var(--nexa-inset)] px-2.5 py-1.5 text-xs text-[var(--nexa-text)] focus:border-cyan-400/60 focus:outline-none"
                 >
                   <option value="all">All scopes</option>
                   <option value="user">My private sources</option>
@@ -1595,17 +1595,17 @@ export function KnowledgeWorkspace() {
             </div>
 
             {sourcesLoading && (
-              <div className="py-8 text-center text-xs text-slate-400">
+              <div className="py-8 text-center text-xs text-[var(--nexa-text-muted)]">
                 Loading knowledge sources...
               </div>
             )}
 
             {!sourcesLoading && visibleSources.length === 0 && (
               <div className="nexa-inset p-6 text-center">
-                <p className="text-sm font-medium text-slate-200">
+                <p className="text-sm font-medium text-[var(--nexa-text)]">
                   No knowledge sources found
                 </p>
-                <p className="mt-1 text-xs text-slate-400">
+                <p className="mt-1 text-xs text-[var(--nexa-text-muted)]">
                   {sourceSearch.trim()
                     ? `No loaded sources match "${sourceSearch.trim()}".`
                     : "Acquire structured JSON, CSV triples, or documents on the left to populate your knowledge base."}
@@ -1624,25 +1624,25 @@ export function KnowledgeWorkspace() {
                     <li
                       key={src.id}
                       data-testid={`knowledge-source-item-${src.id}`}
-                      className="rounded-xl border border-slate-800 bg-slate-950/60 p-3.5"
+                      className="rounded-xl border border-[var(--nexa-border)] bg-[var(--nexa-inset)] p-3.5"
                     >
                       <div className="flex flex-wrap items-start justify-between gap-2">
                         <div className="min-w-0 flex-1">
                           <div className="flex flex-wrap items-center gap-2">
-                            <span className="truncate text-sm font-semibold text-white">
+                            <span className="truncate text-sm font-semibold text-[var(--nexa-text-heading)]">
                               {src.title}
                             </span>
-                            <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
+                            <span className="rounded bg-[var(--nexa-surface)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--nexa-text-secondary)]">
                               {src.source_type}
                             </span>
-                            <span className="rounded-full border border-slate-700 bg-slate-900 px-2 py-0.5 text-[10px] text-slate-300">
+                            <span className="rounded-full border border-[var(--nexa-border-strong)] bg-[var(--nexa-inset)] px-2 py-0.5 text-[10px] text-[var(--nexa-text-secondary)]">
                               {src.scope}
                             </span>
                             <span
                               className={
                                 src.status === "active"
-                                  ? "rounded-full border border-emerald-500/35 bg-emerald-500/15 px-2 py-0.5 text-[10px] text-emerald-300"
-                                  : "rounded-full border border-amber-500/35 bg-amber-500/15 px-2 py-0.5 text-[10px] text-amber-300"
+                                  ? "rounded-full border border-emerald-500/35 bg-emerald-500/15 px-2 py-0.5 text-[10px] text-emerald-700 dark:text-emerald-300"
+                                  : "rounded-full border border-amber-500/35 bg-amber-500/15 px-2 py-0.5 text-[10px] text-amber-700 dark:text-amber-300"
                               }
                             >
                               {src.status}
@@ -1670,7 +1670,7 @@ export function KnowledgeWorkspace() {
                             <button
                               type="button"
                               onClick={() => void handleToggleSegments(src)}
-                              className="rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:bg-slate-800"
+                              className="rounded-md border border-[var(--nexa-border-strong)] bg-[var(--nexa-inset)] px-2.5 py-1 text-[11px] font-medium text-[var(--nexa-text)] hover:bg-[var(--nexa-surface-hover)]"
                             >
                               {isExpanded ? "Hide segments" : "Segments"}
                             </button>
@@ -1682,7 +1682,7 @@ export function KnowledgeWorkspace() {
                                   type="button"
                                   disabled={isBusy}
                                   onClick={() => void handleArchiveSource(src)}
-                                  className="rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1 text-[11px] font-medium text-amber-300 hover:bg-slate-800 disabled:opacity-50"
+                                  className="rounded-md border border-[var(--nexa-border-strong)] bg-[var(--nexa-inset)] px-2.5 py-1 text-[11px] font-medium text-amber-700 dark:text-amber-300 hover:bg-[var(--nexa-surface-hover)] disabled:opacity-50"
                                 >
                                   Archive
                                 </button>
@@ -1703,7 +1703,7 @@ export function KnowledgeWorkspace() {
                                     onClick={() =>
                                       setConfirmDeleteSourceId(null)
                                     }
-                                    className="rounded-md border border-slate-700 px-2 py-1 text-[11px] text-slate-300 hover:bg-slate-800"
+                                    className="rounded-md border border-[var(--nexa-border-strong)] px-2 py-1 text-[11px] text-[var(--nexa-text-secondary)] hover:bg-[var(--nexa-surface-hover)]"
                                   >
                                     Cancel
                                   </button>
@@ -1715,7 +1715,7 @@ export function KnowledgeWorkspace() {
                                   onClick={() =>
                                     setConfirmDeleteSourceId(src.id)
                                   }
-                                  className="rounded-md border border-rose-500/35 bg-rose-950/30 px-2.5 py-1 text-[11px] font-medium text-rose-200 hover:bg-rose-950/60"
+                                  className="rounded-md border border-rose-500/35 bg-rose-50 dark:bg-rose-950/30 px-2.5 py-1 text-[11px] font-medium text-rose-800 dark:text-rose-200 hover:bg-rose-100 dark:hover:bg-rose-950/60"
                                 >
                                   Delete
                                 </button>
@@ -1726,13 +1726,13 @@ export function KnowledgeWorkspace() {
                       </div>
 
                       {isExpanded && (
-                        <div className="mt-3 border-t border-slate-800 pt-2.5 text-[11px]">
+                        <div className="mt-3 border-t border-[var(--nexa-border)] pt-2.5 text-[11px]">
                           {segmentsLoading ? (
-                            <p className="text-slate-400">
+                            <p className="text-[var(--nexa-text-muted)]">
                               Loading segments...
                             </p>
                           ) : sourceSegments.length === 0 ? (
-                            <p className="text-slate-400">
+                            <p className="text-[var(--nexa-text-muted)]">
                               No stored document segments for this source.
                             </p>
                           ) : (
@@ -1740,15 +1740,15 @@ export function KnowledgeWorkspace() {
                               {sourceSegments.map((seg) => (
                                 <li
                                   key={seg.id}
-                                  className="rounded-lg border border-slate-800 bg-slate-900/70 p-2"
+                                  className="rounded-lg border border-[var(--nexa-border)] bg-[var(--nexa-surface)] p-2"
                                 >
-                                  <p className="font-mono text-[10px] text-sky-300">
+                                  <p className="font-mono text-[10px] text-sky-700 dark:text-sky-300">
                                     #{seg.segment_index + 1} · {seg.locator}
                                     {seg.heading_path.length > 0
                                       ? ` (${seg.heading_path.join(" / ")})`
                                       : ""}
                                   </p>
-                                  <p className="mt-1 whitespace-pre-wrap break-words text-slate-300">
+                                  <p className="mt-1 whitespace-pre-wrap break-words text-[var(--nexa-text-secondary)]">
                                     {seg.content}
                                   </p>
                                 </li>
@@ -1767,7 +1767,7 @@ export function KnowledgeWorkspace() {
               <button
                 type="button"
                 onClick={() => void loadSources(true, sources.length)}
-                className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs font-medium text-slate-200 hover:bg-slate-800"
+                className="w-full rounded-lg border border-[var(--nexa-border-strong)] bg-[var(--nexa-inset)] px-3 py-2 text-xs font-medium text-[var(--nexa-text)] hover:bg-[var(--nexa-surface-hover)]"
               >
                 Load more sources
               </button>
@@ -1788,7 +1788,7 @@ export function KnowledgeWorkspace() {
                 placeholder="Search facts by entity, relation, or value..."
                 value={factSearch}
                 onChange={(e) => setFactSearch(e.target.value)}
-                className="min-w-[200px] rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white placeholder:text-slate-500 focus:border-cyan-400/60 focus:outline-none"
+                className="min-w-[200px] rounded-lg border border-[var(--nexa-border-strong)] bg-[var(--nexa-inset)] px-2.5 py-1.5 text-xs text-[var(--nexa-text-heading)] placeholder:text-slate-500 focus:border-cyan-400/60 focus:outline-none"
               />
               <select
                 aria-label="Filter facts by verification status"
@@ -1798,7 +1798,7 @@ export function KnowledgeWorkspace() {
                     e.target.value as "all" | VerificationStatus
                   )
                 }
-                className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200 focus:border-cyan-400/60 focus:outline-none"
+                className="rounded-lg border border-[var(--nexa-border-strong)] bg-[var(--nexa-inset)] px-2.5 py-1.5 text-xs text-[var(--nexa-text)] focus:border-cyan-400/60 focus:outline-none"
               >
                 <option value="all">All verification statuses</option>
                 <option value="verified">Verified</option>
@@ -1816,7 +1816,7 @@ export function KnowledgeWorkspace() {
                       : "all"
                   )
                 }
-                className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200 focus:border-cyan-400/60 focus:outline-none"
+                className="rounded-lg border border-[var(--nexa-border-strong)] bg-[var(--nexa-inset)] px-2.5 py-1.5 text-xs text-[var(--nexa-text)] focus:border-cyan-400/60 focus:outline-none"
               >
                 <option value="all">All scopes</option>
                 <option value="user">My private facts</option>
@@ -1824,7 +1824,7 @@ export function KnowledgeWorkspace() {
               </select>
             </div>
             <div className="flex items-center gap-3">
-              <span className="nexa-tabular text-xs text-slate-400">
+              <span className="nexa-tabular text-xs text-[var(--nexa-text-muted)]">
                 Showing {visibleFacts.length} of {factsTotal}
               </span>
               <button
@@ -1842,11 +1842,11 @@ export function KnowledgeWorkspace() {
               onSubmit={(e) => void handleCreateFact(e)}
               className="nexa-panel space-y-3 p-5"
             >
-              <h2 className="text-sm font-semibold text-white">
+              <h2 className="text-sm font-semibold text-[var(--nexa-text-heading)]">
                 Create Structured Fact
               </h2>
               {activeCatalogEntities.length === 0 || activeCatalogRelations.length === 0 || activeCatalogSources.length === 0 ? (
-                <p className="text-xs text-amber-300">
+                <p className="text-xs text-amber-700 dark:text-amber-300">
                   Create or acquire at least one entity, relation, and active
                   source first before creating individual facts.
                 </p>
@@ -1856,7 +1856,7 @@ export function KnowledgeWorkspace() {
                     <div>
                       <label
                         htmlFor="fact-subject"
-                        className="block text-xs font-medium text-slate-300"
+                        className="block text-xs font-medium text-[var(--nexa-text-secondary)]"
                       >
                         Subject Entity
                       </label>
@@ -1864,7 +1864,7 @@ export function KnowledgeWorkspace() {
                         id="fact-subject"
                         value={factSubjectId}
                         onChange={(e) => setFactSubjectId(e.target.value)}
-                        className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-2 text-xs text-white"
+                        className="mt-1 w-full rounded-lg border border-[var(--nexa-border-strong)] bg-[var(--nexa-inset)] px-2.5 py-2 text-xs text-[var(--nexa-text-heading)]"
                       >
                         <option value="">Select subject...</option>
                         {activeCatalogEntities.map((ent) => (
@@ -1878,7 +1878,7 @@ export function KnowledgeWorkspace() {
                     <div>
                       <label
                         htmlFor="fact-relation"
-                        className="block text-xs font-medium text-slate-300"
+                        className="block text-xs font-medium text-[var(--nexa-text-secondary)]"
                       >
                         Relation
                       </label>
@@ -1886,7 +1886,7 @@ export function KnowledgeWorkspace() {
                         id="fact-relation"
                         value={factRelationId}
                         onChange={(e) => setFactRelationId(e.target.value)}
-                        className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-2 text-xs text-white"
+                        className="mt-1 w-full rounded-lg border border-[var(--nexa-border-strong)] bg-[var(--nexa-inset)] px-2.5 py-2 text-xs text-[var(--nexa-text-heading)]"
                       >
                         <option value="">Select relation...</option>
                         {activeCatalogRelations.map((rel) => (
@@ -1900,7 +1900,7 @@ export function KnowledgeWorkspace() {
                     <div>
                       <label
                         htmlFor="fact-target-mode"
-                        className="block text-xs font-medium text-slate-300"
+                        className="block text-xs font-medium text-[var(--nexa-text-secondary)]"
                       >
                         Target Type
                       </label>
@@ -1912,7 +1912,7 @@ export function KnowledgeWorkspace() {
                             e.target.value === "entity" ? "entity" : "literal"
                           )
                         }
-                        className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-2 text-xs text-white"
+                        className="mt-1 w-full rounded-lg border border-[var(--nexa-border-strong)] bg-[var(--nexa-inset)] px-2.5 py-2 text-xs text-[var(--nexa-text-heading)]"
                       >
                         <option value="literal">Literal Value</option>
                         <option value="entity">Entity Reference</option>
@@ -1925,7 +1925,7 @@ export function KnowledgeWorkspace() {
                       <div>
                         <label
                           htmlFor="fact-object-entity"
-                          className="block text-xs font-medium text-slate-300"
+                          className="block text-xs font-medium text-[var(--nexa-text-secondary)]"
                         >
                           Target Entity
                         </label>
@@ -1935,7 +1935,7 @@ export function KnowledgeWorkspace() {
                           onChange={(e) =>
                             setFactObjectEntityId(e.target.value)
                           }
-                          className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-2 text-xs text-white"
+                          className="mt-1 w-full rounded-lg border border-[var(--nexa-border-strong)] bg-[var(--nexa-inset)] px-2.5 py-2 text-xs text-[var(--nexa-text-heading)]"
                         >
                           <option value="">Select target entity...</option>
                           {activeCatalogEntities.map((ent) => (
@@ -1950,7 +1950,7 @@ export function KnowledgeWorkspace() {
                         <div>
                           <label
                             htmlFor="fact-object-value"
-                            className="block text-xs font-medium text-slate-300"
+                            className="block text-xs font-medium text-[var(--nexa-text-secondary)]"
                           >
                             Object Value
                           </label>
@@ -1960,13 +1960,13 @@ export function KnowledgeWorkspace() {
                             value={factObjectValue}
                             onChange={(e) => setFactObjectValue(e.target.value)}
                             placeholder="25"
-                            className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+                            className="mt-1 w-full rounded-lg border border-[var(--nexa-border-strong)] bg-[var(--nexa-inset)] px-3 py-2 text-xs text-[var(--nexa-text-heading)]"
                           />
                         </div>
                         <div>
                           <label
                             htmlFor="fact-object-datatype"
-                            className="block text-xs font-medium text-slate-300"
+                            className="block text-xs font-medium text-[var(--nexa-text-secondary)]"
                           >
                             Datatype
                           </label>
@@ -1978,7 +1978,7 @@ export function KnowledgeWorkspace() {
                                 e.target.value as ObjectDatatype
                               )
                             }
-                            className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-2 text-xs text-white"
+                            className="mt-1 w-full rounded-lg border border-[var(--nexa-border-strong)] bg-[var(--nexa-inset)] px-2.5 py-2 text-xs text-[var(--nexa-text-heading)]"
                           >
                             <option value="string">string</option>
                             <option value="number">number</option>
@@ -1993,7 +1993,7 @@ export function KnowledgeWorkspace() {
                     <div>
                       <label
                         htmlFor="fact-verification"
-                        className="block text-xs font-medium text-slate-300"
+                        className="block text-xs font-medium text-[var(--nexa-text-secondary)]"
                       >
                         Verification Status
                       </label>
@@ -2005,7 +2005,7 @@ export function KnowledgeWorkspace() {
                             e.target.value as VerificationStatus
                           )
                         }
-                        className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-2 text-xs text-white"
+                        className="mt-1 w-full rounded-lg border border-[var(--nexa-border-strong)] bg-[var(--nexa-inset)] px-2.5 py-2 text-xs text-[var(--nexa-text-heading)]"
                       >
                         <option value="verified">verified</option>
                         <option value="unverified">unverified</option>
@@ -2018,7 +2018,7 @@ export function KnowledgeWorkspace() {
                     <div>
                       <label
                         htmlFor="fact-source"
-                        className="block text-xs font-medium text-slate-300"
+                        className="block text-xs font-medium text-[var(--nexa-text-secondary)]"
                       >
                         Backing Source
                       </label>
@@ -2028,7 +2028,7 @@ export function KnowledgeWorkspace() {
                         onChange={(e) =>
                           setFactEvidenceSourceId(e.target.value)
                         }
-                        className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-2 text-xs text-white"
+                        className="mt-1 w-full rounded-lg border border-[var(--nexa-border-strong)] bg-[var(--nexa-inset)] px-2.5 py-2 text-xs text-[var(--nexa-text-heading)]"
                       >
                         <option value="">Select active source...</option>
                         {activeCatalogSources.map((src) => (
@@ -2041,7 +2041,7 @@ export function KnowledgeWorkspace() {
                     <div>
                       <label
                         htmlFor="fact-confidence"
-                        className="block text-xs font-medium text-slate-300"
+                        className="block text-xs font-medium text-[var(--nexa-text-secondary)]"
                       >
                         Confidence (0–1)
                       </label>
@@ -2050,13 +2050,13 @@ export function KnowledgeWorkspace() {
                         type="text"
                         value={factConfidence}
                         onChange={(e) => setFactConfidence(e.target.value)}
-                        className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+                        className="mt-1 w-full rounded-lg border border-[var(--nexa-border-strong)] bg-[var(--nexa-inset)] px-3 py-2 text-xs text-[var(--nexa-text-heading)]"
                       />
                     </div>
                     <div>
                       <label
                         htmlFor="fact-excerpt"
-                        className="block text-xs font-medium text-slate-300"
+                        className="block text-xs font-medium text-[var(--nexa-text-secondary)]"
                       >
                         Evidence Excerpt
                       </label>
@@ -2066,7 +2066,7 @@ export function KnowledgeWorkspace() {
                         value={factEvidenceExcerpt}
                         onChange={(e) => setFactEvidenceExcerpt(e.target.value)}
                         placeholder="Supporting quote or section..."
-                        className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+                        className="mt-1 w-full rounded-lg border border-[var(--nexa-border-strong)] bg-[var(--nexa-inset)] px-3 py-2 text-xs text-[var(--nexa-text-heading)]"
                       />
                     </div>
                   </div>
@@ -2086,17 +2086,17 @@ export function KnowledgeWorkspace() {
           )}
 
           {factsLoading && (
-            <div className="py-8 text-center text-xs text-slate-400">
+            <div className="py-8 text-center text-xs text-[var(--nexa-text-muted)]">
               Loading knowledge facts...
             </div>
           )}
 
           {!factsLoading && visibleFacts.length === 0 && (
             <div className="nexa-panel p-6 text-center">
-              <p className="text-sm font-medium text-slate-200">
+              <p className="text-sm font-medium text-[var(--nexa-text)]">
                 No matching knowledge facts
               </p>
-              <p className="mt-1 text-xs text-slate-400">
+              <p className="mt-1 text-xs text-[var(--nexa-text-muted)]">
                 Acquire a JSON bundle or CSV file, or adjust your search,
                 verification, and scope filters.
               </p>
@@ -2134,28 +2134,28 @@ export function KnowledgeWorkspace() {
                       <div className="min-w-0 flex-1 space-y-2.5">
                         <div className="flex flex-wrap items-center gap-2 text-xs sm:text-sm">
                           {fact.polarity === "negated" && (
-                            <span className="rounded-md border border-rose-400/35 bg-rose-500/15 px-2 py-0.5 font-mono text-[11px] font-semibold text-rose-200">
+                            <span className="rounded-md border border-rose-400/35 bg-rose-500/15 px-2 py-0.5 font-mono text-[11px] font-semibold text-rose-800 dark:text-rose-200">
                               NOT
                             </span>
                           )}
-                          <span className="rounded-lg border border-slate-700/80 bg-[#070c1b] px-2.5 py-1 font-medium text-white">
+                          <span className="rounded-lg border border-[var(--nexa-border-strong)] bg-[var(--nexa-inset)] px-2.5 py-1 font-medium text-[var(--nexa-text-heading)]">
                             {subjLabel}
                           </span>
-                          <span className="font-mono text-xs text-cyan-300">
+                          <span className="font-mono text-xs text-sky-700 dark:text-cyan-300">
                             --[{relLabel}]--&gt;
                           </span>
-                          <span className="rounded-lg border border-blue-400/30 bg-blue-500/10 px-2.5 py-1 font-medium text-blue-100">
+                          <span className="rounded-lg border border-blue-500/30 bg-blue-500/10 px-2.5 py-1 font-medium text-blue-800 dark:border-blue-400/30 dark:text-blue-100">
                             {objLabel}
                           </span>
                         </div>
-                        <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-400">
+                        <div className="flex flex-wrap items-center gap-2 text-[11px] text-[var(--nexa-text-muted)]">
                           <span
                             className={
                               fact.verification_status === "verified"
-                                ? "rounded-full border border-emerald-500/35 bg-emerald-500/15 px-2 py-0.5 font-medium text-emerald-300"
+                                ? "rounded-full border border-emerald-500/35 bg-emerald-500/15 px-2 py-0.5 font-medium text-emerald-700 dark:text-emerald-300"
                                 : fact.verification_status === "disputed"
-                                  ? "rounded-full border border-rose-500/35 bg-rose-500/15 px-2 py-0.5 font-medium text-rose-300"
-                                  : "rounded-full border border-amber-500/35 bg-amber-500/15 px-2 py-0.5 font-medium text-amber-300"
+                                  ? "rounded-full border border-rose-500/35 bg-rose-500/15 px-2 py-0.5 font-medium text-rose-700 dark:text-rose-300"
+                                  : "rounded-full border border-amber-500/35 bg-amber-500/15 px-2 py-0.5 font-medium text-amber-700 dark:text-amber-300"
                             }
                           >
                             {fact.verification_status}
@@ -2173,7 +2173,7 @@ export function KnowledgeWorkspace() {
                         <button
                           type="button"
                           onClick={() => void handleInspectFact(fact)}
-                          className="rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:bg-slate-800"
+                          className="rounded-md border border-[var(--nexa-border-strong)] bg-[var(--nexa-inset)] px-2.5 py-1 text-[11px] font-medium text-[var(--nexa-text)] hover:bg-[var(--nexa-surface-hover)]"
                         >
                           {isSelected ? "Hide evidence" : "Inspect evidence"}
                         </button>
@@ -2186,7 +2186,7 @@ export function KnowledgeWorkspace() {
                                 onClick={() =>
                                   void handleUpdateFactStatus(fact, "verified")
                                 }
-                                className="rounded-md border border-emerald-500/35 bg-emerald-950/30 px-2.5 py-1 text-[11px] font-medium text-emerald-200 hover:bg-emerald-950/60"
+                                className="rounded-md border border-emerald-500/35 bg-emerald-50 dark:bg-emerald-950/30 px-2.5 py-1 text-[11px] font-medium text-emerald-800 dark:text-emerald-200 hover:bg-emerald-100 dark:hover:bg-emerald-950/60"
                               >
                                 Verify
                               </button>
@@ -2198,7 +2198,7 @@ export function KnowledgeWorkspace() {
                                 onClick={() =>
                                   void handleUpdateFactStatus(fact, "disputed")
                                 }
-                                className="rounded-md border border-amber-500/35 bg-amber-950/30 px-2.5 py-1 text-[11px] font-medium text-amber-200 hover:bg-amber-950/60"
+                                className="rounded-md border border-amber-500/35 bg-amber-50 dark:bg-amber-950/30 px-2.5 py-1 text-[11px] font-medium text-amber-800 dark:text-amber-200 hover:bg-amber-100 dark:hover:bg-amber-950/60"
                               >
                                 Dispute
                               </button>
@@ -2211,7 +2211,7 @@ export function KnowledgeWorkspace() {
                                   ? setEditingFactId(null)
                                   : startEditFact(fact)
                               }
-                              className="rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:bg-slate-800"
+                              className="rounded-md border border-[var(--nexa-border-strong)] bg-[var(--nexa-inset)] px-2.5 py-1 text-[11px] font-medium text-[var(--nexa-text)] hover:bg-[var(--nexa-surface-hover)]"
                             >
                               {editingFactId === fact.id ? "Cancel edit" : "Edit"}
                             </button>
@@ -2229,7 +2229,7 @@ export function KnowledgeWorkspace() {
                                 type="button"
                                 disabled={isBusy}
                                 onClick={() => setConfirmDeleteFactId(fact.id)}
-                                className="rounded-md border border-rose-500/35 bg-rose-950/30 px-2.5 py-1 text-[11px] font-medium text-rose-200 hover:bg-rose-950/60"
+                                className="rounded-md border border-rose-500/35 bg-rose-50 dark:bg-rose-950/30 px-2.5 py-1 text-[11px] font-medium text-rose-800 dark:text-rose-200 hover:bg-rose-100 dark:hover:bg-rose-950/60"
                               >
                                 Delete
                               </button>
@@ -2247,7 +2247,7 @@ export function KnowledgeWorkspace() {
                         <div>
                           <label
                             htmlFor={`edit-status-${fact.id}`}
-                            className="block text-[11px] font-medium text-slate-300"
+                            className="block text-[11px] font-medium text-[var(--nexa-text-secondary)]"
                           >
                             Verification Status
                           </label>
@@ -2259,7 +2259,7 @@ export function KnowledgeWorkspace() {
                                 e.target.value as VerificationStatus
                               )
                             }
-                            className="mt-1 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white"
+                            className="mt-1 rounded-lg border border-[var(--nexa-border-strong)] bg-[var(--nexa-inset)] px-2.5 py-1.5 text-xs text-[var(--nexa-text-heading)]"
                           >
                             <option value="verified">verified</option>
                             <option value="unverified">unverified</option>
@@ -2270,7 +2270,7 @@ export function KnowledgeWorkspace() {
                         <div>
                           <label
                             htmlFor={`edit-conf-${fact.id}`}
-                            className="block text-[11px] font-medium text-slate-300"
+                            className="block text-[11px] font-medium text-[var(--nexa-text-secondary)]"
                           >
                             Confidence (0–1)
                           </label>
@@ -2281,7 +2281,7 @@ export function KnowledgeWorkspace() {
                             onChange={(e) =>
                               setEditFactConfidence(e.target.value)
                             }
-                            className="mt-1 w-24 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-xs text-white"
+                            className="mt-1 w-24 rounded-lg border border-[var(--nexa-border-strong)] bg-[var(--nexa-inset)] px-2.5 py-1.5 font-mono text-xs text-[var(--nexa-text-heading)]"
                           />
                         </div>
                         <button
@@ -2298,15 +2298,15 @@ export function KnowledgeWorkspace() {
                     {isSelected && (
                       <div
                         data-testid={`knowledge-fact-evidence-${fact.id}`}
-                        className="mt-3 border-t border-slate-800 pt-3 text-[11px]"
+                        className="mt-3 border-t border-[var(--nexa-border)] pt-3 text-[11px]"
                       >
                         {selectedFactLoading ? (
-                          <p className="text-slate-400">
+                          <p className="text-[var(--nexa-text-muted)]">
                             Loading evidence details...
                           </p>
                         ) : (
                           <div className="space-y-2">
-                            <p className="font-semibold text-slate-300">
+                            <p className="font-semibold text-[var(--nexa-text-secondary)]">
                               Provenance Evidence ({selectedFact.evidence.length})
                             </p>
                             {selectedFact.evidence.map((ev) => {
@@ -2314,16 +2314,16 @@ export function KnowledgeWorkspace() {
                               return (
                                 <div
                                   key={ev.id}
-                                  className="rounded-lg border border-slate-800 bg-slate-950/80 p-2.5 text-slate-300"
+                                  className="rounded-lg border border-[var(--nexa-border)] bg-[var(--nexa-inset)] p-2.5 text-[var(--nexa-text-secondary)]"
                                 >
-                                  <p className="font-medium text-white">
+                                  <p className="font-medium text-[var(--nexa-text-heading)]">
                                     Source:{" "}
                                     {src
                                       ? `${src.title} (${src.source_type})`
                                       : ev.source_id}
                                   </p>
                                   {ev.excerpt && (
-                                    <p className="mt-1 break-words text-slate-300">
+                                    <p className="mt-1 break-words text-[var(--nexa-text-secondary)]">
                                       Excerpt: &ldquo;{ev.excerpt}&rdquo;
                                     </p>
                                   )}
@@ -2348,7 +2348,7 @@ export function KnowledgeWorkspace() {
             <button
               type="button"
               onClick={() => void loadFacts(true, facts.length)}
-              className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs font-medium text-slate-200 hover:bg-slate-800"
+              className="w-full rounded-lg border border-[var(--nexa-border-strong)] bg-[var(--nexa-inset)] px-3 py-2 text-xs font-medium text-[var(--nexa-text)] hover:bg-[var(--nexa-surface-hover)]"
             >
               Load more facts
             </button>
@@ -2362,7 +2362,7 @@ export function KnowledgeWorkspace() {
           {/* Entities */}
           <section className="nexa-panel min-w-0 space-y-4 p-5">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <h2 className="text-base font-semibold text-white">
+              <h2 className="text-base font-semibold text-[var(--nexa-text-heading)]">
                 Entities ({entitiesTotal})
               </h2>
               <button
@@ -2377,7 +2377,7 @@ export function KnowledgeWorkspace() {
             {showCreateEntity && (
               <form
                 onSubmit={(e) => void handleCreateEntity(e)}
-                className="space-y-2.5 rounded-xl border border-slate-800 bg-slate-950/70 p-3.5"
+                className="space-y-2.5 rounded-xl border border-[var(--nexa-border)] bg-[var(--nexa-inset)] p-3.5"
               >
                 <div className="grid gap-2.5 sm:grid-cols-3">
                   <input
@@ -2386,7 +2386,7 @@ export function KnowledgeWorkspace() {
                     placeholder="slug (e.g. engineering)"
                     value={newEntitySlug}
                     onChange={(e) => setNewEntitySlug(e.target.value)}
-                    className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-xs text-white"
+                    className="rounded-lg border border-[var(--nexa-border-strong)] bg-[var(--nexa-inset)] px-2.5 py-1.5 font-mono text-xs text-[var(--nexa-text-heading)]"
                   />
                   <input
                     type="text"
@@ -2394,7 +2394,7 @@ export function KnowledgeWorkspace() {
                     placeholder="Display name"
                     value={newEntityName}
                     onChange={(e) => setNewEntityName(e.target.value)}
-                    className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white"
+                    className="rounded-lg border border-[var(--nexa-border-strong)] bg-[var(--nexa-inset)] px-2.5 py-1.5 text-xs text-[var(--nexa-text-heading)]"
                   />
                   <input
                     type="text"
@@ -2402,7 +2402,7 @@ export function KnowledgeWorkspace() {
                     placeholder="Type (department)"
                     value={newEntityType}
                     onChange={(e) => setNewEntityType(e.target.value)}
-                    className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white"
+                    className="rounded-lg border border-[var(--nexa-border-strong)] bg-[var(--nexa-inset)] px-2.5 py-1.5 text-xs text-[var(--nexa-text-heading)]"
                   />
                 </div>
                 <input
@@ -2411,7 +2411,7 @@ export function KnowledgeWorkspace() {
                   placeholder="Optional description"
                   value={newEntityDesc}
                   onChange={(e) => setNewEntityDesc(e.target.value)}
-                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white"
+                  className="w-full rounded-lg border border-[var(--nexa-border-strong)] bg-[var(--nexa-inset)] px-2.5 py-1.5 text-xs text-[var(--nexa-text-heading)]"
                 />
                 <div className="flex justify-end">
                   <button
@@ -2432,7 +2432,7 @@ export function KnowledgeWorkspace() {
                 placeholder="Search entities by name or slug..."
                 value={entitySearch}
                 onChange={(e) => setEntitySearch(e.target.value)}
-                className="min-w-0 flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white placeholder:text-slate-500 focus:border-sky-500 focus:outline-none"
+                className="min-w-0 flex-1 rounded-lg border border-[var(--nexa-border-strong)] bg-[var(--nexa-inset)] px-3 py-1.5 text-xs text-[var(--nexa-text-heading)] placeholder:text-slate-500 focus:border-sky-500 focus:outline-none"
               />
               <select
                 aria-label="Filter entities by scope"
@@ -2444,7 +2444,7 @@ export function KnowledgeWorkspace() {
                       : "all"
                   )
                 }
-                className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200"
+                className="rounded-lg border border-[var(--nexa-border-strong)] bg-[var(--nexa-inset)] px-2.5 py-1.5 text-xs text-[var(--nexa-text)]"
               >
                 <option value="all">All scopes</option>
                 <option value="user">Private</option>
@@ -2453,11 +2453,11 @@ export function KnowledgeWorkspace() {
             </div>
 
             {entitiesLoading ? (
-              <p className="py-6 text-center text-xs text-slate-400">
+              <p className="py-6 text-center text-xs text-[var(--nexa-text-muted)]">
                 Loading entities...
               </p>
             ) : entities.length === 0 ? (
-              <p className="py-6 text-center text-xs text-slate-400">
+              <p className="py-6 text-center text-xs text-[var(--nexa-text-muted)]">
                 No entities found.
               </p>
             ) : (
@@ -2465,17 +2465,17 @@ export function KnowledgeWorkspace() {
                 {entities.map((ent) => (
                   <li
                     key={ent.id}
-                    className="flex items-start justify-between gap-2 rounded-xl border border-slate-800 bg-slate-950/60 p-3"
+                    className="flex items-start justify-between gap-2 rounded-xl border border-[var(--nexa-border)] bg-[var(--nexa-inset)] p-3"
                   >
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="text-xs font-semibold text-white">
+                        <span className="text-xs font-semibold text-[var(--nexa-text-heading)]">
                           {ent.name}
                         </span>
-                        <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-sky-300">
+                        <span className="rounded bg-[var(--nexa-surface)] px-1.5 py-0.5 font-mono text-[10px] text-sky-700 dark:text-sky-300">
                           {ent.slug}
                         </span>
-                        <span className="rounded bg-slate-900 px-1.5 py-0.5 text-[10px] text-slate-400">
+                        <span className="rounded bg-[var(--nexa-inset)] px-1.5 py-0.5 text-[10px] text-[var(--nexa-text-muted)]">
                           {ent.entity_type}
                         </span>
                         <span className="text-[10px] text-slate-500">
@@ -2483,7 +2483,7 @@ export function KnowledgeWorkspace() {
                         </span>
                       </div>
                       {ent.description && (
-                        <p className="mt-1 text-[11px] text-slate-400">
+                        <p className="mt-1 text-[11px] text-[var(--nexa-text-muted)]">
                           {ent.description}
                         </p>
                       )}
@@ -2493,7 +2493,7 @@ export function KnowledgeWorkspace() {
                         type="button"
                         disabled={busyEntityId === ent.id}
                         onClick={() => void handleDeleteEntity(ent)}
-                        className="rounded-md border border-rose-500/35 bg-rose-950/30 px-2 py-1 text-[10px] text-rose-200 hover:bg-rose-950/60"
+                        className="rounded-md border border-rose-500/35 bg-rose-50 dark:bg-rose-950/30 px-2 py-1 text-[10px] text-rose-800 dark:text-rose-200 hover:bg-rose-100 dark:hover:bg-rose-950/60"
                       >
                         Delete
                       </button>
@@ -2507,7 +2507,7 @@ export function KnowledgeWorkspace() {
               <button
                 type="button"
                 onClick={() => void loadEntities(true, entities.length)}
-                className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs font-medium text-slate-200 hover:bg-slate-800"
+                className="w-full rounded-lg border border-[var(--nexa-border-strong)] bg-[var(--nexa-inset)] px-3 py-2 text-xs font-medium text-[var(--nexa-text)] hover:bg-[var(--nexa-surface-hover)]"
               >
                 Load more entities
               </button>
@@ -2517,7 +2517,7 @@ export function KnowledgeWorkspace() {
           {/* Relations */}
           <section className="nexa-panel min-w-0 space-y-4 p-5">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <h2 className="text-base font-semibold text-white">
+              <h2 className="text-base font-semibold text-[var(--nexa-text-heading)]">
                 Relations ({relationsTotal})
               </h2>
               <button
@@ -2532,7 +2532,7 @@ export function KnowledgeWorkspace() {
             {showCreateRelation && (
               <form
                 onSubmit={(e) => void handleCreateRelation(e)}
-                className="space-y-2.5 rounded-xl border border-slate-800 bg-slate-950/70 p-3.5"
+                className="space-y-2.5 rounded-xl border border-[var(--nexa-border)] bg-[var(--nexa-inset)] p-3.5"
               >
                 <div className="grid gap-2.5 sm:grid-cols-2">
                   <input
@@ -2541,7 +2541,7 @@ export function KnowledgeWorkspace() {
                     placeholder="slug (e.g. employee-count)"
                     value={newRelSlug}
                     onChange={(e) => setNewRelSlug(e.target.value)}
-                    className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-xs text-white"
+                    className="rounded-lg border border-[var(--nexa-border-strong)] bg-[var(--nexa-inset)] px-2.5 py-1.5 font-mono text-xs text-[var(--nexa-text-heading)]"
                   />
                   <input
                     type="text"
@@ -2549,7 +2549,7 @@ export function KnowledgeWorkspace() {
                     placeholder="Display name"
                     value={newRelName}
                     onChange={(e) => setNewRelName(e.target.value)}
-                    className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white"
+                    className="rounded-lg border border-[var(--nexa-border-strong)] bg-[var(--nexa-inset)] px-2.5 py-1.5 text-xs text-[var(--nexa-text-heading)]"
                   />
                 </div>
                 <input
@@ -2558,7 +2558,7 @@ export function KnowledgeWorkspace() {
                   placeholder="Optional description"
                   value={newRelDesc}
                   onChange={(e) => setNewRelDesc(e.target.value)}
-                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white"
+                  className="w-full rounded-lg border border-[var(--nexa-border-strong)] bg-[var(--nexa-inset)] px-2.5 py-1.5 text-xs text-[var(--nexa-text-heading)]"
                 />
                 <div className="flex justify-end">
                   <button
@@ -2573,11 +2573,11 @@ export function KnowledgeWorkspace() {
             )}
 
             {relationsLoading ? (
-              <p className="py-6 text-center text-xs text-slate-400">
+              <p className="py-6 text-center text-xs text-[var(--nexa-text-muted)]">
                 Loading relations...
               </p>
             ) : relations.length === 0 ? (
-              <p className="py-6 text-center text-xs text-slate-400">
+              <p className="py-6 text-center text-xs text-[var(--nexa-text-muted)]">
                 No relations found.
               </p>
             ) : (
@@ -2585,28 +2585,28 @@ export function KnowledgeWorkspace() {
                 {relations.map((rel) => (
                   <li
                     key={rel.id}
-                    className="flex items-start justify-between gap-2 rounded-xl border border-slate-800 bg-slate-950/60 p-3"
+                    className="flex items-start justify-between gap-2 rounded-xl border border-[var(--nexa-border)] bg-[var(--nexa-inset)] p-3"
                   >
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="text-xs font-semibold text-white">
+                        <span className="text-xs font-semibold text-[var(--nexa-text-heading)]">
                           {rel.name}
                         </span>
-                        <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-sky-300">
+                        <span className="rounded bg-[var(--nexa-surface)] px-1.5 py-0.5 font-mono text-[10px] text-sky-700 dark:text-sky-300">
                           {rel.slug}
                         </span>
                         {rel.is_functional && (
-                          <span className="rounded bg-indigo-950/60 px-1.5 py-0.5 text-[10px] text-indigo-300">
+                          <span className="rounded bg-indigo-100 dark:bg-indigo-950/60 px-1.5 py-0.5 text-[10px] text-indigo-700 dark:text-indigo-300">
                             functional
                           </span>
                         )}
                         {rel.is_symmetric && (
-                          <span className="rounded bg-indigo-950/60 px-1.5 py-0.5 text-[10px] text-indigo-300">
+                          <span className="rounded bg-indigo-100 dark:bg-indigo-950/60 px-1.5 py-0.5 text-[10px] text-indigo-700 dark:text-indigo-300">
                             symmetric
                           </span>
                         )}
                         {rel.is_transitive && (
-                          <span className="rounded bg-indigo-950/60 px-1.5 py-0.5 text-[10px] text-indigo-300">
+                          <span className="rounded bg-indigo-100 dark:bg-indigo-950/60 px-1.5 py-0.5 text-[10px] text-indigo-700 dark:text-indigo-300">
                             transitive
                           </span>
                         )}
@@ -2615,7 +2615,7 @@ export function KnowledgeWorkspace() {
                         </span>
                       </div>
                       {rel.description && (
-                        <p className="mt-1 text-[11px] text-slate-400">
+                        <p className="mt-1 text-[11px] text-[var(--nexa-text-muted)]">
                           {rel.description}
                         </p>
                       )}
@@ -2625,7 +2625,7 @@ export function KnowledgeWorkspace() {
                         type="button"
                         disabled={busyRelId === rel.id}
                         onClick={() => void handleDeleteRelation(rel)}
-                        className="rounded-md border border-rose-500/35 bg-rose-950/30 px-2 py-1 text-[10px] text-rose-200 hover:bg-rose-950/60"
+                        className="rounded-md border border-rose-500/35 bg-rose-50 dark:bg-rose-950/30 px-2 py-1 text-[10px] text-rose-800 dark:text-rose-200 hover:bg-rose-100 dark:hover:bg-rose-950/60"
                       >
                         Delete
                       </button>
@@ -2639,7 +2639,7 @@ export function KnowledgeWorkspace() {
               <button
                 type="button"
                 onClick={() => void loadRelations(true, relations.length)}
-                className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs font-medium text-slate-200 hover:bg-slate-800"
+                className="w-full rounded-lg border border-[var(--nexa-border-strong)] bg-[var(--nexa-inset)] px-3 py-2 text-xs font-medium text-[var(--nexa-text)] hover:bg-[var(--nexa-surface-hover)]"
               >
                 Load more relations
               </button>

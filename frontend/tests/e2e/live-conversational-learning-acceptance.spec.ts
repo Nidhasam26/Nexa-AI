@@ -83,9 +83,6 @@ test.describe("Live Browser Acceptance — Conversational Autonomous Knowledge A
       "Remember that our attendance threshold is 75%.",
       2
     );
-    await expect(ruleBubble.getByTestId("message-intent-badge")).toContainText(
-      "Knowledge Acquisition"
-    );
     await expect(
       ruleBubble.getByTestId("autonomous-lifecycle-badge")
     ).toContainText("persisted");
@@ -95,9 +92,6 @@ test.describe("Live Browser Acceptance — Conversational Autonomous Knowledge A
       "Remember that Section Q room is B-204.",
       3
     );
-    await expect(
-      unrelatedBubble.getByTestId("message-intent-badge")
-    ).toContainText("Knowledge Acquisition");
     await expect(
       unrelatedBubble.getByTestId("autonomous-lifecycle-badge")
     ).toContainText("persisted");
@@ -109,9 +103,6 @@ test.describe("Live Browser Acceptance — Conversational Autonomous Knowledge A
       page,
       "Remember that Zorvan has 68% attendance.",
       4
-    );
-    await expect(teachBubble.getByTestId("message-intent-badge")).toContainText(
-      "Knowledge Acquisition"
     );
     const teachAcqCard = teachBubble.getByTestId("message-autonomous-acquisition");
     await expect(teachAcqCard).toBeVisible();
@@ -134,9 +125,6 @@ test.describe("Live Browser Acceptance — Conversational Autonomous Knowledge A
       page,
       "Remember that Zorvan has 68% attendance.",
       5
-    );
-    await expect(dupBubble.getByTestId("message-intent-badge")).toContainText(
-      "Knowledge Acquisition"
     );
     await expect(
       dupBubble.getByTestId("message-autonomous-acquisition")
@@ -176,10 +164,10 @@ test.describe("Live Browser Acceptance — Conversational Autonomous Knowledge A
     const recallPanel = recallBubble.getByTestId("knowledge-grounding-panel");
     await expect(recallPanel).toBeVisible();
     await expect(
-      recallBubble.getByTestId("grounding-chip-unverified")
-    ).toContainText(/1|unverified/i);
+      recallPanel.getByTestId("grounding-section-unverified")
+    ).toContainText(/Unverified stored records[1-9]\d*/i);
     await expect(
-      recallBubble.getByTestId("grounding-chip-verified")
+      recallPanel.getByTestId("grounding-section-verified")
     ).toHaveCount(0);
     await expect(
       recallBubble.getByTestId("grounding-resolved-unverified-list")
@@ -196,9 +184,6 @@ test.describe("Live Browser Acceptance — Conversational Autonomous Knowledge A
       page,
       "Change Zorvan's attendance from 68% to 80%.",
       2
-    );
-    await expect(updateBubble.getByTestId("message-intent-badge")).toContainText(
-      "Knowledge Acquisition"
     );
     await expect(
       updateBubble.getByTestId("autonomous-lifecycle-badge")
@@ -221,7 +206,7 @@ test.describe("Live Browser Acceptance — Conversational Autonomous Knowledge A
       3
     );
     await expect(
-      reasonBubble.getByTestId("epistemic-badge-inferred")
+      reasonBubble.getByTestId("knowledge-grounding-toggle")
     ).toBeVisible({ timeout: 15_000 });
     await expect(reasonBubble).toContainText(/80|eligible|meets|yes/i);
     await expect(reasonBubble).not.toContainText(/\bineligible\b/i);
@@ -249,9 +234,6 @@ test.describe("Live Browser Acceptance — Conversational Autonomous Knowledge A
       "Forget Zorvan's attendance.",
       4
     );
-    await expect(forgetBubble.getByTestId("message-intent-badge")).toContainText(
-      "Knowledge Acquisition"
-    );
     await expect(
       forgetBubble.getByTestId("message-autonomous-acquisition")
     ).toContainText(/Archived facts:.*Zorvan.*80/i);
@@ -269,7 +251,7 @@ test.describe("Live Browser Acceptance — Conversational Autonomous Knowledge A
     );
     await expect(afterForgetBubble).not.toContainText(/\b68\b|\b80\b/);
     await expect(afterForgetBubble).toContainText(
-      /no\s+(?:[\w-]+\s+){0,4}(?:facts?|records?|data|attendance|knowledge)|not\s+(?:have|find|present|listed|available|contain)|missing|insufficient/i
+      /no\s+(?:[\w-]+\s+){0,4}(?:facts?|records?|data|attendance|knowledge)|not\s+(?:have|find|present|listed|available|contain|stored|tracked|recorded)|missing|insufficient/i
     );
 
     const unrelatedRecall = await sendTurnAndWait(

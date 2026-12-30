@@ -206,20 +206,20 @@ export function AuthForm({
     >
       <div className="mb-6">
         <div className="flex items-center justify-between gap-3">
-          <div className="inline-flex items-center gap-2 rounded-full border border-cyan-400/25 bg-cyan-400/10 px-2.5 py-1 font-mono text-[10px] font-semibold uppercase tracking-[0.14em] text-cyan-200">
-            <span className="h-1.5 w-1.5 rounded-full bg-cyan-400" />
+          <div className="inline-flex items-center gap-2 rounded-full border border-sky-500/25 bg-sky-500/10 px-2.5 py-1 font-mono text-[10px] font-semibold uppercase tracking-[0.14em] text-sky-700 dark:border-cyan-400/25 dark:bg-cyan-400/10 dark:text-cyan-200">
+            <span className="h-1.5 w-1.5 rounded-full bg-sky-500 dark:bg-cyan-400" />
             {mode === "login" ? "Welcome back" : "Create account"}
           </div>
           <NexaMark className="h-7 w-7 shrink-0 opacity-90" />
         </div>
 
-        <h2 className="mt-4 text-xl font-semibold tracking-tight text-white sm:text-2xl">
+        <h2 className="mt-4 text-xl font-semibold tracking-tight text-[var(--nexa-text-heading)] sm:text-2xl">
           {heading ??
             (mode === "login"
               ? "Sign in to Nexa-AI"
               : "Create your Nexa-AI account")}
         </h2>
-        <p className="mt-1.5 text-sm leading-relaxed text-slate-400">
+        <p className="mt-1.5 text-sm leading-relaxed text-[var(--nexa-text-muted)]">
           {subtitle ??
             (mode === "login"
               ? "Access your knowledge base, reasoning rules, and unified conversations."
@@ -240,8 +240,8 @@ export function AuthForm({
           onClick={() => switchMode("login")}
           className={
             mode === "login"
-              ? "rounded-lg border border-cyan-400/30 bg-blue-500/20 py-2 text-xs font-semibold text-white shadow-xs transition"
-              : "rounded-lg py-2 text-xs font-medium text-slate-400 transition hover:text-slate-200"
+              ? "rounded-lg border border-sky-500/30 bg-[var(--nexa-surface)] py-2 text-xs font-semibold text-[var(--nexa-text-heading)] shadow-xs transition dark:border-cyan-400/30 dark:bg-blue-500/20"
+              : "rounded-lg py-2 text-xs font-medium text-[var(--nexa-text-muted)] transition hover:text-[var(--nexa-text)]"
           }
         >
           Sign in
@@ -254,8 +254,8 @@ export function AuthForm({
           onClick={() => switchMode("register")}
           className={
             mode === "register"
-              ? "rounded-lg border border-cyan-400/30 bg-blue-500/20 py-2 text-xs font-semibold text-white shadow-xs transition"
-              : "rounded-lg py-2 text-xs font-medium text-slate-400 transition hover:text-slate-200"
+              ? "rounded-lg border border-sky-500/30 bg-[var(--nexa-surface)] py-2 text-xs font-semibold text-[var(--nexa-text-heading)] shadow-xs transition dark:border-cyan-400/30 dark:bg-blue-500/20"
+              : "rounded-lg py-2 text-xs font-medium text-[var(--nexa-text-muted)] transition hover:text-[var(--nexa-text)]"
           }
         >
           Create account
@@ -267,11 +267,11 @@ export function AuthForm({
           role="alert"
           aria-live="assertive"
           data-testid="auth-error-alert"
-          className="mb-5 rounded-xl border border-rose-500/40 bg-rose-950/40 px-4 py-3 text-sm text-rose-100"
+          className="mb-5 rounded-xl border border-rose-300 bg-rose-50 px-4 py-3 text-sm text-rose-900 dark:border-rose-500/40 dark:bg-rose-950/40 dark:text-rose-100"
         >
           <p className="font-medium leading-snug">{errorMessage}</p>
           {errorRequestId && (
-            <p className="mt-1 font-mono text-[11px] text-rose-300/80">
+            <p className="mt-1 font-mono text-[11px] text-rose-700 dark:text-rose-300/80">
               request_id={errorRequestId}
             </p>
           )}
@@ -287,7 +287,7 @@ export function AuthForm({
           <div>
             <label
               htmlFor="auth-display-name"
-              className="block text-xs font-medium text-slate-200"
+              className="block text-xs font-medium text-[var(--nexa-text-secondary)]"
             >
               Display name
             </label>
@@ -307,7 +307,7 @@ export function AuthForm({
                 if (errorMessage || errorRequestId) clearError();
               }}
               placeholder="Alex Rivera"
-              className="mt-1.5 w-full rounded-xl border border-slate-400/20 bg-[#070b18]/90 px-3.5 py-2.5 text-sm text-slate-100 placeholder:text-slate-500 transition focus:border-cyan-400/75 focus:outline-none focus:ring-2 focus:ring-cyan-400/25 disabled:opacity-60"
+              className="mt-1.5 w-full rounded-xl border border-[var(--nexa-border-strong)] bg-[var(--nexa-surface)] px-3.5 py-2.5 text-sm text-[var(--nexa-text)] placeholder:text-[var(--nexa-text-muted)] transition-[border-color,box-shadow] focus:border-sky-500 focus:outline-none focus:ring-2 focus:ring-sky-500/20 disabled:opacity-60 dark:bg-[#070b18]/90 dark:focus:border-cyan-400/75 dark:focus:ring-cyan-400/25"
             />
           </div>
         )}
@@ -315,7 +315,7 @@ export function AuthForm({
         <div>
           <label
             htmlFor="auth-email"
-            className="block text-xs font-medium text-slate-200"
+            className="block text-xs font-medium text-[var(--nexa-text-secondary)]"
           >
             Email address
           </label>
@@ -335,7 +335,7 @@ export function AuthForm({
               if (errorMessage || errorRequestId) clearError();
             }}
             placeholder="you@example.com"
-            className="mt-1.5 w-full rounded-xl border border-slate-400/20 bg-[#070b18]/90 px-3.5 py-2.5 text-sm text-slate-100 placeholder:text-slate-500 transition focus:border-cyan-400/75 focus:outline-none focus:ring-2 focus:ring-cyan-400/25 disabled:opacity-60"
+            className="mt-1.5 w-full rounded-xl border border-[var(--nexa-border-strong)] bg-[var(--nexa-surface)] px-3.5 py-2.5 text-sm text-[var(--nexa-text)] placeholder:text-[var(--nexa-text-muted)] transition-[border-color,box-shadow] focus:border-sky-500 focus:outline-none focus:ring-2 focus:ring-sky-500/20 disabled:opacity-60 dark:bg-[#070b18]/90 dark:focus:border-cyan-400/75 dark:focus:ring-cyan-400/25"
           />
         </div>
 
@@ -343,12 +343,12 @@ export function AuthForm({
           <div className="flex items-center justify-between gap-2">
             <label
               htmlFor="auth-password"
-              className="block text-xs font-medium text-slate-200"
+              className="block text-xs font-medium text-[var(--nexa-text-secondary)]"
             >
               Password
             </label>
             {mode === "register" && (
-              <span className="font-mono text-[11px] text-slate-400 nexa-tabular">
+              <span className="font-mono text-[11px] text-[var(--nexa-text-muted)] nexa-tabular">
                 {passwordGuidance.length}/{MIN_PASSWORD_LENGTH}+ chars
               </span>
             )}
@@ -383,7 +383,7 @@ export function AuthForm({
                   ? "At least 12 characters"
                   : "Enter your password"
               }
-              className="w-full rounded-xl border border-slate-400/20 bg-[#070b18]/90 py-2.5 pl-3.5 pr-11 text-sm text-slate-100 placeholder:text-slate-500 transition focus:border-cyan-400/75 focus:outline-none focus:ring-2 focus:ring-cyan-400/25 disabled:opacity-60"
+              className="w-full rounded-xl border border-[var(--nexa-border-strong)] bg-[var(--nexa-surface)] py-2.5 pl-3.5 pr-11 text-sm text-[var(--nexa-text)] placeholder:text-[var(--nexa-text-muted)] transition-[border-color,box-shadow] focus:border-sky-500 focus:outline-none focus:ring-2 focus:ring-sky-500/20 disabled:opacity-60 dark:bg-[#070b18]/90 dark:focus:border-cyan-400/75 dark:focus:ring-cyan-400/25"
             />
             <button
               type="button"
@@ -393,7 +393,7 @@ export function AuthForm({
               aria-pressed={showPassword}
               disabled={submitting}
               onClick={() => setShowPassword((prev) => !prev)}
-              className="absolute right-2 top-1/2 -translate-y-1/2 rounded-lg p-1.5 text-slate-400 transition hover:bg-slate-800/80 hover:text-cyan-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400/60 disabled:opacity-50"
+              className="absolute right-2 top-1/2 -translate-y-1/2 rounded-lg p-1.5 text-[var(--nexa-text-muted)] transition hover:bg-[var(--nexa-surface-hover)] hover:text-sky-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500/60 disabled:opacity-50 dark:hover:text-cyan-300 dark:focus-visible:ring-cyan-400/60"
             >
               {showPassword ? (
                 <IconEyeOff className="h-4 w-4" />
@@ -409,19 +409,21 @@ export function AuthForm({
               data-testid="auth-password-guidance"
               className="mt-2 space-y-1.5"
             >
-              <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-800/90">
+              <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800/90">
                 <div
                   className={`h-full rounded-full transition-all duration-200 ${
                     passwordGuidance.ready
-                      ? "bg-gradient-to-r from-cyan-400 to-emerald-400"
-                      : "bg-gradient-to-r from-amber-400 to-cyan-400"
+                      ? "bg-gradient-to-r from-sky-500 to-emerald-500 dark:from-cyan-400 dark:to-emerald-400"
+                      : "bg-gradient-to-r from-amber-500 to-sky-500 dark:from-amber-400 dark:to-cyan-400"
                   }`}
                   style={{ width: `${passwordGuidance.fillPercent}%` }}
                 />
               </div>
               <p
                 className={`text-[11px] leading-snug ${
-                  passwordGuidance.ready ? "text-emerald-300" : "text-slate-400"
+                  passwordGuidance.ready
+                    ? "text-emerald-700 dark:text-emerald-300"
+                    : "text-[var(--nexa-text-muted)]"
                 }`}
               >
                 {passwordGuidance.message}
@@ -452,7 +454,7 @@ export function AuthForm({
         </button>
       </form>
 
-      <div className="mt-5 border-t border-slate-400/10 pt-4 text-center text-xs text-slate-400">
+      <div className="mt-5 border-t border-[var(--nexa-border)] pt-4 text-center text-xs text-[var(--nexa-text-muted)]">
         {showRouteLink ? (
           mode === "login" ? (
             <p>
@@ -460,7 +462,7 @@ export function AuthForm({
               <Link
                 href="/register"
                 data-testid="auth-switch-route-link"
-                className="font-semibold text-cyan-300 transition hover:text-cyan-200 hover:underline"
+                className="font-semibold text-sky-600 transition hover:text-sky-700 hover:underline dark:text-cyan-300 dark:hover:text-cyan-200"
               >
                 Create an account
               </Link>
@@ -471,14 +473,14 @@ export function AuthForm({
               <Link
                 href="/login"
                 data-testid="auth-switch-route-link"
-                className="font-semibold text-cyan-300 transition hover:text-cyan-200 hover:underline"
+                className="font-semibold text-sky-600 transition hover:text-sky-700 hover:underline dark:text-cyan-300 dark:hover:text-cyan-200"
               >
                 Sign in instead
               </Link>
             </p>
           )
         ) : (
-          <p className="text-[11px] text-slate-500">
+          <p className="text-[11px] text-[var(--nexa-text-muted)]">
             HttpOnly refresh session · CSRF double-submit protected
           </p>
         )}

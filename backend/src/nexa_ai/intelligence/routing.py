@@ -115,6 +115,60 @@ _EXPLICIT_REMEMBER_BARE_RE: Final[re.Pattern[str]] = re.compile(
     re.IGNORECASE | re.DOTALL,
 )
 
+_RULE_CONDITIONAL_START_RE: Final[re.Pattern[str]] = re.compile(
+    r"^\s*(?:please\s+)?(?:(?:remember|save|store|record|learn)\s+(?:that\s+|:\s*)?)?"
+    r"(?:rule\s*:\s*)?(?:if|whenever)\b",
+    re.IGNORECASE,
+)
+
+_RULE_THRESHOLD_OP_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?:\b(?:below|under|less\s+than|fewer\s+than|above|over|more\s+than|"
+    r"greater\s+than|exceeds?|at\s+least|at\s+most|or\s+above|or\s+more|"
+    r"or\s+higher|or\s+greater|or\s+below|or\s+less|or\s+lower)\b|<=|>=|<|>)",
+    re.IGNORECASE,
+)
+
+_RULE_POLICY_OUTCOME_RE: Final[re.Pattern[str]] = re.compile(
+    r"\b(?:eligible|ineligible|not\s+eligible|disqualified|barred|qualif(?:y|ies|ied)|"
+    r"classified\s+as|marked\s+as|status|passes?|fails?|approved|rejected|critical|large|small)\b",
+    re.IGNORECASE,
+)
+
+_RULE_QUALITATIVE_HEDGE_RE: Final[re.Pattern[str]] = re.compile(
+    r"\b(?:attendance|score|employees?|temperature|threshold|quota)\b.*?"
+    r"\b(?:low|high|bad|good|around|approx(?:imately)?|roughly|maybe|perhaps|possibly)\b",
+    re.IGNORECASE,
+)
+
+_RULE_EVAL_CONSEQUENCE_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?:,\s*(?:then\s+)?|\bthen\s+).*?\b(?:check|tell|show|explain|list|calculate|"
+    r"compute|what|who|where|when|why|how|which|whether|would|could|should)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_explicit_conditional_rule_definition(stripped: str) -> bool:
+    """Return True when a non-question statement defines a conditional policy rule."""
+    if len(stripped) < 12 or stripped.endswith("?") or "```" in stripped:
+        return False
+    lower = stripped.lower()
+    if "http://" in lower or "https://" in lower:
+        return False
+    if _QUESTION_START_RE.match(stripped) or re.match(
+        r"^\s*(?:would|could|should|did|does|do)\b", stripped, re.IGNORECASE
+    ):
+        return False
+    if not _RULE_CONDITIONAL_START_RE.match(stripped):
+        return False
+    if _RULE_EVAL_CONSEQUENCE_RE.search(stripped):
+        return False
+    if not _RULE_POLICY_OUTCOME_RE.search(stripped):
+        return False
+    return bool(
+        _RULE_THRESHOLD_OP_RE.search(stripped)
+        or _RULE_QUALITATIVE_HEDGE_RE.search(stripped)
+    )
+
 
 def match_explicit_knowledge_instruction(
     user_message: str,
@@ -158,6 +212,12 @@ def match_explicit_knowledge_instruction(
     if delim_match:
         body = delim_match.group("body").strip()
         if len(body) >= 5 and not _QUESTION_START_RE.match(body):
+            if re.match(r"^(?:rule\s*:\s*)?(?:if|whenever)\b", body, re.IGNORECASE):
+                return (
+                    "learn_statement"
+                    if _is_explicit_conditional_rule_definition(body)
+                    else "none"
+                )
             return "learn_statement"
 
     bare_match = _EXPLICIT_REMEMBER_BARE_RE.match(stripped)
@@ -165,6 +225,9 @@ def match_explicit_knowledge_instruction(
         body = bare_match.group("body").strip()
         if len(body) >= 5 and not _QUESTION_START_RE.match(body):
             return "learn_statement"
+
+    if _is_explicit_conditional_rule_definition(stripped):
+        return "learn_statement"
 
     if _UNDERSTAND_DOC_KNOWLEDGE_RE.search(stripped) and not _QUESTION_START_RE.match(stripped):
         return "learn_statement"

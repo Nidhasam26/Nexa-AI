@@ -13,6 +13,7 @@ import {
   type StreamingDraftState,
   type TurnErrorBanner,
 } from "@/components/chat/MessageList";
+import { ShareDialog } from "@/components/chat/ShareDialog";
 import { useAuth } from "@/context/AuthProvider";
 import { ApiHttpError } from "@/lib/api";
 import {
@@ -20,12 +21,21 @@ import {
   cancelConversationTurn,
   createConversation,
   deleteConversation,
+  deleteConversationMessage,
   getConversation,
   listConversationMessages,
   listConversations,
+  setMessageFeedback,
   unarchiveConversation,
   updateConversationTitle,
+  updateUserMessage,
 } from "@/lib/chatApi";
+import {
+  buildReplyReference,
+  extractReplyTo,
+  formatConversationForShare,
+  formatResponseForShare,
+} from "@/lib/messageActions";
 import { streamConversationTurn } from "@/lib/sseClient";
 import {
   CANCELLED_SETTLE_MS,
@@ -39,6 +49,8 @@ import type {
   Conversation,
   ListableConversationStatus,
   Message,
+  MessageFeedbackRating,
+  MessageReplyReference,
   ProviderModelMeta,
 } from "@/types/chat";
 
@@ -50,24 +62,29 @@ const COMPANION_TONE_CLASSES: Readonly<
   Record<MascotStatusTone, { dot: string; badge: string }>
 > = {
   cyan: {
-    dot: "bg-cyan-400",
-    badge: "border-cyan-400/25 bg-cyan-400/10 text-cyan-200",
+    dot: "bg-sky-500 dark:bg-cyan-400",
+    badge:
+      "border-sky-500/25 bg-sky-500/10 text-sky-800 dark:border-cyan-400/25 dark:bg-cyan-400/10 dark:text-cyan-200",
   },
   emerald: {
-    dot: "bg-emerald-400",
-    badge: "border-emerald-400/30 bg-emerald-500/10 text-emerald-200",
+    dot: "bg-emerald-500 dark:bg-emerald-400",
+    badge:
+      "border-emerald-500/30 bg-emerald-500/10 text-emerald-800 dark:border-emerald-400/30 dark:text-emerald-200",
   },
   indigo: {
-    dot: "bg-indigo-400",
-    badge: "border-indigo-400/30 bg-indigo-500/10 text-indigo-200",
+    dot: "bg-indigo-500 dark:bg-indigo-400",
+    badge:
+      "border-indigo-500/30 bg-indigo-500/10 text-indigo-800 dark:border-indigo-400/30 dark:text-indigo-200",
   },
   amber: {
-    dot: "bg-amber-400",
-    badge: "border-amber-400/35 bg-amber-500/10 text-amber-200",
+    dot: "bg-amber-500 dark:bg-amber-400",
+    badge:
+      "border-amber-500/35 bg-amber-500/10 text-amber-800 dark:border-amber-400/35 dark:text-amber-200",
   },
   slate: {
     dot: "bg-slate-400",
-    badge: "border-slate-600/60 bg-slate-900/75 text-slate-300",
+    badge:
+      "border-[var(--nexa-border)] bg-[var(--nexa-surface)] text-[var(--nexa-text-secondary)]",
   },
 };
 
@@ -157,6 +174,17 @@ export function ChatWorkspace() {
   const [unarchiving, setUnarchiving] = useState(false);
   const [contextPanelOpen, setContextPanelOpen] = useState(false);
   const [attachmentResetSeq, setAttachmentResetSeq] = useState(0);
+  const [replyTo, setReplyTo] = useState<MessageReplyReference | null>(null);
+  const [highlightedMessageId, setHighlightedMessageId] = useState<string | null>(
+    null
+  );
+  const [shareDialogState, setShareDialogState] = useState<{
+    title: string;
+    markdownContent: string;
+    fileNameBase: string;
+  } | null>(null);
+  const composerTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Interactive mascot companion state
   const [welcomeActive, setWelcomeActive] = useState(true);
@@ -185,6 +213,9 @@ export function ChatWorkspace() {
   const conversationLoadSeqRef = useRef(0);
   const pendingAttachedSourceIdsRef = useRef<string[]>([]);
   const pendingAttachedProposalIdsRef = useRef<string[]>([]);
+  const pendingSourceProposalMapRef = useRef<Map<string, string | undefined>>(
+    new Map()
+  );
 
   const clearMascotTimers = useCallback(() => {
     if (welcomeTimerRef.current !== null) {
@@ -362,6 +393,7 @@ export function ChatWorkspace() {
     setHasAttachedSourcesDuringTurn(false);
     setTransientOutcome(null);
     triggerWelcomeGreeting();
+    pendingSourceProposalMapRef.current.clear();
     pendingAttachedSourceIdsRef.current = [];
     pendingAttachedProposalIdsRef.current = [];
     setAttachmentResetSeq((seq) => seq + 1);
@@ -583,14 +615,16 @@ export function ChatWorkspace() {
     setCancelledNotice(null);
     setMutationError(null);
     setLastSubmittedPrompt(null);
+    setReplyTo(null);
     setTransientOutcome(null);
     setIsTyping(false);
+    pendingSourceProposalMapRef.current.clear();
     pendingAttachedSourceIdsRef.current = [];
     pendingAttachedProposalIdsRef.current = [];
     setAttachmentResetSeq((seq) => seq + 1);
   };
 
-  const handleNewChat = () => {
+  const handleNewChat = useCallback(() => {
     userExplicitlyClearedRef.current = true;
     selectConversationId(null);
     if (streamingConvIdRef.current) {
@@ -607,13 +641,20 @@ export function ChatWorkspace() {
     setMutationError(null);
     setLastSubmittedPrompt(null);
     setComposerText("");
+    setReplyTo(null);
     setTransientOutcome(null);
     setIsTyping(false);
     triggerWelcomeGreeting();
+    pendingSourceProposalMapRef.current.clear();
     pendingAttachedSourceIdsRef.current = [];
     pendingAttachedProposalIdsRef.current = [];
     setAttachmentResetSeq((seq) => seq + 1);
-  };
+  }, [
+    abortActiveStreamImmediately,
+    selectConversationId,
+    statusFilter,
+    triggerWelcomeGreeting,
+  ]);
 
   const formatMutationError = (error: unknown, fallback: string): string => {
     if (error instanceof ApiHttpError) {
@@ -737,19 +778,27 @@ export function ChatWorkspace() {
   };
 
   const sendPrompt = useCallback(
-    async (rawPrompt: string) => {
+    async (
+      rawPrompt: string,
+      options: {
+        baseMessages?: Message[];
+        preserveDraftAndAttachments?: boolean;
+        replyToOverride?: MessageReplyReference | null;
+        alreadyLocked?: boolean;
+      } = {}
+    ): Promise<boolean> => {
       const trimmed = rawPrompt.trim();
-      if (
-        !trimmed ||
-        submitLockRef.current ||
-        isSubmitting ||
-        streamingConvIdRef.current !== null
-      ) {
-        return;
+      if (!trimmed || streamingConvIdRef.current !== null) {
+        return false;
+      }
+      if (!options.alreadyLocked) {
+        if (submitLockRef.current || isSubmitting) {
+          return false;
+        }
+        submitLockRef.current = true;
+        setIsSubmitting(true);
       }
 
-      submitLockRef.current = true;
-      setIsSubmitting(true);
       setTurnError(null);
       setCancelledNotice(null);
       setTransientOutcome(null);
@@ -794,7 +843,7 @@ export function ChatWorkspace() {
             error instanceof ApiHttpError ? error.requestId : undefined,
           userMessagePreserved: false,
         });
-        return;
+        return false;
       }
 
       const conversationId = targetConversation.id;
@@ -802,14 +851,29 @@ export function ChatWorkspace() {
         selectedConversationIdRef.current === conversationId;
       const optimisticId = `optimistic-${Date.now()}`;
       const nowIso = new Date().toISOString();
-      const attachedSourceIds = pendingAttachedSourceIdsRef.current.slice(0, 3);
-      const attachedProposalIds = pendingAttachedProposalIdsRef.current.slice(0, 3);
+      const preserveUiDraft = options.preserveDraftAndAttachments === true;
+      const attachedSourceIds = preserveUiDraft
+        ? []
+        : pendingAttachedSourceIdsRef.current.slice(0, 3);
+      const attachedProposalIds = preserveUiDraft
+        ? []
+        : pendingAttachedProposalIdsRef.current.slice(0, 3);
+      const activeReplyTo =
+        options.replyToOverride !== undefined
+          ? options.replyToOverride
+          : preserveUiDraft
+            ? null
+            : replyTo;
+      const effectiveBaseMessages = options.baseMessages ?? messages;
       const userTurnMetadata: Record<string, unknown> = {
         ...(attachedSourceIds.length > 0 ? { attached_source_ids: attachedSourceIds } : {}),
         ...(attachedProposalIds.length > 0 ? { attached_proposal_ids: attachedProposalIds } : {}),
+        ...(activeReplyTo ? { reply_to: activeReplyTo } : {}),
       };
       const hasTurnMeta =
-        attachedSourceIds.length > 0 || attachedProposalIds.length > 0;
+        attachedSourceIds.length > 0 ||
+        attachedProposalIds.length > 0 ||
+        activeReplyTo !== null;
       const optimisticUserMessage: Message = {
         id: optimisticId,
         conversation_id: conversationId,
@@ -817,20 +881,20 @@ export function ChatWorkspace() {
         role: "user",
         content: rawPrompt,
         sequence_number:
-          messages.length > 0
-            ? messages[messages.length - 1].sequence_number + 1
+          effectiveBaseMessages.length > 0
+            ? effectiveBaseMessages[effectiveBaseMessages.length - 1].sequence_number + 1
             : 1,
         metadata: userTurnMetadata,
         created_at: nowIso,
         updated_at: nowIso,
       };
 
-      pendingAttachedSourceIdsRef.current = [];
-      pendingAttachedProposalIdsRef.current = [];
-      setAttachmentResetSeq((seq) => seq + 1);
-      setComposerText("");
+      if (!preserveUiDraft) {
+        setComposerText("");
+        setReplyTo(null);
+      }
       setHasAttachedSourcesDuringTurn(hasTurnMeta);
-      setMessages((prev) => [...prev, optimisticUserMessage]);
+      setMessages([...effectiveBaseMessages, optimisticUserMessage]);
       setOptimisticMessageId(optimisticId);
       setStreamingConversationId(conversationId);
       streamingConvIdRef.current = conversationId;
@@ -845,6 +909,7 @@ export function ChatWorkspace() {
       abortControllerRef.current = controller;
 
       let persistedUserMessageReceived = false;
+      let turnSucceededOrAccepted = false;
 
       try {
         const result = await streamConversationTurn({
@@ -864,6 +929,12 @@ export function ChatWorkspace() {
             switch (event.event) {
               case "turn.started": {
                 persistedUserMessageReceived = true;
+                turnSucceededOrAccepted = true;
+                if (!preserveUiDraft) {
+                  pendingAttachedSourceIdsRef.current = [];
+                  pendingAttachedProposalIdsRef.current = [];
+                  setAttachmentResetSeq((seq) => seq + 1);
+                }
                 const nextMeta: ProviderModelMeta = {
                   provider: event.provider,
                   model: event.model,
@@ -1034,7 +1105,7 @@ export function ChatWorkspace() {
         }
       } catch (error) {
         if (!isCurrentConversation()) {
-          return;
+          return false;
         }
 
         const isAbort =
@@ -1061,12 +1132,14 @@ export function ChatWorkspace() {
           if (!persistedUserMessageReceived) {
             setMessages((prev) => prev.filter((m) => m.id !== optimisticId));
             setOptimisticMessageId(null);
-            setComposerText(rawPrompt);
-            if (attachedSourceIds.length > 0) {
-              pendingAttachedSourceIdsRef.current = attachedSourceIds;
-            }
-            if (attachedProposalIds.length > 0) {
-              pendingAttachedProposalIdsRef.current = attachedProposalIds;
+            if (!preserveUiDraft) {
+              setComposerText(rawPrompt);
+              if (attachedSourceIds.length > 0) {
+                pendingAttachedSourceIdsRef.current = attachedSourceIds;
+              }
+              if (attachedProposalIds.length > 0) {
+                pendingAttachedProposalIdsRef.current = attachedProposalIds;
+              }
             }
           }
           const friendlyMessage =
@@ -1095,12 +1168,8 @@ export function ChatWorkspace() {
           if (!persistedUserMessageReceived) {
             setMessages((prev) => prev.filter((m) => m.id !== optimisticId));
             setOptimisticMessageId(null);
-            setComposerText(rawPrompt);
-            if (attachedSourceIds.length > 0) {
-              pendingAttachedSourceIdsRef.current = attachedSourceIds;
-            }
-            if (attachedProposalIds.length > 0) {
-              pendingAttachedProposalIdsRef.current = attachedProposalIds;
+            if (!preserveUiDraft) {
+              setComposerText(rawPrompt);
             }
           }
           setTurnError({
@@ -1111,6 +1180,7 @@ export function ChatWorkspace() {
             userMessagePreserved: persistedUserMessageReceived,
           });
         }
+        return false;
       } finally {
         const isActiveController = abortControllerRef.current === controller;
         if (isActiveController) {
@@ -1129,11 +1199,13 @@ export function ChatWorkspace() {
         }
         submitLockRef.current = false;
       }
+      return turnSucceededOrAccepted;
     },
     [
       isSubmitting,
       selectedConversation,
       messages,
+      replyTo,
       user?.id,
       activeProviderModel,
       clearStopFallbackTimer,
@@ -1161,6 +1233,256 @@ export function ChatWorkspace() {
       }
     }, 1800);
   }, [clearStopFallbackTimer]);
+
+  const handleReplyToMessage = useCallback((target: Message) => {
+    setReplyTo(buildReplyReference(target));
+    setTimeout(() => composerTextareaRef.current?.focus(), 0);
+  }, []);
+
+  const handleJumpToMessage = useCallback((messageId: string) => {
+    const el = document.getElementById(`msg-${messageId}`);
+    if (el) {
+      el.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+    if (highlightTimerRef.current !== null) {
+      clearTimeout(highlightTimerRef.current);
+    }
+    setHighlightedMessageId(messageId);
+    highlightTimerRef.current = setTimeout(() => {
+      highlightTimerRef.current = null;
+      setHighlightedMessageId(null);
+    }, 2000);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (highlightTimerRef.current !== null) {
+        clearTimeout(highlightTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleSetMessageFeedback = useCallback(
+    async (
+      messageId: string,
+      rating: MessageFeedbackRating | null
+    ): Promise<boolean> => {
+      const conversationId = selectedConversationIdRef.current;
+      if (!conversationId) {
+        return false;
+      }
+      try {
+        const updated = await setMessageFeedback(conversationId, messageId, {
+          rating,
+        });
+        setMessages((prev) =>
+          prev.map((m) => (m.id === updated.id ? updated : m))
+        );
+        return true;
+      } catch (error) {
+        setMutationError(
+          formatMutationError(error, "Unable to save message rating.")
+        );
+        return false;
+      }
+    },
+    []
+  );
+
+  const handleEditUserMessage = useCallback(
+    async (messageId: string, content: string): Promise<boolean> => {
+      const conversationId = selectedConversationIdRef.current;
+      if (!conversationId) {
+        return false;
+      }
+      try {
+        const updated = await updateUserMessage(conversationId, messageId, {
+          content,
+        });
+        setMessages((prev) =>
+          prev.map((m) => (m.id === updated.id ? updated : m))
+        );
+        return true;
+      } catch (error) {
+        setMutationError(
+          formatMutationError(error, "Unable to update message.")
+        );
+        return false;
+      }
+    },
+    []
+  );
+
+  const handleDeleteSingleMessage = useCallback(
+    async (messageId: string): Promise<boolean> => {
+      const conversationId = selectedConversationIdRef.current;
+      if (!conversationId) {
+        return false;
+      }
+      try {
+        await deleteConversationMessage(conversationId, messageId, {
+          truncateFollowing: false,
+        });
+        setMessages((prev) => prev.filter((m) => m.id !== messageId));
+        return true;
+      } catch (error) {
+        setMutationError(
+          formatMutationError(error, "Unable to delete message.")
+        );
+        return false;
+      }
+    },
+    []
+  );
+
+  const handleEditAndResubmit = useCallback(
+    async (messageId: string, nextContent: string): Promise<boolean> => {
+      const conversationId = selectedConversationIdRef.current;
+      if (
+        !conversationId ||
+        submitLockRef.current ||
+        isSubmitting ||
+        streamingConvIdRef.current !== null
+      ) {
+        return false;
+      }
+      submitLockRef.current = true;
+      setIsSubmitting(true);
+
+      const targetMsg = messages.find((m) => m.id === messageId);
+      const preserved =
+        targetMsg !== undefined
+          ? messages.filter((m) => m.sequence_number < targetMsg.sequence_number)
+          : messages;
+      const originalReplyTo = targetMsg ? extractReplyTo(targetMsg) : null;
+
+      try {
+        await deleteConversationMessage(conversationId, messageId, {
+          truncateFollowing: true,
+        });
+        if (selectedConversationIdRef.current !== conversationId) {
+          submitLockRef.current = false;
+          setIsSubmitting(false);
+          return false;
+        }
+        setMessages(preserved);
+      } catch (error) {
+        submitLockRef.current = false;
+        setIsSubmitting(false);
+        setMutationError(
+          formatMutationError(
+            error,
+            "Unable to regenerate branch from edited message."
+          )
+        );
+        return false;
+      }
+
+      return await sendPrompt(nextContent, {
+        baseMessages: preserved,
+        preserveDraftAndAttachments: true,
+        replyToOverride: originalReplyTo,
+        alreadyLocked: true,
+      });
+    },
+    [isSubmitting, messages, sendPrompt]
+  );
+
+  const handleShareSingleMessage = useCallback(
+    (target: Message) => {
+      const convTitle = selectedConversation?.title ?? "NEXA-AI Response";
+      setShareDialogState({
+        title: "Share response",
+        markdownContent: formatResponseForShare(target, convTitle),
+        fileNameBase: convTitle,
+      });
+    },
+    [selectedConversation?.title]
+  );
+
+  const handleShareConversation = useCallback(() => {
+    const convTitle = selectedConversation?.title ?? "NEXA-AI Conversation";
+    setShareDialogState({
+      title: "Share conversation",
+      markdownContent: formatConversationForShare(convTitle, messages),
+      fileNameBase: convTitle,
+    });
+  }, [messages, selectedConversation?.title]);
+
+  useEffect(() => {
+    if (authStatus !== "authenticated") {
+      return;
+    }
+    const handleGlobalShortcuts = (event: globalThis.KeyboardEvent) => {
+      if (event.defaultPrevented) {
+        return;
+      }
+      if (
+        (event.ctrlKey || event.metaKey) &&
+        event.shiftKey &&
+        event.key.toLowerCase() === "o"
+      ) {
+        if (!isSubmitting && streamingConvIdRef.current === null) {
+          event.preventDefault();
+          handleNewChat();
+          setTimeout(() => composerTextareaRef.current?.focus(), 0);
+        }
+        return;
+      }
+
+      if (event.key === "Escape") {
+        if (shareDialogState) {
+          return;
+        }
+        const active = document.activeElement as HTMLElement | null;
+        if (
+          active?.closest('[role="menu"]') ||
+          active?.closest('[data-testid="user-edit-form"]')
+        ) {
+          return;
+        }
+        if (streamingConvIdRef.current !== null) {
+          event.preventDefault();
+          handleStopGeneration();
+          return;
+        }
+        if (replyTo) {
+          event.preventDefault();
+          setReplyTo(null);
+        }
+        return;
+      }
+
+      if (
+        event.key === "/" &&
+        !event.ctrlKey &&
+        !event.metaKey &&
+        !event.altKey &&
+        !shareDialogState
+      ) {
+        const active = document.activeElement as HTMLElement | null;
+        const tag = active?.tagName.toLowerCase();
+        const isEditable =
+          tag === "input" ||
+          tag === "textarea" ||
+          tag === "select" ||
+          Boolean(active?.isContentEditable);
+        if (!isEditable) {
+          event.preventDefault();
+          composerTextareaRef.current?.focus();
+        }
+      }
+    };
+    window.addEventListener("keydown", handleGlobalShortcuts);
+    return () => window.removeEventListener("keydown", handleGlobalShortcuts);
+  }, [
+    authStatus,
+    handleNewChat,
+    handleStopGeneration,
+    isSubmitting,
+    replyTo,
+    shareDialogState,
+  ]);
 
   const isUnifiedMode =
     !selectedConversation ||
@@ -1201,8 +1523,8 @@ export function ChatWorkspace() {
 
   if (authStatus === "loading") {
     return (
-      <div className="flex flex-1 flex-col items-center justify-center gap-3 px-6 text-sm text-slate-400">
-        <span className="h-6 w-6 animate-spin rounded-full border-2 border-slate-700 border-t-cyan-400" />
+      <div className="flex flex-1 flex-col items-center justify-center gap-3 px-6 text-sm text-[var(--nexa-text-muted)]">
+        <span className="h-6 w-6 animate-spin rounded-full border-2 border-slate-300 border-t-[var(--nexa-accent)] dark:border-slate-700" />
         <span>Restoring your session...</span>
       </div>
     );
@@ -1212,10 +1534,10 @@ export function ChatWorkspace() {
     return (
       <div className="flex flex-1 flex-col items-center justify-center overflow-y-auto px-4 py-8">
         <div className="mb-6 text-center">
-          <h1 className="text-2xl font-bold tracking-tight text-white">
+          <h1 className="text-2xl font-bold tracking-tight text-[var(--nexa-text-heading)]">
             Conversational Workspace
           </h1>
-          <p className="mt-1.5 text-sm text-slate-400">
+          <p className="mt-1.5 text-sm text-[var(--nexa-text-muted)]">
             Sign in or create an account to chat with Nexa-AI.
           </p>
         </div>
@@ -1255,7 +1577,7 @@ export function ChatWorkspace() {
 
       <section
         aria-label="Active conversation"
-        className="flex min-w-0 flex-1 flex-col bg-[#060a16]"
+        className="flex min-w-0 flex-1 flex-col bg-[var(--nexa-canvas)]"
       >
         <ConversationHeader
           conversation={selectedConversation}
@@ -1263,9 +1585,11 @@ export function ChatWorkspace() {
           isStreaming={streamingConversationId !== null}
           unifiedMode={isUnifiedMode}
           contextPanelOpen={contextPanelOpen}
+          canShare={messages.length > 0}
           desktopSidebarCollapsed={desktopSidebarCollapsed}
           onExpandDesktopSidebar={() => setDesktopSidebarCollapsed(false)}
           onToggleContextPanel={() => setContextPanelOpen((prev) => !prev)}
+          onShareConversation={handleShareConversation}
           onOpenMobileSidebar={() => setMobileSidebarOpen(true)}
           onRename={handleRenameConversation}
         />
@@ -1274,13 +1598,13 @@ export function ChatWorkspace() {
           <div
             role="alert"
             data-testid="conversation-mutation-error"
-            className="flex items-center justify-between gap-3 border-b border-rose-500/35 bg-rose-950/35 px-4 py-2.5 text-xs text-rose-200 sm:px-6"
+            className="flex items-center justify-between gap-3 border-b border-rose-300 bg-rose-50 px-4 py-2.5 text-xs text-rose-800 dark:border-rose-500/35 dark:bg-rose-950/35 dark:text-rose-200 sm:px-6"
           >
             <span>{mutationError}</span>
             <button
               type="button"
               onClick={() => setMutationError(null)}
-              className="shrink-0 font-semibold text-rose-300 underline-offset-2 hover:underline"
+              className="shrink-0 font-semibold text-rose-700 underline-offset-2 hover:underline dark:text-rose-300"
             >
               Dismiss
             </button>
@@ -1329,12 +1653,20 @@ export function ChatWorkspace() {
           welcomeMascotMood={companionState.mood}
           streamingMascotMood={companionState.mood}
           typingGazeHint={companionState.gazeHint}
+          highlightedMessageId={highlightedMessageId}
+          onReplyMessage={handleReplyToMessage}
+          onShareMessage={handleShareSingleMessage}
+          onSetFeedback={handleSetMessageFeedback}
+          onEditMessage={handleEditUserMessage}
+          onEditAndResubmit={handleEditAndResubmit}
+          onDeleteMessage={handleDeleteSingleMessage}
+          onJumpToMessage={handleJumpToMessage}
         />
 
         {!isConversationEmpty && (
           <div
             data-testid="nexa-companion-dock"
-            className="border-t border-slate-400/[0.1] bg-[#070d1d]/90 px-4 py-2 backdrop-blur-sm sm:px-6"
+            className="border-t border-[var(--nexa-border)] bg-[var(--nexa-header-bg)] px-4 py-1.5 backdrop-blur-sm sm:px-6"
           >
             <div className="mx-auto flex max-w-3xl items-center justify-between gap-3">
               <div className="flex min-w-0 items-center gap-2.5">
@@ -1347,7 +1679,7 @@ export function ChatWorkspace() {
                   className="shrink-0"
                 />
                 <div className="flex min-w-0 flex-wrap items-center gap-2">
-                  <span className="text-[11px] font-semibold tracking-tight text-slate-200">
+                  <span className="text-[11px] font-semibold tracking-tight text-[var(--nexa-text-secondary)]">
                     NEXA-AI
                   </span>
                   <span
@@ -1378,10 +1710,14 @@ export function ChatWorkspace() {
           unarchiving={unarchiving}
           unifiedMode={isUnifiedMode}
           legacyAgentName={selectedConversation?.agent?.name ?? null}
+          replyTo={replyTo}
+          onCancelReply={() => setReplyTo(null)}
+          composerRef={composerTextareaRef}
           attachmentResetSeq={attachmentResetSeq}
           onTypingActivity={handleTypingActivity}
           onAttachmentBusyChange={setAttachingKnowledgeFile}
           onAttachedSource={(source) => {
+            pendingSourceProposalMapRef.current.set(source.id, source.proposalId);
             const nextSources = [
               source.id,
               ...pendingAttachedSourceIdsRef.current.filter((id) => id !== source.id),
@@ -1397,7 +1733,20 @@ export function ChatWorkspace() {
               pendingAttachedProposalIdsRef.current = nextProposals;
             }
           }}
+          onRemoveAttachedSource={(sourceId) => {
+            const linkedProposalId = pendingSourceProposalMapRef.current.get(sourceId);
+            pendingSourceProposalMapRef.current.delete(sourceId);
+            pendingAttachedSourceIdsRef.current =
+              pendingAttachedSourceIdsRef.current.filter((id) => id !== sourceId);
+            if (linkedProposalId) {
+              pendingAttachedProposalIdsRef.current =
+                pendingAttachedProposalIdsRef.current.filter(
+                  (id) => id !== linkedProposalId
+                );
+            }
+          }}
           onClearAttachedSources={() => {
+            pendingSourceProposalMapRef.current.clear();
             pendingAttachedSourceIdsRef.current = [];
             pendingAttachedProposalIdsRef.current = [];
           }}
@@ -1408,6 +1757,14 @@ export function ChatWorkspace() {
           }}
         />
       </section>
+
+      <ShareDialog
+        open={shareDialogState !== null}
+        title={shareDialogState?.title ?? "Share"}
+        markdownContent={shareDialogState?.markdownContent ?? ""}
+        fileNameBase={shareDialogState?.fileNameBase ?? "nexa-ai-export"}
+        onClose={() => setShareDialogState(null)}
+      />
 
       <AgentContextDrawer
         open={contextPanelOpen}

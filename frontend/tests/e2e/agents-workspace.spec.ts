@@ -128,20 +128,15 @@ test.describe("Unified Assistant Workspace, Isolation, Accessibility & Mobile E2
         .getByTestId("message-bubble-assistant")
         .last();
       await expect(assistantBubble).toBeVisible({ timeout: 15_000 });
+      await expect(assistantBubble).toContainText(prompt);
       await expect(
         assistantBubble.getByTestId("message-intent-badge")
-      ).toContainText("Direct Conversation");
+      ).toHaveCount(0);
 
       await page.reload();
       await expect(
         page.getByTestId("message-bubble-assistant").last()
-      ).toBeVisible({ timeout: 15_000 });
-      await expect(
-        page
-          .getByTestId("message-bubble-assistant")
-          .last()
-          .getByTestId("message-intent-badge")
-      ).toContainText("Direct Conversation");
+      ).toContainText(prompt, { timeout: 15_000 });
     } finally {
       await cleanupUserResources(request, email, password);
     }

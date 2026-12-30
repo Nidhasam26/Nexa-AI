@@ -31,9 +31,8 @@ test.describe("Phase 2.4 Chat Workspace & Streaming Integration", () => {
         name: "Query your knowledge base, rules, or documents.",
       })
     ).toBeVisible();
-    await expect(page.getByTestId("model-indicator")).toContainText(
-      "Server-managed model"
-    );
+    // Header stays uncluttered without model/token technical pills on default view.
+    await expect(page.getByTestId("model-indicator")).toHaveCount(0);
 
     // Security check: zero tokens persisted in localStorage or sessionStorage.
     const storageDump = await page.evaluate(() => ({
@@ -83,18 +82,14 @@ test.describe("Phase 2.4 Chat Workspace & Streaming Integration", () => {
     await expect(
       page.getByTestId("message-bubble-assistant").last()
     ).toContainText(`[mock:nexa-mock-v1:turn=1] ${prompt}`, { timeout: 15_000 });
-    await expect(page.getByTestId("model-indicator")).toContainText(
-      "mock · nexa-mock-v1"
-    );
+    await expect(page.getByTestId("model-indicator")).toHaveCount(0);
 
-    // Reload and verify persisted conversation + messages + derived model indicator survive.
+    // Reload and verify persisted conversation + messages survive cleanly.
     await page.reload();
     await expect(
       page.getByTestId("message-bubble-assistant").last()
     ).toContainText(`[mock:nexa-mock-v1:turn=1] ${prompt}`, { timeout: 15_000 });
-    await expect(page.getByTestId("model-indicator")).toContainText(
-      "mock · nexa-mock-v1"
-    );
+    await expect(page.getByTestId("model-indicator")).toHaveCount(0);
 
     // Rename conversation inline from header.
     await page.getByRole("button", { name: "Rename conversation" }).click();
@@ -132,7 +127,10 @@ test.describe("Phase 2.4 Chat Workspace & Streaming Integration", () => {
     await page
       .getByRole("button", { name: "Delete Temporary second chat" })
       .click();
-    await page.getByRole("button", { name: "Delete", exact: true }).click();
+    await page
+      .getByRole("list", { name: "Conversations" })
+      .getByRole("button", { name: "Delete", exact: true })
+      .click();
     await expect(
       page.getByRole("button", { name: "Temporary second chat", exact: true })
     ).toHaveCount(0);
@@ -667,7 +665,10 @@ test.describe("Phase 2.4 Chat Workspace & Streaming Integration", () => {
     await page
       .getByRole("button", { name: "Delete Beta baseline prompt" })
       .click();
-    await page.getByRole("button", { name: "Delete", exact: true }).click();
+    await page
+      .getByRole("list", { name: "Conversations" })
+      .getByRole("button", { name: "Delete", exact: true })
+      .click();
     await expect(page.getByTestId("conversation-mutation-error")).toContainText(
       /Unable to delete conversation/i
     );
@@ -824,9 +825,16 @@ test.describe("Phase 2.4 Chat Workspace & Streaming Integration", () => {
 
     const firstAssistant = page.getByTestId("message-bubble-assistant").last();
     await expect(firstAssistant).toContainText("SELECT 1;", { timeout: 15_000 });
+    const groundingToggle = firstAssistant.getByTestId(
+      "knowledge-grounding-toggle"
+    );
+    await expect(groundingToggle).toContainText("View reasoning", {
+      timeout: 15_000,
+    });
+    await groundingToggle.click();
     await expect(
-      firstAssistant.getByTestId("knowledge-grounding-toggle")
-    ).toContainText("1 source", { timeout: 15_000 });
+      firstAssistant.getByTestId("knowledge-grounding-panel")
+    ).toContainText(/source|provenance|retrieval/i, { timeout: 15_000 });
 
     // Click Regenerate on latest assistant response
     await firstAssistant.getByTestId("regenerate-response-button").click();

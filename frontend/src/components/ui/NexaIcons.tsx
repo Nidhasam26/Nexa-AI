@@ -60,7 +60,7 @@ export function NexaMark({
           width="26"
           height="26"
           rx="7"
-          fill="#080E1E"
+          className="fill-slate-900 dark:fill-[#080E1E]"
           stroke={`url(#${gradId}-frame)`}
           strokeWidth="1.15"
         />

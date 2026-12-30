@@ -65,12 +65,12 @@ export function SystemStatusPanel() {
     <section className="space-y-6">
       <div className="nexa-panel flex flex-wrap items-center justify-between gap-4 p-5">
         <div>
-          <h2 className="text-lg font-semibold text-white">
+          <h2 className="text-lg font-semibold text-[var(--nexa-text-heading)]">
             Backend Connectivity
           </h2>
-          <p className="text-sm text-slate-400">
+          <p className="text-sm text-[var(--nexa-text-muted)]">
             API Endpoint:{" "}
-            <code className="rounded bg-[#070c1b] px-1.5 py-0.5 text-cyan-200">
+            <code className="rounded bg-[var(--nexa-inset)] px-1.5 py-0.5 text-[var(--nexa-accent-text)]">
               {getApiDisplayEndpoint()}
             </code>
           </p>
@@ -85,7 +85,7 @@ export function SystemStatusPanel() {
       </div>
 
       {state.kind === "loading" && (
-        <div className="rounded-xl border border-slate-800 bg-slate-900/50 p-6 text-sm text-slate-400">
+        <div className="nexa-panel p-6 text-sm text-[var(--nexa-text-muted)]">
           Checking backend health and module registry...
         </div>
       )}
@@ -93,14 +93,14 @@ export function SystemStatusPanel() {
       {state.kind === "api_error" && (
         <div
           role="alert"
-          className="rounded-xl border border-rose-500/30 bg-rose-950/20 p-6"
+          className="rounded-xl border border-rose-500/30 bg-rose-50 p-6 dark:bg-rose-950/20"
         >
-          <p className="font-medium text-rose-300">
+          <p className="font-medium text-rose-800 dark:text-rose-300">
             Backend API returned an error (HTTP {state.status})
           </p>
-          <p className="mt-1 text-sm text-rose-200/80">{state.message}</p>
+          <p className="mt-1 text-sm text-rose-700 dark:text-rose-200/80">{state.message}</p>
           {(state.code || state.requestId) && (
-            <p className="mt-3 font-mono text-xs text-slate-400">
+            <p className="mt-3 font-mono text-xs text-[var(--nexa-text-muted)]">
               {state.code ? `code=${state.code}` : ""}
               {state.code && state.requestId ? " | " : ""}
               {state.requestId ? `request_id=${state.requestId}` : ""}
@@ -110,16 +110,16 @@ export function SystemStatusPanel() {
       )}
 
       {state.kind === "offline" && (
-        <div className="rounded-xl border border-amber-500/30 bg-amber-950/20 p-6">
-          <p className="font-medium text-amber-300">
+        <div className="rounded-xl border border-amber-500/30 bg-amber-50 p-6 dark:bg-amber-950/20">
+          <p className="font-medium text-amber-800 dark:text-amber-300">
             {state.reason.toLowerCase().includes("timed out")
               ? "Backend health check timed out"
               : "Backend API is currently unreachable"}
           </p>
-          <p className="mt-1 text-sm text-amber-200/80">{state.reason}</p>
-          <p className="mt-3 text-xs text-slate-400">
+          <p className="mt-1 text-sm text-amber-700 dark:text-amber-200/80">{state.reason}</p>
+          <p className="mt-3 text-xs text-[var(--nexa-text-muted)]">
             Start the FastAPI backend locally with{" "}
-            <code className="rounded bg-slate-900 px-1.5 py-0.5 text-slate-200">
+            <code className="rounded bg-[var(--nexa-inset)] px-1.5 py-0.5 text-[var(--nexa-text)]">
               backend\.venv\Scripts\python.exe -m uvicorn nexa_ai.main:app --app-dir backend/src --host 127.0.0.1 --port 8000
             </code>{" "}
             from the repository root, then click Refresh Status.
@@ -133,15 +133,15 @@ export function SystemStatusPanel() {
             <div
               className={
                 state.health.status === "ok"
-                  ? "rounded-xl border border-emerald-500/30 bg-emerald-950/20 p-5"
-                  : "rounded-xl border border-amber-500/30 bg-amber-950/20 p-5"
+                  ? "rounded-xl border border-emerald-500/30 bg-emerald-50 p-5 dark:bg-emerald-950/20"
+                  : "rounded-xl border border-amber-500/30 bg-amber-50 p-5 dark:bg-amber-950/20"
               }
             >
               <p
                 className={
                   state.health.status === "ok"
-                    ? "text-xs uppercase tracking-wide text-emerald-300"
-                    : "text-xs uppercase tracking-wide text-amber-300"
+                    ? "text-xs uppercase tracking-wide text-emerald-700 dark:text-emerald-300"
+                    : "text-xs uppercase tracking-wide text-amber-700 dark:text-amber-300"
                 }
               >
                 API Status
@@ -149,69 +149,69 @@ export function SystemStatusPanel() {
               <p
                 className={
                   state.health.status === "ok"
-                    ? "mt-1 text-2xl font-semibold text-emerald-200"
-                    : "mt-1 text-2xl font-semibold text-amber-200"
+                    ? "mt-1 text-2xl font-semibold text-emerald-800 dark:text-emerald-200"
+                    : "mt-1 text-2xl font-semibold text-amber-800 dark:text-amber-200"
                 }
               >
                 {state.health.status.toUpperCase()}
               </p>
-              <p className="mt-1 text-xs text-slate-400">
+              <p className="mt-1 text-xs text-[var(--nexa-text-muted)]">
                 {state.health.service} v{state.health.version} ({state.health.environment})
               </p>
             </div>
             <div className="nexa-panel p-5">
-              <p className="text-xs uppercase tracking-wide text-slate-400">
+              <p className="text-xs uppercase tracking-wide text-[var(--nexa-text-muted)]">
                 Active Foundation Modules
               </p>
-              <p className="nexa-tabular mt-1 text-2xl font-semibold text-white">
+              <p className="nexa-tabular mt-1 text-2xl font-semibold text-[var(--nexa-text-heading)]">
                 {state.modules.active_modules} / {state.modules.total_modules}
               </p>
-              <p className="mt-1 text-xs text-slate-400">
+              <p className="mt-1 text-xs text-[var(--nexa-text-muted)]">
                 {state.modules.scaffolded_modules} scaffolded for upcoming phases
               </p>
             </div>
             <div className="nexa-panel p-5">
-              <p className="text-xs uppercase tracking-wide text-slate-400">
+              <p className="text-xs uppercase tracking-wide text-[var(--nexa-text-muted)]">
                 Uptime
               </p>
-              <p className="nexa-tabular mt-1 text-2xl font-semibold text-white">
+              <p className="nexa-tabular mt-1 text-2xl font-semibold text-[var(--nexa-text-heading)]">
                 {state.health.uptime_seconds.toFixed(1)}s
               </p>
-              <p className="mt-1 text-xs text-slate-400">
+              <p className="mt-1 text-xs text-[var(--nexa-text-muted)]">
                 Architecture: {state.modules.architecture}
               </p>
             </div>
           </div>
 
           <div className="nexa-panel p-5">
-            <h3 className="text-base font-semibold text-slate-100">
+            <h3 className="text-base font-semibold text-[var(--nexa-text-heading)]">
               Backing Services
             </h3>
-            <div className="mt-3 divide-y divide-slate-800">
+            <div className="mt-3 divide-y divide-[var(--nexa-border)]">
               {state.health.components.map((component) => (
                 <div
                   key={component.name}
                   className="flex flex-wrap items-center justify-between gap-2 py-3 text-sm"
                 >
                   <div>
-                    <p className="font-medium capitalize text-slate-200">
+                    <p className="font-medium capitalize text-[var(--nexa-text)]">
                       {component.name}
                     </p>
-                    <p className="text-xs text-slate-400">{component.detail}</p>
+                    <p className="text-xs text-[var(--nexa-text-muted)]">{component.detail}</p>
                   </div>
                   <div className="flex items-center gap-2">
                     {typeof component.latency_ms === "number" && (
-                      <span className="font-mono text-xs text-slate-400">
+                      <span className="font-mono text-xs text-[var(--nexa-text-muted)]">
                         {component.latency_ms.toFixed(1)} ms
                       </span>
                     )}
                     <span
                       className={
                         component.state === "healthy"
-                          ? "rounded-full border border-emerald-500/30 bg-emerald-500/15 px-2.5 py-0.5 text-xs text-emerald-300"
+                          ? "rounded-full border border-emerald-500/30 bg-emerald-500/15 px-2.5 py-0.5 text-xs text-emerald-700 dark:text-emerald-300"
                           : component.state === "unhealthy"
-                            ? "rounded-full border border-rose-500/30 bg-rose-500/15 px-2.5 py-0.5 text-xs text-rose-300"
-                            : "rounded-full border border-slate-700 bg-slate-800 px-2.5 py-0.5 text-xs text-slate-300"
+                            ? "rounded-full border border-rose-500/30 bg-rose-500/15 px-2.5 py-0.5 text-xs text-rose-700 dark:text-rose-300"
+                            : "rounded-full border border-[var(--nexa-border)] bg-[var(--nexa-inset)] px-2.5 py-0.5 text-xs text-[var(--nexa-text-secondary)]"
                       }
                     >
                       {component.state}
@@ -223,7 +223,7 @@ export function SystemStatusPanel() {
           </div>
 
           <div className="nexa-panel p-5">
-            <h3 className="text-base font-semibold text-white">
+            <h3 className="text-base font-semibold text-[var(--nexa-text-heading)]">
               Architectural Modules ({state.modules.total_modules})
             </h3>
             <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
@@ -233,20 +233,20 @@ export function SystemStatusPanel() {
                   className="nexa-inset p-3.5"
                 >
                   <div className="flex items-center justify-between gap-2">
-                    <span className="font-mono text-sm font-medium text-slate-100">
+                    <span className="font-mono text-sm font-medium text-[var(--nexa-text-heading)]">
                       {mod.name}
                     </span>
                     <span
                       className={
                         mod.status === "active"
-                          ? "rounded-full bg-emerald-500/15 px-2 py-0.5 text-xs font-medium text-emerald-300"
-                          : "rounded-full bg-slate-800 px-2 py-0.5 text-xs font-medium text-slate-400"
+                          ? "rounded-full bg-emerald-500/15 px-2 py-0.5 text-xs font-medium text-emerald-700 dark:text-emerald-300"
+                          : "rounded-full bg-slate-200 px-2 py-0.5 text-xs font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-400"
                       }
                     >
                       {mod.status}
                     </span>
                   </div>
-                  <p className="mt-2 text-xs leading-relaxed text-slate-400">
+                  <p className="mt-2 text-xs leading-relaxed text-[var(--nexa-text-muted)]">
                     {mod.responsibility}
                   </p>
                 </div>

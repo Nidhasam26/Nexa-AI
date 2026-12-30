@@ -109,9 +109,9 @@ test.describe("Final Milestone — Unified Intelligent Assistant Product Accepta
     ).toContainText("68", { timeout: 15_000 });
 
     const b68 = await sendPrompt("What is Zorvan's examination eligibility?");
-    await expect(b68.getByTestId("epistemic-badge-inferred")).toBeVisible({
-      timeout: 15_000,
-    });
+    await expect(
+      b68.getByTestId("knowledge-grounding-toggle")
+    ).toBeVisible({ timeout: 15_000 });
     await b68.getByTestId("knowledge-grounding-toggle").click();
     await expect(b68.getByTestId("knowledge-grounding-panel")).toContainText(
       /ineligible/i
@@ -125,9 +125,9 @@ test.describe("Final Milestone — Unified Intelligent Assistant Product Accepta
     ).toContainText("80", { timeout: 15_000 });
 
     const b80 = await sendPrompt("What is Zorvan's examination eligibility now?");
-    await expect(b80.getByTestId("epistemic-badge-inferred")).toBeVisible({
-      timeout: 15_000,
-    });
+    await expect(
+      b80.getByTestId("knowledge-grounding-toggle")
+    ).toBeVisible({ timeout: 15_000 });
     await b80.getByTestId("knowledge-grounding-toggle").click();
     const b80Panel = b80.getByTestId("knowledge-grounding-panel");
     await expect(b80Panel).toContainText(/eligible/i);
@@ -172,7 +172,7 @@ test.describe("Final Milestone — Unified Intelligent Assistant Product Accepta
       "Re-check Zorvan's examination eligibility after keeping existing policy."
     );
     await expect(
-      cVerifyAfterKeep.getByTestId("epistemic-badge-inferred")
+      cVerifyAfterKeep.getByTestId("knowledge-grounding-toggle")
     ).toBeVisible({ timeout: 15_000 });
     await cVerifyAfterKeep.getByTestId("knowledge-grounding-toggle").click();
     const cPanelAfterKeep = cVerifyAfterKeep.getByTestId("knowledge-grounding-panel");
@@ -215,7 +215,7 @@ test.describe("Final Milestone — Unified Intelligent Assistant Product Accepta
       "What is Zorvan's examination eligibility under the policy?"
     );
     await expect(
-      recallTurn.getByTestId("message-memory-used-badge")
+      recallTurn.getByTestId("knowledge-grounding-toggle")
     ).toBeVisible({ timeout: 15_000 });
     await recallTurn.getByTestId("knowledge-grounding-toggle").click();
     await expect(
@@ -238,13 +238,12 @@ test.describe("Final Milestone — Unified Intelligent Assistant Product Accepta
     // =========================================================================
     await page.getByRole("button", { name: "New chat" }).click();
     const generalReply = await sendPrompt("Hello!");
-    await expect(
-      generalReply.getByTestId("message-intent-badge")
-    ).toContainText(/Direct Conversation/i, { timeout: 15_000 });
+    await expect(generalReply).toBeVisible({ timeout: 15_000 });
 
     const calcReply = await sendPrompt("Calculate (240 * 1.15) + 24.");
-    await expect(calcReply.getByTestId("message-tool-executions")).toContainText(
-      "math.evaluate_expression · succeeded",
+    await calcReply.getByTestId("knowledge-grounding-toggle").click();
+    await expect(calcReply.getByTestId("knowledge-grounding-panel")).toContainText(
+      /Calculation.*succeeded/i,
       { timeout: 15_000 }
     );
 

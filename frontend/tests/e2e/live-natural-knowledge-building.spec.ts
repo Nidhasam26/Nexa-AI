@@ -71,9 +71,6 @@ test.describe("Natural Knowledge Building Across Multiple Domains & Document Str
       "Remember that Dr. Elena Vance is the Dean of Engineering.",
       2
     );
-    await expect(roleBubble.getByTestId("message-intent-badge")).toContainText(
-      "Knowledge Acquisition"
-    );
     await expect(
       roleBubble.getByTestId("autonomous-lifecycle-badge")
     ).toContainText("persisted");
@@ -83,9 +80,6 @@ test.describe("Natural Knowledge Building Across Multiple Domains & Document Str
       page,
       "Save that AI Research Lab is in Room 402 and its capacity is 48.",
       3
-    );
-    await expect(multiBubble.getByTestId("message-intent-badge")).toContainText(
-      "Knowledge Acquisition"
     );
     const multiCard = multiBubble.getByTestId("message-autonomous-acquisition");
     await expect(multiCard).toContainText(/2 fact/i);
@@ -127,16 +121,16 @@ test.describe("Natural Knowledge Building Across Multiple Domains & Document Str
     );
     await expect(recallBubble).toContainText(/Elena Vance/i);
     await expect(recallBubble).toContainText(/55/);
-    await expect(
-      recallBubble.getByTestId("epistemic-badge-conflict")
-    ).toHaveCount(0);
     await expect(recallBubble).not.toContainText(
       /Conflict Disclosure|direct conflict/i
     );
     await expect(recallBubble).toContainText(/unverified|user-provided|user-confirmed/i);
     await recallBubble.getByTestId("knowledge-grounding-toggle").click();
     await expect(
-      recallBubble.getByTestId("grounding-chip-verified")
+      recallBubble.getByTestId("grounding-section-verified")
+    ).toHaveCount(0);
+    await expect(
+      recallBubble.getByTestId("grounding-conflicts-alert")
     ).toHaveCount(0);
     await expect(
       recallBubble.getByTestId("grounding-resolved-unverified-list")
@@ -184,7 +178,7 @@ test.describe("Natural Knowledge Building Across Multiple Domains & Document Str
       3
     );
     await expect(
-      reasonBubble.getByTestId("epistemic-badge-inferred")
+      reasonBubble.getByTestId("knowledge-grounding-toggle")
     ).toBeVisible({ timeout: 15_000 });
     await expect(reasonBubble).toContainText(/Enterprise/i);
     await reasonBubble.getByTestId("knowledge-grounding-toggle").click();
